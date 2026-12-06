@@ -1,0 +1,436 @@
+"""Offline regression tests for the Streamlit accession-discovery app."""
+
+from pathlib import Path
+import hashlib
+import json
+from tempfile import TemporaryDirectory
+from threading import Barrier, Event
+import unittest
+from unittest.mock import Mock, patch
+
+from streamlit.testing.v1 import AppTest
+import yaml
+
+import app
+import fetch_geo_data as geo
+import llm_crc_relevance as relevance
+
+
+APP = Path(__file__).resolve().with_name("app.py")
+
+
+class SearchBuilderTests(unittest.TestCase):
+    def make_app(self):
+        test = AppTest.from_file(str(APP), default_timeout=25).run()
+        self.assertFalse(test.exception)
+        return test
+
+    def test_defaults_use_the_existing_configuration_and_complete_vocabularies(self):
+        test = self.make_app()
+        self.assertEqual(test.text_input(key="search_species").value, "Homo sapiens")
+        self.assertEqual(len(test.selectbox(key="search_experiment_type").options), 27)
+        self.assertEqual(len(test.multiselect(key="search_library_source").options), 9)
+        self.assertEqual(len(test.multiselect(key="search_strategy_categories").options), 9)
+        self.assertEqual(len(test.multiselect(key="search_strategy_subcategories").options), 19)
+        self.assertEqual(len(test.multiselect(key="search_strategy_native").options), 48)
+        self.assertFalse(test.button(key="run_search").disabled)
+        exported = yaml.safe_load(test.get("code")[1].value)
+        self.assertEqual(geo.validate_search_config(exported), geo.validate_search_config({
+            **geo.load_search_config(geo.DEFAULT_SEARCH_CONFIG),
+            "assay": test.selectbox(key="search_experiment_type").value,
+        }))
+
+    def test_editing_fields_updates_the_preview_without_any_network_or_catalog_writes(self):
+        paths = [geo.DEFAULT_SEARCH_CONFIG, app.ROOT / "Geo_studies_metadata.csv",
+                 app.ROOT / "geo_sample_metadata.csv"]
+        before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
+        with patch.object(geo, "request_entrez", side_effect=AssertionError("Unexpected Entrez request")), \
+             patch.object(geo, "fetch_geo_series", side_effect=AssertionError("Unexpected GEO retrieval")), \
+             patch.object(geo, "fetch_study", side_effect=AssertionError("Unexpected GSM retrieval")):
+            test = self.make_app()
+            test.multiselect(key="search_terms").set_value(["colorectal cancer", "tumor transcriptome"]).run()
+            test.multiselect(key="search_library_source").set_value([
+                "TRANSCRIPTOMIC", "TRANSCRIPTOMIC SINGLE CELL"
+            ]).run()
+            test.multiselect(key="search_strategy_subcategories").set_value([
+                "Conventional RNA-seq", "Single-cell and single-nucleus"
+            ]).run()
+            test.multiselect(key="search_strategy_native").set_value(["RNA-Seq", "Spatial Transcriptomics"]).run()
+            test.number_input(key="search_limit").set_value(25).run()
+            self.assertFalse(test.exception)
+            self.assertEqual({metric.label: metric.value for metric in test.metric}, {
+                "Phrases": "2", "Sources": "2", "Strategies": "5",
+            })
+            query, export = [block.value for block in test.get("code")]
+            self.assertIn('"colorectal cancer" OR "tumor transcriptome"', query)
+            self.assertNotIn("[Library Strategy]", query)
+            self.assertNotIn("[Library Source]", query)
+            draft = yaml.safe_load(export)
+            self.assertEqual(query, geo.build_search_query(geo.validate_search_config(draft)))
+            self.assertEqual(draft["library_strategy"], ["Conventional RNA-seq", "Single-cell and single-nucleus",
+                                                        "RNA-Seq", "Spatial Transcriptomics"])
+            self.assertEqual(len(geo.validate_search_config(draft)["library_strategy"]), 5)
+            self.assertIn("# GEOsift maximum new studies: 25", export)
+            self.assertFalse(test.button(key="run_search").disabled)
+            test.button(key="reset_search").click().run()
+            self.assertFalse(test.exception)
+            defaults = app.widget_defaults()
+            self.assertEqual(test.multiselect(key="search_terms").value, defaults["search_terms"])
+            self.assertEqual(test.number_input(key="search_limit").value, defaults["search_limit"])
+        self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths])
+
+    def test_empty_search_terms_do_not_produce_an_exportable_draft(self):
+        test = self.make_app()
+        test.multiselect(key="search_terms").set_value([]).run()
+        self.assertFalse(test.exception)
+        self.assertTrue(any("search_terms must be a nonempty list" in warning.value for warning in test.warning))
+        self.assertFalse(test.get("code"))
+        self.assertTrue(test.button(key="run_search").disabled)
+
+    def test_discovery_pages_until_the_limit_of_unique_new_accessions(self):
+        source_paths = [geo.DEFAULT_SEARCH_CONFIG, geo.STUDY_CATALOG, app.ROOT / "geo_sample_metadata.csv"]
+        before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in source_paths]
+        accessions = [f"GSE{100000+i}" for i in range(405)]
+        accessions[202] = accessions[200]
+        saved = [accessions[0].lower(), *accessions[1:200], " GSE100201 ", "GSE999999"]
+
+        search_accessions = geo.search_accessions
+
+        def search_already_loaded_by_streamlit(query):
+            return search_accessions(query)
+
+        def entrez(endpoint, params, read, **kwargs):
+            if endpoint == "esearch":
+                self.assertEqual(params["retmax"], 0)
+                self.assertEqual(params["usehistory"], "y")
+                return {"esearchresult": {"count": str(len(accessions)), "querykey": "1", "webenv": "test-history"}}
+            self.assertEqual(endpoint, "esummary")
+            self.assertEqual(params["retmax"], 200)
+            start = params["retstart"]
+            stop = min(start + params["retmax"], len(accessions))
+            entries = {str(index): {"accession": accessions[index]} for index in range(start, stop)}
+            return {"result": {"uids": list(entries), **entries}}
+
+        with patch.object(geo, "request_entrez", side_effect=entrez) as request, \
+             patch.object(geo, "search_accessions", search_already_loaded_by_streamlit), \
+             patch.object(geo, "read_catalog", return_value=saved) as catalog, \
+             patch.object(geo, "fetch_geo_series", side_effect=AssertionError("Unexpected GSE retrieval")), \
+             patch.object(geo, "fetch_study", side_effect=AssertionError("Unexpected GSM retrieval")), \
+             patch.object(geo, "make_condition_classifier", side_effect=AssertionError("Unexpected LLM")), \
+             patch("supp_file_checker.check_rna_seq", side_effect=AssertionError("Unexpected count check")):
+            test = self.make_app()
+            test.number_input(key="search_limit").set_value(2).run()
+            request.assert_not_called()
+            catalog.assert_not_called()
+            test.button(key="run_search").click().run()
+            self.assertFalse(test.exception)
+            self.assertFalse(test.error)
+            result = test.session_state[app.DISCOVERY_RESULT_KEY]
+            self.assertEqual(result["limit"], 2)
+            self.assertEqual(result["excluded"], [*accessions[:200], accessions[201]])
+            expected = [accessions[200], accessions[203]]
+            self.assertEqual(result["candidates"], expected)
+            self.assertEqual(test.dataframe[0].value["gse"].tolist(), expected)
+            self.assertTrue(any("2 of 2 requested" in caption.value for caption in test.caption))
+            self.assertEqual(test.number_input(key=app.RELEVANCE_LIMIT_KEY).max, 2)
+            self.assertEqual(request.call_count, 3)
+            catalog.assert_called_once_with(geo.STUDY_CATALOG)
+            test.run()
+            self.assertEqual(request.call_count, 3)
+            test.number_input(key="search_limit").set_value(1).run()
+            self.assertTrue(any("parameters have changed" in msg.value for msg in test.info))
+            self.assertFalse(test.dataframe)
+            self.assertEqual(request.call_count, 3)
+            test.button(key="run_search").click().run()
+            self.assertEqual(test.dataframe[0].value["gse"].tolist(), expected[:1])
+            self.assertEqual(request.call_count, 6)
+            test.multiselect(key="search_terms").set_value(["colon cancer"]).run()
+            self.assertTrue(any("parameters have changed" in msg.value for msg in test.info))
+            self.assertEqual(request.call_count, 6)
+        self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in source_paths])
+
+    def test_discovery_error_is_visible_and_no_result_is_published(self):
+        with patch.object(geo, "request_entrez", side_effect=OSError("Network unavailable")):
+            test = self.make_app()
+            test.button(key="run_search").click().run()
+            self.assertFalse(test.exception)
+            self.assertTrue(any("Network unavailable" in msg.value for msg in test.error))
+            self.assertNotIn(app.DISCOVERY_RESULT_KEY, test.session_state)
+
+    def test_crc_screening_requires_explicit_click_and_never_updates_catalog(self):
+        paths = [geo.STUDY_CATALOG, geo.SAMPLE_METADATA]
+        before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
+        classifier = Mock()
+        both_started = Barrier(2, timeout=5)
+
+        def classify(study, samples):
+            both_started.wait()
+            if study['gse'] == 'GSE1000':
+                return {'decision': 'include', 'reason': 'Actual CRC cohort'}
+            return {'decision': 'exclude', 'reason': 'Independent non-CRC cohort'}
+
+        classifier.classify_relevance.side_effect = classify
+
+        def metadata(gse, pace):
+            return {'gse': gse}, [{'gsm': 'GSM1'}], 'series text', {'GSM1': {}}
+        with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000', 'GSE1001'])), \
+             patch.object(geo, 'read_catalog', return_value=[]), \
+             patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
+             patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory, \
+             patch('supp_file_checker.check_rna_seq', side_effect=AssertionError('Unexpected count check')), \
+             patch.object(geo, 'make_condition_classifier', side_effect=AssertionError('Unexpected annotation classifier')):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            factory.assert_not_called()
+            fetch.assert_not_called()
+            self.assertFalse(test.button(key='check_crc_relevance').disabled)
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception)
+            result = test.session_state[app.RELEVANCE_RESULT_KEY]
+            self.assertEqual({gse: row['decision'] for gse, row in result['rows'].items()},
+                             {'GSE1000': 'include', 'GSE1001': 'exclude'})
+            self.assertEqual(set(result['metadata']), {'GSE1000'})
+            self.assertEqual(classifier.classify_relevance.call_count, 2)
+            self.assertIs(fetch.call_args_list[0].args[1], fetch.call_args_list[1].args[1])
+            test.run()
+            self.assertTrue(test.button(key='check_crc_relevance').disabled)
+            self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths])
+
+    def test_crc_classifier_failure_stops_remaining_requests(self):
+        candidates = [f'GSE{1000 + i}' for i in range(app.RELEVANCE_WORKERS + 2)]
+        started = Barrier(app.RELEVANCE_WORKERS, timeout=5)
+        failure_reported = Event()
+        classifier = Mock()
+
+        def classify(study, samples):
+            started.wait()
+            if study['gse'] == candidates[0]:
+                raise relevance.LLMClassificationError('API unavailable')
+            self.assertTrue(failure_reported.wait(timeout=5))
+            return {'decision': 'include', 'reason': 'Validated in-flight response'}
+
+        classifier.classify_relevance.side_effect = classify
+        warning = app.st.warning
+
+        def capture_warning(message):
+            if 'Stopped starting new studies' in message:
+                failure_reported.set()
+            return warning(message)
+
+        def metadata(gse, pace):
+            return {'gse': gse}, [], '', {}
+
+        with patch.object(geo, 'search_accessions', return_value=iter(candidates)), \
+             patch.object(geo, 'read_catalog', return_value=[]), \
+             patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
+             patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier), \
+             patch.object(app.st, 'warning', side_effect=capture_warning):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception)
+            result = test.session_state[app.RELEVANCE_RESULT_KEY]
+            self.assertEqual(result['rows'][candidates[0]]['decision'], 'unverified')
+            self.assertEqual(set(result['rows']), set(candidates[:app.RELEVANCE_WORKERS]))
+            self.assertEqual(set(result['metadata']), set(candidates[1:app.RELEVANCE_WORKERS]))
+            self.assertEqual(fetch.call_count, app.RELEVANCE_WORKERS)
+            self.assertTrue(failure_reported.is_set())
+
+    def test_optional_screen_uses_current_polyp_policy_and_shared_cache(self):
+        study = {'gse': 'GSE1000', 'title': 'Colorectal adenomas', 'sample_count': 1,
+                 'geo_overall_design': 'A colorectal tubular adenoma was profiled.'}
+        samples = [{'gsm': 'GSM1', 'title': 'FAP colorectal adenoma',
+                    'characteristics': 'tissue: colorectal tubular adenoma; diagnosis: FAP',
+                    'source_name': 'colon'}]
+        result = {'decision': 'include', 'crc_samples_present': 'absent',
+                  'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'present',
+                  'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
+                  'reason': 'Colorectal FAP adenomas qualify', 'evidence': [
+                      {'gsm': 'GSM1', 'field': 'characteristics', 'quote': samples[0]['characteristics'],
+                       'role': relevance.POLYP_ROLE}]}
+        transport = Mock(return_value={'id': 'mock-response', 'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]})
+        with TemporaryDirectory() as folder:
+            classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
+            with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000'])), \
+                 patch.object(geo, 'read_catalog', return_value=[]), \
+                 patch.object(relevance, 'fetch_candidate_metadata', return_value=(study, samples, '', {})), \
+                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory:
+                test = self.make_app()
+                self.assertFalse(any(button.key == 'check_crc_relevance' for button in test.button))
+                test.button(key='run_search').click().run()
+                factory.assert_not_called()
+                transport.assert_not_called()
+                test.button(key='check_crc_relevance').click().run()
+                self.assertFalse(test.exception)
+                state = test.session_state[app.RELEVANCE_RESULT_KEY]
+                self.assertEqual(state['prompt_version'], relevance.PROMPT_VERSION)
+                self.assertEqual(state['rows']['GSE1000']['decision'], 'include')
+                self.assertIn('FAP', transport.call_args.args[0]['instructions'])
+                transport.assert_called_once()
+                # A previous policy's browser state cannot bypass the new policy.
+                state['prompt_version'] = 'previous-policy'
+                test.session_state[app.RELEVANCE_RESULT_KEY] = state
+                test.run()
+                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
+                test.button(key='check_crc_relevance').click().run()
+                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
+                transport.assert_called_once()  # valid on-disk classification reused
+
+    def test_invalid_study_response_does_not_stop_remaining_candidates(self):
+        classifier = Mock()
+
+        def classify(study, samples):
+            if study['gse'] == 'GSE1000':
+                raise relevance.CRCRelevanceValidationError('Invalid study response')
+            return {'decision': 'include', 'reason': 'Colorectal sample cohort'}
+
+        classifier.classify_relevance.side_effect = classify
+
+        def metadata(gse, pace):
+            return {'gse': gse}, [], '', {}
+
+        with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000', 'GSE1001'])), \
+             patch.object(geo, 'read_catalog', return_value=[]), \
+             patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata), \
+             patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception)
+            rows = test.session_state[app.RELEVANCE_RESULT_KEY]['rows']
+            self.assertEqual(rows['GSE1000']['decision'], 'unverified')
+            self.assertEqual(rows['GSE1001']['decision'], 'include')
+            test.run()
+            self.assertTrue(test.button(key='check_crc_relevance').disabled)
+            test.checkbox(key=app.RELEVANCE_RETRY_KEY).check().run()
+            classifier.classify_relevance.side_effect = None
+            classifier.classify_relevance.return_value = {'decision': 'include', 'reason': 'Valid retry'}
+            test.button(key='check_crc_relevance').click().run()
+            self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
+            self.assertEqual(classifier.classify_relevance.call_count, 3)
+
+    def test_catalog_preview_annotates_included_studies_and_preserves_sample_memberships(self):
+        candidates = ['GSE10', 'GSE11', 'GSE12']
+        records = {
+            'GSE10': {'GSM20': {'title': ['Public GEO title'], 'library_strategy': ['RNA-Seq']}},
+            'GSE11': {'GSM20': {'title': ['Public GEO title']}, 'GSM21': {'title': ['New sample']}},
+            'GSE12': {'GSM22': {'title': ['Excluded sample']}},
+        }
+
+        def metadata(gse, pace):
+            return {'gse': gse, 'title': gse, 'sample_count': len(records[gse]), 'contain_cell_lines': False}, [], '', records[gse]
+
+        screening = Mock()
+        screening.classify_relevance.side_effect = lambda study, samples: {
+            'decision': 'exclude' if study['gse'] == 'GSE12' else 'include', 'reason': 'Screened',
+        }
+        annotation = Mock()
+        annotation.classify_study.return_value = {
+            'same_condition': False, 'comparisons': 'Tumor vs normal', 'sample_types': 'tissue',
+            'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'none_reported',
+        }
+
+        with TemporaryDirectory() as folder:
+            catalog = Path(folder) / 'studies.csv'
+            samples = Path(folder) / 'samples.csv'
+            catalog.write_text('gse,title\nGSE9,Existing study\n', encoding='utf-8')
+            samples.write_text('gsm,gse_ids,title,sample_class,cohort_group\n'
+                               'GSM20,"[""GSE9""]",Curated title,crc_tumor,colorectal_cancer\n', encoding='utf-8')
+            before = (catalog.read_bytes(), samples.read_bytes())
+
+            with patch.object(geo, 'STUDY_CATALOG', catalog), patch.object(geo, 'SAMPLE_METADATA', samples), \
+                 patch.object(geo, 'search_accessions', side_effect=lambda query: iter(candidates)), \
+                 patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
+                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=screening), \
+                 patch.object(geo, 'make_condition_classifier', return_value=annotation) as create_classifier:
+                test = self.make_app()
+                test.button(key='run_search').click().run()
+                test.button(key='check_crc_relevance').click().run()
+                create_classifier.assert_not_called()
+                test.button(key='prepare_catalog_preview').click().run()
+                self.assertFalse(test.exception)
+                self.assertFalse(test.error)
+                create_classifier.assert_called_once_with('llm')
+                self.assertEqual(fetch.call_count, len(candidates))
+                public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_study.call_args_list}
+                self.assertEqual(set(public_metadata), {'GSE10', 'GSE11'})
+                self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
+                study_rows = test.dataframe[-2].value
+                self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
+                self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
+                self.assertEqual(study_rows['count_status'].tolist(), ['', ''])
+                sample_rows = test.dataframe[-1].value.set_index('gsm')
+                self.assertEqual(set(sample_rows.index), {'GSM20', 'GSM21'})
+                self.assertEqual(json.loads(sample_rows.loc['GSM20', 'gse_ids']), ['GSE10', 'GSE11', 'GSE9'])
+                self.assertEqual(sample_rows.loc['GSM20', 'title'], 'Curated title')
+                self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
+                self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
+                test.run()
+                self.assertEqual(annotation.classify_study.call_count, 2)
+                test.button(key='run_search').click().run()
+                self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
+
+            self.assertEqual((catalog.read_bytes(), samples.read_bytes()), before)
+
+    def test_knowledge_map_resolves_valid_strategies_and_combines_sources(self):
+        recommendations = app.load_strategy_recommendations()
+        self.assertTrue(all(values <= set(app.NATIVE_STRATEGIES) for values in recommendations.values()))
+        self.assertIn("RNA-Seq", recommendations["TRANSCRIPTOMIC"])
+        self.assertIn("RNA-Seq", recommendations["TRANSCRIPTOMIC SINGLE CELL"])
+        self.assertIn("scRNA-seq", recommendations["TRANSCRIPTOMIC SINGLE CELL"])
+        self.assertNotIn("ATAC-seq", recommendations["TRANSCRIPTOMIC"])
+        self.assertIn("scATAC-seq", recommendations["GENOMIC SINGLE CELL"])
+        self.assertEqual(app.recommended_strategies(["TRANSCRIPTOMIC", "GENOMIC"], recommendations),
+                         recommendations["TRANSCRIPTOMIC"] | recommendations["GENOMIC"])
+        self.assertIsNone(app.recommended_strategies([], recommendations))
+        self.assertIsNone(app.recommended_strategies(["TRANSCRIPTOMIC", "OTHER"], recommendations))
+
+    def test_source_selection_narrows_all_three_menus_and_show_all_restores_them(self):
+        test = self.make_app()
+        test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC SINGLE CELL"]).run()
+        self.assertFalse(test.exception)
+        self.assertIn("Transcriptomics", test.multiselect(key=app.STRATEGY_KEYS[0]).options)
+        self.assertNotIn("Epigenomics & chromatin", test.multiselect(key=app.STRATEGY_KEYS[0]).options)
+        self.assertIn("Single-cell and single-nucleus", test.multiselect(key=app.STRATEGY_KEYS[1]).options)
+        self.assertNotIn("DNA methylation", test.multiselect(key=app.STRATEGY_KEYS[1]).options)
+        self.assertEqual(set(test.multiselect(key=app.STRATEGY_KEYS[2]).options),
+                         app.load_strategy_recommendations()["TRANSCRIPTOMIC SINGLE CELL"])
+        # Recommendations do not automatically add a library-strategy filter.
+        self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], [])
+        test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).check().run()
+        self.assertEqual([len(test.multiselect(key=key).options) for key in app.STRATEGY_KEYS], [9, 19, 48])
+        self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], [])
+        test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).uncheck().run()
+        test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC", "GENOMIC"]).run()
+        self.assertEqual(set(test.multiselect(key=app.STRATEGY_KEYS[2]).options),
+                         app.recommended_strategies(["TRANSCRIPTOMIC", "GENOMIC"], app.load_strategy_recommendations()))
+        test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC", "OTHER"]).run()
+        self.assertEqual(len(test.multiselect(key=app.STRATEGY_KEYS[2]).options), 48)
+        test.button(key="reset_search").click().run()
+        self.assertFalse(test.exception)
+        self.assertFalse(test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).value)
+        self.assertEqual(test.multiselect(key="search_library_source").value, app.widget_defaults()["search_library_source"])
+
+    def test_recommendations_preserve_existing_selections_and_full_group_meaning(self):
+        test = self.make_app()
+        test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC SINGLE CELL"]).run()
+        test.multiselect(key=app.STRATEGY_KEYS[0]).set_value(["Transcriptomics"]).run()
+        test.multiselect(key=app.STRATEGY_KEYS[2]).set_value(["scRNA-seq"]).run()
+        initial = yaml.safe_load(test.get("code")[1].value)
+        self.assertEqual(initial["library_strategy"], ["Transcriptomics", "scRNA-seq"])
+        self.assertEqual(len(geo.validate_search_config(initial)["library_strategy"]), 13)
+        test.multiselect(key="search_library_source").set_value(["GENOMIC"]).run()
+        self.assertFalse(test.exception)
+        self.assertEqual(test.multiselect(key=app.STRATEGY_KEYS[2]).value, ["scRNA-seq"])
+        self.assertEqual(test.multiselect(key=app.STRATEGY_KEYS[0]).value, ["Transcriptomics"])
+        self.assertIn("scRNA-seq", test.multiselect(key=app.STRATEGY_KEYS[2]).options)
+        self.assertTrue(any("Existing selections outside the recommendations" in warning.value for warning in test.warning))
+        self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], initial["library_strategy"])
+        test.multiselect(key=app.STRATEGY_KEYS[2]).set_value([]).run()
+        self.assertNotIn("scRNA-seq", test.multiselect(key=app.STRATEGY_KEYS[2]).options)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,68 @@
+# GEOsift knowledge-based display recommendations for omics discovery.
+# These are NOT NCBI restrictions or a complete catalogue of observed pairs.
+# Values may be existing strategy categories, subcategories, or exact names.
+# The application expands them using the discovery script's native vocabulary.
+# A null or absent entry means there is no curated recommendation: show all.
+# OTHER is included where an assay might be deposited under a generic label.
+
+TRANSCRIPTOMIC:
+  - Conventional RNA-seq
+  - Spatial transcriptomics
+  - Non-coding RNA
+  - Nascent transcription
+  - Transcript-end profiling
+  - Epitranscriptomics
+  - RIP-Seq
+  - iCLIP
+  - Translatomics
+  - B-cell and T-cell receptors
+  - OTHER
+
+TRANSCRIPTOMIC SINGLE CELL:
+  # Generic RNA-Seq is also used on GEO single-cell and spatial records.
+  - Conventional RNA-seq
+  - Single-cell and single-nucleus
+  - Spatial transcriptomics
+  - Transcriptomics + proteomics
+  - B-cell and T-cell receptors
+  - OTHER
+
+GENOMIC:
+  - ATAC-seq
+  - DNase-Hypersensitivity
+  - FAIRE-seq
+  - MNase-Seq
+  - Chromatin and protein–DNA profiling
+  - DNA methylation
+  - 3D genome organization
+  - ChIRP-seq
+  - B-cell and T-cell receptors
+  - CRISPR Screen
+  - OTHER
+
+GENOMIC SINGLE CELL:
+  # Include generic assay names because a single-cell suffix is not guaranteed.
+  - ATAC-seq
+  - scATAC-seq
+  - ChIP-Seq
+  - CUT&Run
+  - CUT&Tag
+  - Bisulfite-Seq
+  - Bisulfite-Seq (reduced representation)
+  - EM-seq
+  - Hi-C
+  - OTHER
+
+METAGENOMIC:
+  - Microbial community profiling
+  - OTHER
+
+METATRANSCRIPTOMIC:
+  - Conventional RNA-seq
+  - Non-coding RNA
+  - OTHER
+
+# No narrow default for sources outside the curated omics recommendations.
+SYNTHETIC: null
+VIRAL RNA: null
+OTHER: null

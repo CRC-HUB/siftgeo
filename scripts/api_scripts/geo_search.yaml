@@ -1,0 +1,45 @@
+# A discovery result must report this species and GEO experiment type.
+species: Homo sapiens
+assay: expression profiling by high throughput sequencing
+
+# Optional filters on the reported GSM library metadata, not the GSE query.
+# [] or null disables a filter. Each field accepts one value or a list (OR).
+# A study must contain at least one GSM matching both enabled fields (AND).
+# For example, use [Transcriptomic, Transcriptomic single cell] to allow both
+# sources. Transcriptomic alone is an exact source filter, not proof of bulk.
+library_source: []
+# Accepted sources: Genomic, Genomic single cell, Transcriptomic,
+# Transcriptomic single cell, Metagenomic, Metatranscriptomic, Synthetic,
+# Viral RNA, Other.
+
+# Choose major categories, subcategories, or exact library strategy values.
+# Example: [Conventional RNA-seq, Single-cell and single-nucleus]
+# Configured discovery now requires a supported supplementary-file checker.
+# For the current RNA-Seq implementation, select [RNA-Seq] before running.
+library_strategy: []
+# Available categories and subcategories:
+# Transcriptomics: Conventional RNA-seq; Single-cell and single-nucleus;
+#   Spatial transcriptomics; Non-coding RNA; Nascent transcription;
+#   Transcript-end profiling.
+# Epigenomics & chromatin: Chromatin accessibility and nucleosome organization;
+#   Chromatin and protein-DNA profiling; DNA methylation; 3D genome organization.
+# RNA regulation & translation: Epitranscriptomics;
+#   RNA-associated molecular interactions; Translatomics.
+# Multiomics: Transcriptomics + proteomics.
+# Immune repertoire profiling: B-cell and T-cell receptors.
+# Functional genomics: Genetic screens.
+# Microbiome: Microbial community profiling.
+# Molecular selection: Molecular binding and selection.
+# Other: Unclassified strategies.
+
+# GEO is searched for at least one of these phrases.
+search_terms:
+  - colorectal cancer
+  - colon cancer
+  - rectal cancer
+  - colorectal carcinoma
+  - colon carcinoma
+  - rectal carcinoma
+  - colorectal adenocarcinoma
+  - colon adenocarcinoma
+  - rectal adenocarcinoma
