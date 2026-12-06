@@ -15,6 +15,11 @@ import yaml
 
 APP_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_ROOT / "scripts" / "api_scripts"))
+if __name__ == "__main__":
+    try:
+        st.secrets.get("SUPABASE_DATABASE_URL")
+    except FileNotFoundError:
+        pass
 try:
     from crc_catalog_paths import ROOT
 except FileNotFoundError as error:
@@ -24,6 +29,7 @@ except FileNotFoundError as error:
     st.stop()
 import fetch_geo_data as geo  # noqa: E402
 import llm_crc_relevance as relevance  # noqa: E402
+import supabase_catalog  # noqa: E402
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
     GEO_LIBRARY_SOURCES,
@@ -99,8 +105,11 @@ RELEVANCE_WORKERS = 3
 
 def discover_candidates(query, catalog_path=None, *, limit=DEFAULT_LIMIT):
     """Collect up to the requested number of unique, unsaved GSE accessions."""
-    catalog_path = geo.STUDY_CATALOG if catalog_path is None else Path(catalog_path)
-    saved = {value.strip().upper() for value in geo.read_catalog(catalog_path) if value.strip()}
+    if catalog_path is None and supabase_catalog.enabled():
+        saved = supabase_catalog.saved_studies()
+    else:
+        path = geo.STUDY_CATALOG if catalog_path is None else Path(catalog_path)
+        saved = {value.strip().upper() for value in geo.read_catalog(path) if value.strip()}
     if any(not geo.GSE.fullmatch(value) for value in saved):
         raise ValueError("The existing catalog contains an invalid GSE accession.")
     seen = set()
@@ -265,17 +274,29 @@ def render_relevance_screen(discovery):
 
 def prepare_catalog_preview(included, retained, classifier):
     """Build the proposed study and sample rows from the retained GEO records."""
-    existing_fields, existing_studies = geo.read_catalog_rows(geo.STUDY_CATALOG)
-    already_saved = {row['gse'].strip().upper() for row in existing_studies}.intersection(included)
+    records_by_study = {gse: retained[gse]['records'] for gse in included}
+    included_samples = {gsm for records in records_by_study.values() for gsm in records}
+    remote_catalog = supabase_catalog.enabled()
+    if remote_catalog:
+        saved, existing_samples = supabase_catalog.preview_inputs(included, included_samples)
+        existing_fields = list(supabase_catalog.STUDY_FIELDS)
+    else:
+        existing_fields, existing_studies = geo.read_catalog_rows(geo.STUDY_CATALOG)
+        saved = {row['gse'].strip().upper() for row in existing_studies}
+    already_saved = saved.intersection(included)
     if already_saved:
         raise ValueError(f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again.")
 
     studies = [dict(retained[gse]['study']) for gse in included]
-    records_by_study = {gse: retained[gse]['records'] for gse in included}
-    sample_fields, merged_samples = geo.merge_accepted_samples(
-        geo.SAMPLE_METADATA, studies, records_by_study, merge=True,
-    )
-    included_samples = {gsm for records in records_by_study.values() for gsm in records}
+    if remote_catalog:
+        sample_fields, merged_samples = geo.merge_accepted_sample_rows(
+            supabase_catalog.SAMPLE_FIELDS, existing_samples, studies, records_by_study,
+            source="Supabase catalog",
+        )
+    else:
+        sample_fields, merged_samples = geo.merge_accepted_samples(
+            geo.SAMPLE_METADATA, studies, records_by_study, merge=True,
+        )
     samples = [{field: row.get(field, '') for field in sample_fields}
                for row in merged_samples if row['gsm'] in included_samples]
 
@@ -446,6 +467,9 @@ def section_header(title, scope):
     )
 
 
+hosted_catalog_counts = st.cache_data(ttl=60, show_spinner=False)(supabase_catalog.counts)
+
+
 def render():
     st.set_page_config(
         page_title="GEOsift | CRC Study Atlas",
@@ -453,6 +477,15 @@ def render():
         layout="wide",
         initial_sidebar_state="collapsed",
     )
+    if supabase_catalog.enabled():
+        try:
+            catalog_counts = hosted_catalog_counts()
+        except OSError as error:
+            st.error(str(error))
+            st.stop()
+        st.sidebar.caption(
+            f"Supabase catalog · {catalog_counts['studies']:,} studies · {catalog_counts['samples']:,} samples",
+        )
     st.markdown(
         """
         <style>

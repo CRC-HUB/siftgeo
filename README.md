@@ -14,6 +14,28 @@ python -m streamlit run app.py
 
 The local preview opens at `http://127.0.0.1:8501` by default. Starting from this directory applies the app's isolated Streamlit theme and local-only server configuration.
 
+## Deploy on Streamlit Community Cloud
+
+The hosted app reads the Atlas study and sample tables from a private Supabase schema.
+To validate and load the existing catalog, run these commands from the SiftGeo checkout.
+
+```powershell
+python -m pip install -r requirements.txt
+python scripts/import_atlas_catalog.py "C:\\path\\to\\CRC_atlas\\CRC_platform" --check
+python scripts/import_atlas_catalog.py "C:\\path\\to\\CRC_atlas\\CRC_platform" --create-reader
+```
+
+The import prompts for the Supabase administrator's Postgres connection URI and the
+password for a new read-only `siftgeo_reader` login. It validates study and sample
+accessions and their memberships, then imports both tables in a single transaction.
+The seed import requires empty target tables.
+
+Deploy `CRC-HUB/SiftGeo` from `main` using `app.py`. In Streamlit's app secrets,
+set `SUPABASE_DATABASE_URL` to the Supabase session pooler URI for the
+`siftgeo_reader.<project-ref>` user. Set `OPENAI_API_KEY` to enable CRC relevance
+screening and review-table annotation. GEO accession search uses the Supabase catalog
+and can run before the OpenAI key is configured.
+
 ## Run discovery
 
 Set the GSE search fields and **Maximum new studies**, then select **Run GEO search** below the form. GEOsift skips studies already in the catalog and stops once it has the requested number of unique new accessions or reaches the end of the GEO results. You can download the returned accessions as a one-column CSV. Each search reads the current catalog and displays any network or catalog-read errors.

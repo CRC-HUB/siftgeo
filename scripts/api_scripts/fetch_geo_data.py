@@ -2833,7 +2833,11 @@ def save_results(path, rows, merge):
 def merge_accepted_samples(path, accepted_rows, accepted_samples, *, merge):
     """Build sample rows from the validated GSM records, without another GEO fetch."""
     existing_columns, rows = read_sample_export(path) if merge and path.is_file() else ([], {})
-    columns = list(dict.fromkeys(existing_columns + ['gsm', 'gse_ids', 'queried_gse_ids',
+    return merge_accepted_sample_rows(existing_columns, rows, accepted_rows, accepted_samples, source=path)
+
+
+def merge_accepted_sample_rows(existing_columns, rows, accepted_rows, accepted_samples, *, source):
+    columns = list(dict.fromkeys(list(existing_columns) + ['gsm', 'gse_ids', 'queried_gse_ids',
                                                      *EXPORT_FIELDS, *BIOSAMPLE_FIELDS]))
     roster = {row['gse']: set(accepted_samples[row['gse']]) for row in accepted_rows}
     if set(roster) != set(accepted_samples):
@@ -2854,7 +2858,7 @@ def merge_accepted_samples(path, accepted_rows, accepted_samples, *, merge):
                 previous = json.loads(saved.get(field) or '[]')
                 if not isinstance(previous, list) or any(not isinstance(value, str) or not GSE.fullmatch(value)
                                                          for value in previous):
-                    raise ValueError(f'{path} has invalid {field} for {gsm}.')
+                    raise ValueError(f'{source} has invalid {field} for {gsm}.')
                 saved[field] = json.dumps(sorted(set(previous) | {gse}))
             for field, keys in EXPORT_FIELDS.items():
                 if not saved.get(field, '').strip():

@@ -149,6 +149,38 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(request.call_count, 6)
         self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in source_paths])
 
+    def test_hosted_discovery_excludes_saved_studies_without_using_local_csv(self):
+        with (
+            patch.object(app.supabase_catalog, "enabled", return_value=True),
+            patch.object(app.supabase_catalog, "saved_studies", return_value={"GSE9"}),
+            patch.object(geo, "read_catalog", side_effect=AssertionError("Attempted a local CSV read")),
+            patch.object(geo, "search_accessions", return_value=iter(["GSE9", "GSE10", "GSE11"])),
+        ):
+            result = app.discover_candidates("query", limit=1)
+        self.assertEqual(result["candidates"], ["GSE10"])
+        self.assertEqual(result["excluded"], ["GSE9"])
+
+    def test_hosted_review_uses_saved_sample_metadata_and_memberships(self):
+        existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, "")
+        existing_sample.update(gsm="GSM20", gse_ids='["GSE9"]', title="Curated title")
+        retained = {"GSE10": {
+            "study": {"gse": "GSE10", "title": "New study", "sample_count": 1, "contain_cell_lines": False},
+            "records": {"GSM20": {"title": ["GEO title"]}},
+        }}
+        classifier = Mock()
+        classifier.classify_study.return_value = {"treatment_type": "none_reported"}
+        with (
+            patch.object(app.supabase_catalog, "enabled", return_value=True),
+            patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {"GSM20": existing_sample})) as inputs,
+            patch.object(geo, "read_catalog_rows", side_effect=AssertionError("Attempted a local CSV read")),
+            patch.object(geo, "merge_accepted_samples", side_effect=AssertionError("Attempted a local CSV read")),
+        ):
+            result = app.prepare_catalog_preview(("GSE10",), retained, classifier)
+        inputs.assert_called_once_with(("GSE10",), {"GSM20"})
+        self.assertEqual(json.loads(result["samples"][0]["gse_ids"]), ["GSE10", "GSE9"])
+        self.assertEqual(result["samples"][0]["title"], "Curated title")
+        self.assertEqual(result["studies"][0]["treatment_type"], "none_reported")
+
     def test_discovery_error_is_visible_and_no_result_is_published(self):
         with patch.object(geo, "request_entrez", side_effect=OSError("Network unavailable")):
             test = self.make_app()

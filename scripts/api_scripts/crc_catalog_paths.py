@@ -22,7 +22,9 @@ def find_crc_platform():
     for root in candidates:
         if all((root / name).is_file() for name in CATALOG_FILENAMES):
             return root
-    raise FileNotFoundError('Set CRC_PLATFORM_ROOT to the CRC_platform folder in your Colorectal_project checkout.')
+    if os.environ.get('SUPABASE_DATABASE_URL'):
+        return REPOSITORY_ROOT
+    raise FileNotFoundError('Set SUPABASE_DATABASE_URL for cloud use or CRC_PLATFORM_ROOT for a local Atlas checkout.')
 
 
 ROOT = find_crc_platform()
