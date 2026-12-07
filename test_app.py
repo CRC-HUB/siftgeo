@@ -23,6 +23,11 @@ APP = Path(__file__).resolve().with_name("app.py")
 
 class SearchBuilderTests(unittest.TestCase):
     def setUp(self):
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        patcher = patch.object(app.supp_file_checker, 'COUNT_CACHE_DIR', Path(cache.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         checker = patch.object(app.supp_file_checker, 'check_rna_seq',
                                return_value={'has_rna_seq_counts': False, 'has_rsem_expected_counts': False})
         self.count_checker = checker.start()
@@ -437,9 +442,11 @@ class SearchBuilderTests(unittest.TestCase):
             'GSE2006': {'has_rna_seq_counts': True, 'source': 'submitter_series_matrix'},
         }
 
-        def verify(gse, pace, *, verify_rsem, review_preview):
+        def verify(gse, pace, *, verify_rsem, review_preview, series_metadata, sample_records):
             self.assertTrue(verify_rsem)
             self.assertTrue(callable(review_preview))
+            self.assertIn(f'^SERIES = {gse}', series_metadata)
+            self.assertEqual(list(sample_records), [f'GSM{candidates.index(gse) + 1}'])
             if gse == 'GSE2004':
                 raise OSError('GEO lookup timed out')
             return fixtures[gse]
@@ -482,6 +489,67 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(state['rows']['GSE2004']['count_status'], 'lookup_failed')
                 test.run()
                 self.assertTrue(test.button(key='check_crc_relevance').disabled)
+
+    def test_count_checker_reuses_series_and_sample_supplementary_metadata(self):
+        checker = app.supp_file_checker
+        gse = 'GSE12345'
+        gsm = 'GSM123'
+        url = f'https://ftp.ncbi.nlm.nih.gov/{gsm}_raw_counts.tsv'
+        series = (f'^SERIES = {gse}\n!Series_type = Expression profiling by high throughput sequencing\n'
+                  f'!Series_sample_id = {gsm}\n')
+        records = {gsm: {'title': ['RNA-seq sample'], 'library_strategy': ['RNA-Seq'],
+                         'supplementary_file': [url], 'data_processing': ['File contains raw counts.']}}
+        table = b'gene_id\tRaw_Count\nENSG00000000003\t1554\n'
+        with (
+            patch.object(geo, 'geo_metadata', side_effect=AssertionError('Repeated series fetch')),
+            patch.object(geo, 'request_geo_text', side_effect=AssertionError('Repeated sample fetch')),
+            patch.object(checker, 'open_download', return_value=BytesIO(table)) as download,
+        ):
+            checks = checker.supplementary_counts(gse, Mock(), series_metadata=series, sample_records=records)
+        self.assertTrue(checks.raw.available)
+        self.assertEqual(checks.raw.url, url)
+        download.assert_called_once()
+
+    def test_verified_count_cache_expires_and_invalidates_when_geo_metadata_changes(self):
+        gse = 'GSE12345'
+        series = f'^SERIES = {gse}\n'
+        records = {'GSM123': {'supplementary_file': ['https://ftp.ncbi.nlm.nih.gov/counts.tsv']}}
+        self.count_checker.return_value = {'has_rsem_expected_counts': True, 'rsem_source': 'submitter_supplementary'}
+        pace = Mock()
+
+        with patch.object(app, 'time', return_value=1000) as clock:
+            first = app.screen_raw_counts(gse, pace, series=series, records=records)
+            self.assertEqual(first['count_evidence'], 'RSEM supplementary file')
+            self.assertEqual(app.screen_raw_counts(gse, pace, series=series, records=records), first)
+            self.count_checker.assert_called_once()
+            self.count_checker.assert_called_with(gse, pace, verify_rsem=True, review_preview=None,
+                                                  series_metadata=series, sample_records=records)
+
+            corrected = {'GSM123': {**records['GSM123'], 'data_processing': ['Updated count units']}}
+            app.screen_raw_counts(gse, pace, series=series, records=corrected)
+            self.assertEqual(self.count_checker.call_count, 2)
+
+            clock.return_value += app.COUNT_CACHE_MAX_AGE
+            app.screen_raw_counts(gse, pace, series=series, records=corrected)
+            self.assertEqual(self.count_checker.call_count, 3)
+
+    def test_count_cache_retries_unverified_results_and_read_failures(self):
+        gse = 'GSE12345'
+        series = f'^SERIES = {gse}\n'
+        pace = Mock()
+        self.count_checker.side_effect = [
+            OSError('Timed out'),
+            {'has_rna_seq_counts': False},
+            {'has_rna_seq_counts': True, 'source': 'ncbi_generated'},
+            {'has_rna_seq_counts': True, 'source': 'ncbi_generated'},
+        ]
+        for expected in ('Not available', 'Not available', 'Available'):
+            result = app.screen_raw_counts(gse, pace, series=series, records={})
+            self.assertEqual(result['raw_counts'], expected)
+        cached = app.supp_file_checker.COUNT_CACHE_DIR / f'{gse}.json'
+        cached.write_text('{', encoding='utf-8')
+        self.assertEqual(app.screen_raw_counts(gse, pace, series=series, records={})['raw_counts'], 'Available')
+        self.assertEqual(self.count_checker.call_count, 4)
 
     def test_count_preview_review_uses_one_bounded_request_and_checks_selected_values(self):
         checker = app.supp_file_checker

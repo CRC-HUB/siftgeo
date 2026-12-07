@@ -41,6 +41,7 @@ BULK_REVIEW_EXCLUSION = "Excluded from bulk RNA-seq count review"
 BULK_RNA_SEQ_ASSAYS = {"Bulk RNA-seq", "Strand-specific bulk RNA-seq"}
 DOWNLOAD_PAGE = "https://www.ncbi.nlm.nih.gov/geo/download/"
 REQUEST_TIMEOUT = 25
+COUNT_CACHE_DIR = Path(__file__).resolve().parents[2] / "local_rebuild_inputs" / "count_verification_cache"
 PREVIEW_BYTES = 4 * 1024 * 1024
 # The binary Excel reader needs the complete workbook before inspecting rows.
 LEGACY_WORKBOOK_BYTES = 16 * 1024 * 1024
@@ -878,6 +879,15 @@ def supplementary_units(filename, evidence, *, count_methods=()):
     return False if (normalized or no_raw) and not raw else None
 
 
+def listed_supplementary_files(accession, series, records):
+    sample_files = "\n".join(
+        f"^SAMPLE = {gsm}\n!Sample_supplementary_file = {url}"
+        for gsm, record in records.items() for url in record.get("supplementary_file", ())
+    )
+    entries, _ = geo.extract_files(f"{series}\n{sample_files}", accession)
+    return entries
+
+
 def reported_raw_count_files(accession, series, records):
     """Find listed RNA-seq files explicitly described as raw counts in GEO metadata."""
     series_types = geo.series_values(series, "type")
@@ -888,11 +898,7 @@ def reported_raw_count_files(accession, series, records):
         for gsm, record in records.items()
     }
     all_notes = list(dict.fromkeys(chain(series_notes, *sample_notes.values())))
-    sample_files = "\n".join(
-        f"^SAMPLE = {gsm}\n!Sample_supplementary_file = {url}"
-        for gsm, record in records.items() for url in record.get("supplementary_file", ())
-    )
-    entries, _ = geo.extract_files(f"{series}\n{sample_files}", accession)
+    entries = listed_supplementary_files(accession, series, records)
     candidates = [entry for entry in entries if not entry["issue"]
                   and previewable_table(entry["filename"]) and not secondary_report(entry["filename"])]
     files_by_owner = defaultdict(list)
@@ -938,28 +944,34 @@ def normalized_attachment(entry, pace, detail):
 
 
 def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need_normalized=False,
-                         verify_rsem=False, review_preview=None):
-    try:
-        series = geo.geo_metadata(accession, series_only=True, timeout=REQUEST_TIMEOUT, before_request=pace)
-    except LOOKUP_ERRORS as error:
-        return CountChecks.shared(None, f"Could not read GEO supplementary listings ({error})")
+                         verify_rsem=False, review_preview=None, series_metadata=None, sample_records=None):
+    series = series_metadata
+    if series is None:
+        try:
+            series = geo.geo_metadata(accession, series_only=True, timeout=REQUEST_TIMEOUT, before_request=pace)
+        except LOOKUP_ERRORS as error:
+            return CountChecks.shared(None, f"Could not read GEO supplementary listings ({error})")
     assay = [geo.normalize_seq_text(value) for value in geo.series_values(series, "type")]
     rna_assay = any(RNA_SEQUENCING.search(value) for value in assay)
     if not rna_assay and any(OTHER_ASSAY.search(value) for value in assay):
         return CountChecks.shared(False, "GEO describes a different assay")
 
     expected = set(geo.series_values(series, "sample_id"))
-    sample_text = ""
     uncertain = []
-    if expected:
-        try:
-            sample_text = geo.request_geo_text(accession, "gsm", REQUEST_TIMEOUT, pace)
-        except LOOKUP_ERRORS as error:
-            uncertain.append(f"Could not read sample supplementary listings ({error})")
-    samples = geo.parse_samples(sample_text, expected)
+    if sample_records is None:
+        sample_text = ""
+        if expected:
+            try:
+                sample_text = geo.request_geo_text(accession, "gsm", REQUEST_TIMEOUT, pace)
+            except LOOKUP_ERRORS as error:
+                uncertain.append(f"Could not read sample supplementary listings ({error})")
+        samples = geo.parse_samples(sample_text, expected)
+        all_entries, _ = geo.extract_files(series.rstrip() + "\n" + sample_text, accession)
+    else:
+        samples = {gsm: record for gsm, record in sample_records.items() if gsm in expected}
+        all_entries = listed_supplementary_files(accession, series, samples)
     if samples.keys() != expected and not uncertain:
         uncertain.append(f"GEO returned metadata for {len(samples)} of {len(expected)} listed samples")
-    all_entries, _ = geo.extract_files(series.rstrip() + "\n" + sample_text, accession)
     # GEO's canonical Series tar bundles the sample supplements listed individually in SOFT.
     covered_bundle = samples.keys() == expected and any(entry["accession"] in expected for entry in all_entries)
     if covered_bundle:
@@ -1180,7 +1192,7 @@ def availability_fields(checks, *, binary_label=None):
 
 
 def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matrix=False,
-                  verify_rsem=False, review_preview=None):
+                  verify_rsem=False, review_preview=None, series_metadata=None, sample_records=None):
     """Check file availability for one RNA-Seq candidate GSE, including unsaved studies."""
     series_options = {"include_normalized": True} if include_normalized else {}
     series = (CountChecks.shared(False, "Check skipped")
@@ -1207,6 +1219,10 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
             supplement_options["verify_rsem"] = True
         if review_preview is not None and need_raw and need_rsem:
             supplement_options["review_preview"] = review_preview
+        if series_metadata is not None:
+            supplement_options["series_metadata"] = series_metadata
+        if sample_records is not None:
+            supplement_options["sample_records"] = sample_records
         supplement = supplementary_counts(accession, pace, need_raw=need_raw, need_rsem=need_rsem,
                                           need_normalized=need_normalized, **supplement_options)
         if need_raw:

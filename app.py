@@ -2,12 +2,17 @@
 
 import csv
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
+from hashlib import sha256
 from http.client import HTTPException
 from io import StringIO
 from itertools import islice
+import json
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Event
+from time import time
 
 import streamlit as st
 import yaml
@@ -103,6 +108,8 @@ RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_WORKERS = 3
 RAW_COUNT_RESULT_VERSION = 4
+COUNT_CACHE_MAX_AGE = 24 * 60 * 60
+COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy")
 RAW_COUNT_SOURCES = {
     'submitter_supplementary': 'Supplementary file',
     'submitter_series_matrix': 'NCBI',
@@ -160,22 +167,72 @@ def clear_relevance_state():
         st.session_state.pop(key, None)
 
 
-def screen_raw_counts(gse, pace, *, review_preview=None):
+def count_metadata_fingerprint(gse, series, records):
+    samples = {gsm: {field: record.get(field, []) for field in COUNT_METADATA_FIELDS}
+               for gsm, record in records.items()}
+    content = json.dumps((RAW_COUNT_RESULT_VERSION, gse, series, samples), sort_keys=True)
+    return sha256(content.encode("utf-8")).hexdigest()
+
+
+def read_verified_count_cache(path, fingerprint):
     try:
-        result = supp_file_checker.check_rna_seq(gse, pace, verify_rsem=True, review_preview=review_preview)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        age = time() - saved["verified_at"]
+        counts = saved["counts"]
+        if (saved["fingerprint"] == fingerprint and 0 <= age < COUNT_CACHE_MAX_AGE
+                and counts["raw_counts"] == "Available" and counts["count_evidence"]
+                and all(isinstance(counts[field], str) for field in geo.COUNT_FIELDS)):
+            return {field: counts[field] for field in ('raw_counts', *geo.COUNT_FIELDS)}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def save_verified_count_cache(path, fingerprint, counts):
+    staged = None
+    with suppress(OSError):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+                staged = Path(stream.name)
+                json.dump({"fingerprint": fingerprint, "verified_at": time(), "counts": counts}, stream)
+            staged.replace(path)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+
+def screen_raw_counts(gse, pace, *, series=None, records=None, review_preview=None):
+    cache_path = None
+    fingerprint = None
+    if series is not None and records is not None and geo.GSE.fullmatch(gse):
+        cache_path = supp_file_checker.COUNT_CACHE_DIR / f"{gse}.json"
+        fingerprint = count_metadata_fingerprint(gse, series, records)
+        cached = read_verified_count_cache(cache_path, fingerprint)
+        if cached is not None:
+            return cached
+
+    try:
+        result = supp_file_checker.check_rna_seq(gse, pace, verify_rsem=True, review_preview=review_preview,
+                                                 series_metadata=series, sample_records=records)
     except supp_file_checker.LOOKUP_ERRORS:
         return {'raw_counts': 'Not available', 'count_status': 'lookup_failed',
                 'count_terms': '', 'count_evidence': ''}
     if result.get('has_rna_seq_counts') is True:
-        return {'raw_counts': 'Available', 'count_status': 'raw_counts_reported',
-                'count_terms': 'RAW', 'count_evidence': RAW_COUNT_SOURCES.get(result.get('source'), '')}
-    if result.get('has_rsem_expected_counts') is True:
+        counts = {'raw_counts': 'Available', 'count_status': 'raw_counts_reported',
+                  'count_terms': 'RAW', 'count_evidence': RAW_COUNT_SOURCES.get(result.get('source'), '')}
+    elif result.get('has_rsem_expected_counts') is True:
         source = result.get('rsem_source')
         evidence = 'RSEM supplementary file' if source == 'submitter_supplementary' else RAW_COUNT_SOURCES.get(source, '')
-        return {'raw_counts': 'Available', 'count_status': 'estimated_count_candidate',
-                'count_terms': 'RSEM', 'count_evidence': evidence}
-    return {'raw_counts': 'Not available', 'count_status': 'needs_review',
-            'count_terms': '', 'count_evidence': ''}
+        counts = {'raw_counts': 'Available', 'count_status': 'estimated_count_candidate',
+                  'count_terms': 'RSEM', 'count_evidence': evidence}
+    else:
+        return {'raw_counts': 'Not available', 'count_status': 'needs_review',
+                'count_terms': '', 'count_evidence': ''}
+
+    if cache_path is not None and counts['count_evidence']:
+        save_verified_count_cache(cache_path, fingerprint, counts)
+    return counts
 
 
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=()):
@@ -207,7 +264,8 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             stop.set()
             return {'decision': 'unverified', 'reason': str(error)}, None, "CRC classification failed. Stopped starting new studies."
 
-        counts = screen_raw_counts(gse, pace, review_preview=classifier.review_count_preview)
+        counts = screen_raw_counts(gse, pace, series=series, records=records,
+                                   review_preview=classifier.review_count_preview)
         metadata = None
         if decision['decision'] == 'include':
             study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
