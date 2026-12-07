@@ -32,20 +32,35 @@
 .sift-brand {
   display: flex;
   align-items: center;
-  gap: .6rem;
+  gap: .8rem;
   color: #142d22;
-  font-size: 1.2rem;
+  font-size: clamp(1.8rem, 3.1vw, 2.55rem);
+  line-height: 1.04;
   font-weight: 760;
-  letter-spacing: -.04em;
+  letter-spacing: -.045em;
 }
 
 .sift-brand small {
   display: block;
-  margin-top: .12rem;
+  margin-top: .32rem;
   color: var(--sift-muted);
-  font-size: .73rem;
+  font-size: .83rem;
+  line-height: 1.2;
   font-weight: 620;
   letter-spacing: 0;
+}
+
+.sift-brand .sift-mark {
+  width: 1.26em;
+  height: 1.26em;
+  border-radius: .25em;
+}
+
+.sift-brand .sift-mark::before,
+.sift-brand .sift-mark::after {
+  width: 54%;
+  height: 30%;
+  border-width: 1.5px;
 }
 
 .sift-masthead-controls {
