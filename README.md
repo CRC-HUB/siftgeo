@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://avatars.githubusercontent.com/u/365505490?v=4&amp;s=192" width="96" height="96" alt="CRC-HUB organization icon">
+  <img src="https://avatars.githubusercontent.com/u/365505490?v=4&amp;s=384" alt="CRC-HUB logo" width="192" height="192">
 </p>
 
 # SiftGeo
