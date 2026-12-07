@@ -589,8 +589,7 @@ def render_discovery():
                 st.table(browse_rows)
 
     query = None
-    with preview, st.container(border=True, key="review_panel"):
-        section_header("Search preview", "NCBI DISCOVERY")
+    with preview, st.expander("Search preview", expanded=True, key="review_panel"):
         st.caption("Preview your parameters. NCBI is queried only when you run the search.")
         try:
             draft, resolved = draft_configuration(st.session_state)
