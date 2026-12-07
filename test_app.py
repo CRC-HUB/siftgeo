@@ -36,6 +36,8 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.exception)
             markup = "".join(block.proto.body for block in test.get("html"))
             self.assertIn("Connected to Supabase", markup)
+            self.assertIn("Part of CRC-HUB", markup)
+            self.assertNotRegex(markup.lower(), r"\b(?:you|your)\b")
             self.assertIn("768", markup)
             self.assertIn("13,631", markup)
             self.assertIn("sift-connection-visual--connected", markup)

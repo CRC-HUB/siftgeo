@@ -14,13 +14,13 @@ DISCOVERY_OVERVIEW = """
     <div class="sift-feature-copy">
       <p class="sift-feature-label">NCBI Entrez API</p>
       <h2 id="sift-geo-heading">Find new studies in GEO</h2>
-      <p>SiftGeo sends your search terms, organism, and experiment type to the NCBI
-        Entrez API. It retrieves GEO Series accessions (GSE IDs) and shows you matching
-        studies that aren&rsquo;t already in your Atlas.</p>
+      <p>SiftGeo uses the NCBI Entrez API to search GEO by term, organism, and experiment
+        type. Results list matching GEO Series accessions (GSE IDs) after SiftGeo removes
+        entries already in CRC Atlas.</p>
       <a class="sift-feature-link" href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html"
         target="_blank" rel="noopener noreferrer">NCBI GEO API documentation <span aria-hidden="true">↗</span></a>
     </div>
-    <div class="sift-geo-illustration" data-sift-demo aria-hidden="true">
+    <div class="sift-geo-illustration" aria-hidden="true">
       <div class="sift-geo-filters">
         <span>Search terms</span><span>Organism</span><span>Experiment type</span>
       </div>
@@ -34,12 +34,12 @@ DISCOVERY_OVERVIEW = """
   <section class="sift-feature sift-feature--screen" aria-labelledby="sift-screen-heading">
     <div class="sift-feature-copy">
       <p class="sift-feature-label">LLM screening</p>
-      <h2 id="sift-screen-heading">Keep the focus on colorectal research</h2>
-      <p>When you run CRC screening, a large language model (LLM) reviews study and
-        sample metadata. It filters out studies without eligible colorectal samples and
+      <h2 id="sift-screen-heading">Screening for CRC relevance</h2>
+      <p>Optional CRC screening uses a large language model (LLM) to review study and
+        sample metadata. The screening filters out studies without eligible colorectal samples and
         studies that profile a separate non-CRC cancer or disease cohort.</p>
     </div>
-    <div class="sift-screen-illustration" data-sift-demo>
+    <div class="sift-screen-illustration">
       <div class="sift-screen-input" aria-hidden="true">
         <span>Study and sample metadata</span>
         <span class="sift-screen-model">LLM review</span>
@@ -52,23 +52,6 @@ DISCOVERY_OVERVIEW = """
     </div>
   </section>
 </div>
-<script>
-(() => {
-  const overview = document.querySelector(".sift-overview");
-  if (!overview || !("IntersectionObserver" in window) ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-  const observer = new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      if (entry.intersectionRatio < 0.4) continue;
-      entry.target.classList.add("sift-demo--playing");
-      observer.unobserve(entry.target);
-    }
-  }, { threshold: 0.4 });
-
-  overview.querySelectorAll("[data-sift-demo]").forEach(demo => observer.observe(demo));
-})();
-</script>
 """
 
 
@@ -102,12 +85,22 @@ def render(on_open):
         samples = f"<p class='sift-sample-total'><strong>{counts['samples']:,}</strong> saved samples</p>"
 
     catalog_type = "Supabase database" if hosted else "Local catalog"
-    source = "the CRC Atlas database in Supabase" if hosted else "your local CRC Atlas catalog"
+    source = "the CRC Atlas database in Supabase" if hosted else "the local CRC Atlas catalog"
     with st.container(key="sift_welcome"):
         st.html(f"""
             <div class="sift-masthead">
-              <div class="sift-brand"><span class="sift-mark" aria-hidden="true"></span>SiftGeo</div>
-              <span class="sift-connection sift-connection--{tone}">{status}</span>
+              <div class="sift-brand">
+                <span class="sift-mark" aria-hidden="true"></span>
+                <div>SiftGeo <small>Part of CRC-HUB</small></div>
+              </div>
+              <div class="sift-masthead-controls">
+                <label class="sift-motion">
+                  <input type="checkbox" id="sift-motion-toggle">
+                  <span class="sift-motion-default">Pause animations</span>
+                  <span class="sift-motion-reduced">Play animations</span>
+                </label>
+                <span class="sift-connection sift-connection--{tone}">{status}</span>
+              </div>
             </div>
         """)
         with st.container(key="sift_database_section"):
@@ -117,12 +110,12 @@ def render(on_open):
                     <div class="sift-welcome-intro">
                       <h1 class="sift-welcome-title">
                         <span class="sift-study-total">{study_count}</span>
-                        studies in your CRC Atlas
+                        studies in CRC Atlas
                       </h1>
                       {samples}
                       <p class="sift-welcome-description">
-                        SiftGeo reads from {source} and uses it to
-                        skip studies you already have when you search GEO.
+                        SiftGeo uses {source} to count saved
+                        studies and skip duplicate GEO results.
                       </p>
                     </div>
                 """)
@@ -156,5 +149,4 @@ def render(on_open):
                       </div>
                     </div>
                 """)
-        # The overview script only observes the static illustrations above.
-        st.html(DISCOVERY_OVERVIEW, unsafe_allow_javascript=True)
+        st.html(DISCOVERY_OVERVIEW)
