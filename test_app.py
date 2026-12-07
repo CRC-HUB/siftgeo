@@ -442,8 +442,10 @@ class SearchBuilderTests(unittest.TestCase):
             'GSE2006': {'has_rna_seq_counts': True, 'source': 'submitter_series_matrix'},
         }
 
-        def verify(gse, pace, *, verify_rsem, review_preview, series_metadata, sample_records):
+        def verify(gse, pace, *, verify_rsem, review_preview, series_metadata, sample_records,
+                   infer_sample_counts):
             self.assertTrue(verify_rsem)
+            self.assertTrue(infer_sample_counts)
             self.assertTrue(callable(review_preview))
             self.assertIn(f'^SERIES = {gse}', series_metadata)
             self.assertEqual(list(sample_records), [f'GSM{candidates.index(gse) + 1}'])
@@ -523,7 +525,8 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(app.screen_raw_counts(gse, pace, series=series, records=records), first)
             self.count_checker.assert_called_once()
             self.count_checker.assert_called_with(gse, pace, verify_rsem=True, review_preview=None,
-                                                  series_metadata=series, sample_records=records)
+                                                  series_metadata=series, sample_records=records,
+                                                  infer_sample_counts=True)
 
             corrected = {'GSM123': {**records['GSM123'], 'data_processing': ['Updated count units']}}
             app.screen_raw_counts(gse, pace, series=series, records=corrected)
@@ -550,6 +553,60 @@ class SearchBuilderTests(unittest.TestCase):
         cached.write_text('{', encoding='utf-8')
         self.assertEqual(app.screen_raw_counts(gse, pace, series=series, records={})['raw_counts'], 'Available')
         self.assertEqual(self.count_checker.call_count, 4)
+
+    def test_integer_gene_by_sample_tables_can_establish_raw_counts_without_units_in_geo(self):
+        checker = app.supp_file_checker
+        gse = 'GSE12345'
+        url = f'https://ftp.ncbi.nlm.nih.gov/{gse}_expression.tsv'
+        series = (f'^SERIES = {gse}\n!Series_type = Expression profiling by high throughput sequencing\n'
+                  f'!Series_sample_id = GSM101\n!Series_sample_id = GSM102\n!Series_supplementary_file = {url}\n')
+        headers = b'gene_id\tGSM101\tTreated Alpha\n'
+        counts = b'ENSG00000000003\t1554\t20\nENSG00000000005\t0\t18\n'
+        for name, table, note, expected_raw, expected_rsem in (
+            ('integer sample columns', headers + counts, '', True, False),
+            ('fractional sample value', headers + counts.replace(b'\t20\n', b'\t20.5\n'), '', False, False),
+            ('negative sample value', headers + counts.replace(b'\t20\n', b'\t-20\n'), '', False, False),
+            ('rounded TPM', headers.replace(b'Treated Alpha', b'Treated Alpha TPM') + counts, '', False, False),
+            ('differential report', b'gene_id\tbaseMean\tlog2FoldChange\n' + counts, '', False, False),
+            ('explicit normalization', headers + counts, 'Supplementary files contain rounded normalized values.', False, False),
+            ('RSEM quantification', headers + counts, 'Supplementary files contain RSEM expected counts.', False, True),
+        ):
+            with self.subTest(name=name):
+                records = {
+                    'GSM101': {'title': ['Control Alpha'], 'library_strategy': ['RNA-Seq']},
+                    'GSM102': {'title': ['Treated Alpha'], 'library_strategy': ['RNA-Seq'], 'data_processing': [note]},
+                }
+                with patch.object(checker, 'open_download', return_value=BytesIO(table)):
+                    checks = checker.supplementary_counts(
+                        gse, Mock(), verify_rsem=True, series_metadata=series, sample_records=records,
+                        infer_sample_counts=True,
+                    )
+                self.assertIs(checks.raw.available is True, expected_raw)
+                self.assertIs(checks.rsem.available is True, expected_rsem)
+
+    def test_model_can_identify_raw_sample_columns_when_geo_leaves_units_unspecified(self):
+        checker = app.supp_file_checker
+        gse = 'GSE12345'
+        url = f'https://ftp.ncbi.nlm.nih.gov/{gse}_expression.tsv'
+        series = (f'^SERIES = {gse}\n!Series_type = Expression profiling by high throughput sequencing\n'
+                  f'!Series_sample_id = GSM101\n!Series_sample_id = GSM102\n!Series_supplementary_file = {url}\n')
+        records = {
+            'GSM101': {'title': ['Control Alpha'], 'library_strategy': ['RNA-Seq']},
+            'GSM102': {'title': ['Treated Alpha'], 'library_strategy': ['RNA-Seq']},
+        }
+        data = b'Feature Accession\tControl Alpha\tTreated Alpha\tLength\nENSG00000000003\t12\t13\t1947\n'
+        mixed = data.replace(b'\t13\t', b'\t13.5\t')
+        for selected, table, available in (([1, 2], data, True), ([3], data, False), ([1], mixed, False)):
+            with self.subTest(selected=selected):
+                reviewer = Mock(return_value={'header_row': 0, 'feature_column': 0, 'count_columns': selected})
+                with patch.object(checker, 'open_download', return_value=BytesIO(table)):
+                    result = checker.supplementary_counts(
+                        gse, Mock(), series_metadata=series, sample_records=records,
+                        review_preview=reviewer, infer_sample_counts=True,
+                    )
+                self.assertIs(result.raw.available is True, available)
+                reviewer.assert_called_once()
+                self.assertEqual(reviewer.call_args.args[0]['sample_labels'], ['Control Alpha', 'Treated Alpha'])
 
     def test_count_preview_review_uses_one_bounded_request_and_checks_selected_values(self):
         checker = app.supp_file_checker

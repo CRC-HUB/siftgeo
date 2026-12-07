@@ -107,9 +107,9 @@ DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_WORKERS = 3
-RAW_COUNT_RESULT_VERSION = 4
+RAW_COUNT_RESULT_VERSION = 5
 COUNT_CACHE_MAX_AGE = 24 * 60 * 60
-COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy")
+COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy", "title", "description")
 RAW_COUNT_SOURCES = {
     'submitter_supplementary': 'Supplementary file',
     'submitter_series_matrix': 'NCBI',
@@ -214,7 +214,8 @@ def screen_raw_counts(gse, pace, *, series=None, records=None, review_preview=No
 
     try:
         result = supp_file_checker.check_rna_seq(gse, pace, verify_rsem=True, review_preview=review_preview,
-                                                 series_metadata=series, sample_records=records)
+                                                 series_metadata=series, sample_records=records,
+                                                 infer_sample_counts=True)
     except supp_file_checker.LOOKUP_ERRORS:
         return {'raw_counts': 'Not available', 'count_status': 'lookup_failed',
                 'count_terms': '', 'count_evidence': ''}
