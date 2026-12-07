@@ -10,7 +10,7 @@ import supabase_catalog
 
 DISCOVERY_OVERVIEW = """
 <div class="sift-overview">
-  <section id="ncbi-discovery" class="sift-feature" aria-labelledby="sift-geo-heading">
+  <section id="ncbi-discovery" class="sift-feature sift-feature--geo" aria-labelledby="sift-geo-heading">
     <div class="sift-feature-copy">
       <p class="sift-feature-label">NCBI Entrez API</p>
       <h2 id="sift-geo-heading">Find new studies in GEO</h2>
@@ -20,7 +20,7 @@ DISCOVERY_OVERVIEW = """
       <a class="sift-feature-link" href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html"
         target="_blank" rel="noopener noreferrer">NCBI GEO API documentation <span aria-hidden="true">↗</span></a>
     </div>
-    <div class="sift-geo-illustration" aria-hidden="true">
+    <div class="sift-geo-illustration" data-sift-demo aria-hidden="true">
       <div class="sift-geo-filters">
         <span>Search terms</span><span>Organism</span><span>Experiment type</span>
       </div>
@@ -39,13 +39,36 @@ DISCOVERY_OVERVIEW = """
         sample metadata. It filters out studies without eligible colorectal samples and
         studies that profile a separate non-CRC cancer or disease cohort.</p>
     </div>
-    <dl class="sift-screen-decisions">
-      <div><dt>Include</dt><dd>Eligible colorectal samples</dd></div>
-      <div><dt>Exclude</dt><dd>Unrelated studies or separate disease cohorts</dd></div>
-      <div><dt>Uncertain</dt><dd>Too little evidence to decide</dd></div>
-    </dl>
+    <div class="sift-screen-illustration" data-sift-demo>
+      <div class="sift-screen-input" aria-hidden="true">
+        <span>Study and sample metadata</span>
+        <span class="sift-screen-model">LLM review</span>
+      </div>
+      <dl class="sift-screen-decisions">
+        <div class="sift-decision--include"><dt><span aria-hidden="true">✓</span> Include</dt><dd>Eligible colorectal samples</dd></div>
+        <div class="sift-decision--exclude"><dt><span aria-hidden="true">×</span> Exclude</dt><dd>Unrelated studies or separate disease cohorts</dd></div>
+        <div class="sift-decision--uncertain"><dt><span aria-hidden="true">?</span> Uncertain</dt><dd>Too little evidence to decide</dd></div>
+      </dl>
+    </div>
   </section>
 </div>
+<script>
+(() => {
+  const overview = document.querySelector(".sift-overview");
+  if (!overview || !("IntersectionObserver" in window) ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.intersectionRatio < 0.4) continue;
+      entry.target.classList.add("sift-demo--playing");
+      observer.unobserve(entry.target);
+    }
+  }, { threshold: 0.4 });
+
+  overview.querySelectorAll("[data-sift-demo]").forEach(demo => observer.observe(demo));
+})();
+</script>
 """
 
 
@@ -87,49 +110,51 @@ def render(on_open):
               <span class="sift-connection sift-connection--{tone}">{status}</span>
             </div>
         """)
-        copy, visual = st.columns([1, 1], gap="large", vertical_alignment="center")
-        with copy, st.container(key="sift_welcome_copy"):
-            st.html(f"""
-                <div class="sift-welcome-intro">
-                  <h1 class="sift-welcome-title">
-                    <span class="sift-study-total">{study_count}</span>
-                    studies in your CRC Atlas
-                  </h1>
-                  {samples}
-                  <p class="sift-welcome-description">
-                    SiftGeo reads from {source} and uses it to
-                    skip studies you already have when you search GEO.
-                  </p>
-                </div>
-            """)
-            if counts is None:
-                st.error(message)
-            st.button(
-                "Open GEO discovery", key="open_discovery", icon=":material/arrow_forward:", type="primary",
-                on_click=on_open,
-            )
-            st.html("""
-                <a class="sift-overview-link" href="#ncbi-discovery">
-                  <span aria-hidden="true">↓</span> How discovery works
-                </a>
-            """)
-        with visual:
-            st.html(f"""
-                <div class="sift-connection-visual sift-connection-visual--{tone}" aria-hidden="true">
-                  <div class="sift-connection-node">
-                    <div class="sift-node-icon"><span class="sift-mark"></span></div>
-                    <strong>SiftGeo</strong><small>Discovery app</small>
-                  </div>
-                  <div class="sift-connection-track">
-                    <span class="sift-packet sift-packet--request"></span>
-                    <span class="sift-packet sift-packet--reply"></span>
-                  </div>
-                  <div class="sift-connection-node">
-                    <div class="sift-node-icon sift-node-icon--catalog">
-                      <span class="sift-database"></span>
+        with st.container(key="sift_database_section"):
+            copy, visual = st.columns([1, 1], gap="large", vertical_alignment="center")
+            with copy, st.container(key="sift_welcome_copy"):
+                st.html(f"""
+                    <div class="sift-welcome-intro">
+                      <h1 class="sift-welcome-title">
+                        <span class="sift-study-total">{study_count}</span>
+                        studies in your CRC Atlas
+                      </h1>
+                      {samples}
+                      <p class="sift-welcome-description">
+                        SiftGeo reads from {source} and uses it to
+                        skip studies you already have when you search GEO.
+                      </p>
                     </div>
-                    <strong>CRC Atlas</strong><small>{catalog_type}</small>
-                  </div>
-                </div>
-            """)
-        st.html(DISCOVERY_OVERVIEW)
+                """)
+                if counts is None:
+                    st.error(message)
+                st.button(
+                    "Open GEO discovery", key="open_discovery", icon=":material/arrow_forward:", type="primary",
+                    on_click=on_open,
+                )
+                st.html("""
+                    <a class="sift-overview-link" href="#ncbi-discovery">
+                      <span aria-hidden="true">↓</span> How discovery works
+                    </a>
+                """)
+            with visual:
+                st.html(f"""
+                    <div class="sift-connection-visual sift-connection-visual--{tone}" aria-hidden="true">
+                      <div class="sift-connection-node">
+                        <div class="sift-node-icon"><span class="sift-mark"></span></div>
+                        <strong>SiftGeo</strong><small>Discovery app</small>
+                      </div>
+                      <div class="sift-connection-track">
+                        <span class="sift-packet sift-packet--request"></span>
+                        <span class="sift-packet sift-packet--reply"></span>
+                      </div>
+                      <div class="sift-connection-node">
+                        <div class="sift-node-icon sift-node-icon--catalog">
+                          <span class="sift-database"></span>
+                        </div>
+                        <strong>CRC Atlas</strong><small>{catalog_type}</small>
+                      </div>
+                    </div>
+                """)
+        # The overview script only observes the static illustrations above.
+        st.html(DISCOVERY_OVERVIEW, unsafe_allow_javascript=True)

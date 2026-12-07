@@ -10,6 +10,7 @@
 }
 
 .st-key-sift_welcome {
+  --sift-section-height: clamp(29rem, 68vh, 36rem);
   --sift-forest: #153d2e;
   --sift-muted: #43574c;
   --sift-line: #ccdad0;
@@ -82,7 +83,7 @@
 .sift-connection--connected::before { background: #20835a; }
 .sift-connection--offline::before { background: #a26523; }
 
-.st-key-sift_welcome_copy { padding: clamp(.5rem, 2.6vw, 2rem) 0; }
+.st-key-sift_welcome_copy { gap: .4rem; }
 
 .sift-welcome-intro {
   max-width: 32rem;
@@ -145,11 +146,16 @@
 .st-key-open_discovery button:hover { background: #204f3c; border-color: #204f3c; color: #fff; }
 .st-key-open_discovery button:focus-visible { outline: 2px solid #2a7552; outline-offset: 3px; }
 
+.st-key-sift_database_section {
+  min-height: var(--sift-section-height);
+  justify-content: center;
+}
+
 .sift-connection-visual {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(1.5rem, .9fr) minmax(0, 1fr);
   align-items: center;
-  min-height: clamp(23rem, 62vh, 35rem);
+  min-height: calc(var(--sift-section-height) - 3rem);
   padding: 2rem clamp(1.2rem, 3.2vw, 3.1rem);
   border: 1px solid #244434;
   border-radius: clamp(1rem, 2.2vw, 1.65rem);
@@ -333,7 +339,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
   gap: clamp(1.75rem, 5vw, 5rem);
-  min-height: 27rem;
+  min-height: var(--sift-section-height);
   padding: clamp(1.5rem, 5vw, 4.3rem);
   margin-top: clamp(1rem, 4vw, 3.5rem);
   border: 1px solid #cbdccf;
@@ -462,49 +468,140 @@
   padding: .3rem .4rem;
 }
 
-.sift-screen-decisions {
-  margin: 0;
-  padding: 0 clamp(1rem, 2.8vw, 1.9rem);
+.sift-screen-illustration {
+  min-width: 0;
+  padding: clamp(.8rem, 2.35vw, 1.65rem);
   border: 1px solid #dddcc9;
   border-radius: 1.15rem;
   background: #faf9f0;
 }
 
-.sift-screen-decisions div {
+.sift-screen-input {
   display: grid;
-  grid-template-columns: 6.2rem 1fr;
-  gap: .45rem .6rem;
-  align-items: baseline;
-  padding: 1.2rem 0;
+  justify-items: center;
+  color: #435448;
+  font-size: .83rem;
+  font-weight: 650;
+  text-align: center;
 }
 
-.sift-screen-decisions div + div { border-top: 1px solid #e4e2d1; }
+.sift-screen-model {
+  position: relative;
+  margin-top: 1.2rem;
+  padding: .5rem .95rem;
+  border: 1px solid #33594a;
+  border-radius: .55rem;
+  background: #214d3c;
+  color: #effaf2;
+}
+
+.sift-screen-model::before, .sift-screen-decisions::before {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  width: 1px;
+  height: 1.2rem;
+  background: #adbcab;
+  content: "";
+}
+
+.sift-screen-decisions {
+  position: relative;
+  margin: 1.2rem 0 0;
+}
+
+.sift-screen-decisions div {
+  display: grid;
+  grid-template-columns: 6.6rem 1fr;
+  gap: .45rem .6rem;
+  align-items: baseline;
+  padding: .65rem .55rem;
+  border: 1px solid #e4e2d1;
+  border-radius: .6rem;
+  background: #fffdf6;
+}
+
+.sift-screen-decisions div + div { margin-top: .35rem; }
+.sift-decision--include { --decision-accent: #216547; --decision-tint: #e1f2e7; --decision-delay: 1.05s; }
+.sift-decision--exclude { --decision-accent: #8b442f; --decision-tint: #f7e7df; --decision-delay: 1.5s; }
+.sift-decision--uncertain { --decision-accent: #775617; --decision-tint: #f7efd7; --decision-delay: 1.95s; }
 
 .sift-screen-decisions dt {
   display: flex;
   align-items: center;
-  gap: .55rem;
+  gap: .45rem;
   color: #263e34;
-  font-size: .93rem;
+  font-size: .9rem;
   font-weight: 720;
 }
 
-.sift-screen-decisions dt::before {
-  width: .43rem;
-  height: .43rem;
+.sift-screen-decisions dt span {
+  display: grid;
+  width: 1.18rem;
+  height: 1.18rem;
+  place-items: center;
   flex: none;
   border-radius: 50%;
-  background: #328460;
-  content: "";
+  background: var(--decision-tint);
+  color: var(--decision-accent);
+  line-height: 1;
 }
-
-.sift-screen-decisions div:nth-child(2) dt::before { background: #ab563c; }
-.sift-screen-decisions div:nth-child(3) dt::before { background: #987221; }
 
 .sift-screen-decisions dd {
   margin: 0;
   color: #46564b;
-  font-size: .91rem;
+  font-size: .875rem;
+}
+
+.sift-geo-step::after, .sift-geo-result::after, .sift-screen-model::after {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  width: .42rem;
+  height: .42rem;
+  transform: translate(-50%, -1.45rem);
+  border-radius: 50%;
+  background: #43895d;
+  box-shadow: 0 0 .5rem #77bf8d;
+  opacity: 0;
+  content: "";
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sift-demo--playing .sift-geo-step::after { animation: sift-search-signal .6s .1s ease-in-out; }
+  .sift-demo--playing .sift-geo-step { animation: sift-stage-pulse .8s .55s ease-out; }
+  .sift-demo--playing .sift-geo-result::after { animation: sift-search-signal .6s .95s ease-in-out; }
+  .sift-demo--playing .sift-geo-result { animation: sift-stage-pulse .85s 1.4s ease-out; }
+  .sift-demo--playing .sift-screen-model::after { animation: sift-search-signal .6s .15s ease-in-out; }
+  .sift-demo--playing .sift-screen-model { animation: sift-stage-pulse .8s .55s ease-out; }
+  .sift-demo--playing .sift-screen-decisions > div {
+    animation: sift-screen-decision .7s var(--decision-delay) ease-out;
+  }
+}
+
+@keyframes sift-search-signal {
+  0% { transform: translate(-50%, -1.45rem); opacity: 0; }
+  20%, 80% { opacity: 1; }
+  100% { transform: translate(-50%, 0); opacity: 0; }
+}
+
+@keyframes sift-stage-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  44% { box-shadow: 0 0 0 .32rem #77bf8d65; }
+}
+
+@keyframes sift-screen-decision {
+  0%, 100% { transform: translateX(0); }
+  40% {
+    transform: translateX(.16rem);
+    background: var(--decision-tint);
+    border-color: var(--decision-accent);
+  }
+}
+
+@media (min-width: 701px) {
+  .sift-feature--geo .sift-feature-copy { grid-area: 1 / 2; }
+  .sift-feature--geo .sift-geo-illustration { grid-area: 1 / 1; }
 }
 
 .section-heading { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; margin-bottom: .15rem; }
@@ -533,6 +630,7 @@
   .block-container { padding-inline: 1rem; }
   .scope-tag { margin-left: 0; }
   .st-key-sift_welcome_copy { padding-top: .5rem; }
+  .st-key-sift_database_section { min-height: 0; }
   .sift-connection-visual { min-height: clamp(14rem, 53vw, 23rem); }
   .sift-connection-node strong { margin-top: .65rem; }
   .sift-connection-track { transform: translateY(-1.25rem); }
