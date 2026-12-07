@@ -512,7 +512,8 @@ def render_discovery():
         st.button("Reset defaults", key="reset_search", icon=":material/restart_alt:",
                   on_click=reset_defaults, width="stretch")
 
-    inputs, preview = st.columns([1.65, 1], gap="large")
+    with st.container(key="sift_search_workspace"):
+        inputs, preview = st.columns([1.65, 1], gap="medium")
     with inputs:
         with st.container(border=True, key="gse_panel"):
             section_header("Study search (GSE)", "REQUIRED · NCBI QUERY")

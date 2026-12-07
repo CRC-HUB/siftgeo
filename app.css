@@ -666,6 +666,33 @@
   .sift-feature--geo .sift-geo-illustration { grid-area: 1 / 1; }
 }
 
+.block-container:has(.st-key-sift_search_workspace) {
+  max-width: 1600px;
+  padding-inline: clamp(1rem, 2.5vw, 2.75rem);
+}
+
+.st-key-sift_search_workspace [data-testid="stHorizontalBlock"]:has(.st-key-review_panel) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(1rem, 2vw, 2rem);
+}
+
+.st-key-sift_search_workspace [data-testid="stHorizontalBlock"]:has(.st-key-review_panel) > [data-testid="stColumn"] {
+  width: 100%;
+  min-width: 0;
+}
+
+@media (min-width: 900px) {
+  .st-key-sift_search_workspace [data-testid="stHorizontalBlock"]:has(.st-key-review_panel) {
+    grid-template-columns: minmax(0, 1fr) clamp(20rem, 30vw, 28rem);
+  }
+
+  .st-key-sift_search_workspace [data-testid="stHorizontalBlock"]:has(.st-key-review_panel details:not([open])) {
+    grid-template-columns: minmax(0, 1fr) 13rem;
+  }
+}
+
 .section-heading { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; margin-bottom: .15rem; }
 .section-title { font-size: 1.14rem; font-weight: 700; letter-spacing: -.015em; }
 .scope-tag {
