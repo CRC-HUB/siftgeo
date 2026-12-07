@@ -781,6 +781,46 @@ def supplementary_units(filename, evidence, *, count_methods=()):
     return False if (normalized or no_raw) and not raw else None
 
 
+def reported_raw_count_files(accession, series, records):
+    """Find listed RNA-seq files explicitly described as raw counts in GEO metadata."""
+    series_types = geo.series_values(series, "type")
+    series_notes = split_notes([*geo.series_values(series, "summary"),
+                                *geo.series_values(series, "overall_design")])
+    sample_notes = {
+        gsm: split_notes([geo.field_values(record, ("data_processing",))])
+        for gsm, record in records.items()
+    }
+    all_notes = list(dict.fromkeys(chain(series_notes, *sample_notes.values())))
+    sample_files = "\n".join(
+        f"^SAMPLE = {gsm}\n!Sample_supplementary_file = {url}"
+        for gsm, record in records.items() for url in record.get("supplementary_file", ())
+    )
+    entries, _ = geo.extract_files(f"{series}\n{sample_files}", accession)
+    candidates = [entry for entry in entries if not entry["issue"]
+                  and previewable_table(entry["filename"]) and not secondary_report(entry["filename"])]
+    files_by_owner = defaultdict(list)
+    for entry in candidates:
+        files_by_owner[entry["accession"]].append(entry["filename"])
+
+    reports = {}
+    for entry in candidates:
+        filename, owner = entry["filename"], entry["accession"]
+        if owner == accession:
+            assays, notes = series_types, all_notes
+        else:
+            assays = geo.field_values(records.get(owner, {}), ("library_strategy",)).splitlines()
+            notes = [*series_notes, *sample_notes.get(owner, ())]
+        if not assays or not all(RNA_SEQUENCING.search(geo.normalize_seq_text(assay)) for assay in assays):
+            continue
+        linked_notes = supplementary_file_notes(filename, notes)
+        evidence = linked_notes or generic_file_notes(filename, notes, files_by_owner[owner])
+        if supplementary_units(filename, evidence) is True:
+            report = next((note for note in evidence if documented_raw_counts(note)), None)
+            if report:
+                reports.setdefault(filename, report)
+    return reports
+
+
 def normalized_attachment(entry, pace, detail):
     if entry["issue"]:
         return Check(None, f"Could not verify the normalized file link ({entry['issue']})")

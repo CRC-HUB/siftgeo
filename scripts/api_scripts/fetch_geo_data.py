@@ -813,7 +813,9 @@ def parse_samples(text, expected):
             record = by_sample.setdefault(gsm[1].upper(), {"relation": [], EXTRACT_PROTOCOLS[0]: []}) if gsm and gsm[1].upper() in expected else None
         elif record is not None and (field := SAMPLE_FIELD.fullmatch(line)):
             key, value = field[1].lower(), field[2].strip()
-            if key in GEO_FIELDS and value:
+            if re.fullmatch(r"supplementary_file(?:_\d+)?", key):
+                key = "supplementary_file"
+            if value and (key in GEO_FIELDS or key == "supplementary_file"):
                 record.setdefault(key, []).append(value)
     return {gsm: record for gsm, record in by_sample.items() if record.get("title")}
 

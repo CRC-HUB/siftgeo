@@ -30,6 +30,7 @@ except FileNotFoundError as error:
 import fetch_geo_data as geo  # noqa: E402
 import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
+import supp_file_checker  # noqa: E402
 import landing  # noqa: E402
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
@@ -154,10 +155,35 @@ def clear_relevance_state():
         st.session_state.pop(key, None)
 
 
+def screen_raw_counts(study, decision, pace):
+    filename = decision.get('raw_count_file')
+    report = study.get('raw_count_reports', {}).get(filename)
+    if report:
+        return {'raw_counts': 'Reported in GEO', 'count_status': 'raw_counts_reported',
+                'count_terms': 'RAW', 'count_evidence': f"{filename} · {report}"}
+    try:
+        result = supp_file_checker.check_rna_seq(study['gse'], pace)
+    except supp_file_checker.LOOKUP_ERRORS as error:
+        return {'raw_counts': 'Check failed', 'count_status': 'lookup_failed',
+                'count_terms': '', 'count_evidence': str(error)}
+    if result.get('has_rna_seq_counts') is True:
+        evidence = result.get('download_url') or result.get('detail', '')
+        return {'raw_counts': 'Verified', 'count_status': 'raw_counts_reported',
+                'count_terms': 'RAW', 'count_evidence': f"Verified integer raw counts · {evidence}"}
+    if result.get('has_rsem_expected_counts') is True:
+        evidence = result.get('rsem_download_url') or result.get('rsem_detail', '')
+        return {'raw_counts': 'RSEM expected counts only', 'count_status': 'estimated_count_candidate',
+                'count_terms': 'RSEM', 'count_evidence': f"Verified RSEM expected counts · {evidence}"}
+    return {'raw_counts': 'No raw counts verified', 'count_status': 'needs_review',
+            'count_terms': '', 'count_evidence': result.get('detail', '')}
+
+
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=()):
     pace = geo.sample_request_pacer()
     stop = Event()
-    criteria = {'library_strategies': library_strategies} if library_strategies else {}
+    criteria = {'check_raw_counts': True}
+    if library_strategies:
+        criteria['library_strategies'] = library_strategies
 
     def screen_candidate(gse):
         if stop.is_set():
@@ -181,12 +207,14 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             stop.set()
             return {'decision': 'unverified', 'reason': str(error)}, None, "CRC classification failed. Stopped starting new studies."
 
+        counts = screen_raw_counts(study, decision, pace)
         metadata = None
         if decision['decision'] == 'include':
+            study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
             metadata = {'study': study, 'samples': samples, 'series': series, 'records': records}
-        return decision, metadata, None
+        return {**decision, **counts}, metadata, None
 
-    progress = st.progress(0, text="Retrieving study metadata and screening candidates…")
+    progress = st.progress(0, text="Checking CRC relevance and raw-count availability…")
     pending = iter(selected)
     active = {}
     completed = 0
@@ -207,8 +235,11 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
                         continue
                     decision, metadata, warning = result
                     state['rows'][gse] = {'gse': gse, **decision}
+                    previous = state['metadata'].pop(gse, None)
                     if metadata is not None:
                         state['metadata'][gse] = metadata
+                    if metadata != previous:
+                        state.pop('catalog_preview', None)
                     st.session_state[RELEVANCE_RESULT_KEY] = state
                     if warning:
                         st.warning(f"{gse} · {warning}")
@@ -226,6 +257,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         return
     # A change to the screening criteria invalidates prior decisions and review tables.
     prompt_version = relevance.STRATEGY_PROMPT_VERSION if library_strategies else relevance.PROMPT_VERSION
+    prompt_version += relevance.RAW_COUNT_PROMPT_SUFFIX
     state = st.session_state.get(RELEVANCE_RESULT_KEY)
     if (state is None or state.get('prompt_version') != prompt_version
             or state.get('library_strategies', ()) != library_strategies):
@@ -238,10 +270,15 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
                                 value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
         retry = st.checkbox("Retry previously unverified studies", key=RELEVANCE_RETRY_KEY,
-                            help="Retry failed metadata or API requests; validated decisions are not repeated.")
-        pending = [gse for gse in candidates if gse not in rows or (retry and rows[gse]['decision'] == 'unverified')]
+                            help="Retry failed metadata, screening, or raw-count lookups.")
+        pending = [
+            gse for gse in candidates if gse not in rows or (
+                retry and (rows[gse]['decision'] == 'unverified' or rows[gse].get('count_status') == 'lookup_failed')
+            )
+        ]
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
-        label = "Check CRC and library strategy (LLM)" if library_strategies else "Check CRC relevance (LLM)"
+        label = ("Check CRC, library strategy, and raw counts (LLM)" if library_strategies
+                 else "Check CRC relevance and raw counts (LLM)")
         if st.button(label, key="check_crc_relevance", type="primary", disabled=not pending,
                      icon=":material/fact_check:"):
             try:
@@ -260,7 +297,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             fields = ['gse', 'decision']
             if library_strategies:
                 fields.extend(('library_strategy_match', 'matching_gsm'))
-            fields.append('reason')
+            fields.extend(('raw_counts', 'count_evidence', 'reason'))
             table = []
             for row in decisions:
                 values = {key: row[key] for key in ('gse', 'decision', 'reason')}
@@ -268,9 +305,12 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                     check = row.get('strategy_check', {})
                     values.update(library_strategy_match=check.get('status', 'unverified'),
                                   matching_gsm=check.get('gsm', ''))
+                values.update(raw_counts=row.get('raw_counts', 'Not checked'),
+                              count_evidence=row.get('count_evidence', ''))
                 table.append({key: values[key] for key in fields})
             st.dataframe(table, hide_index=True, width="stretch", height=350, column_config={
                 'library_strategy_match': 'Library strategy match', 'matching_gsm': 'Matching GSM',
+                'raw_counts': 'Raw counts', 'count_evidence': 'Count evidence',
             })
             accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
             if accepted:
@@ -361,7 +401,7 @@ def render_catalog_preview(candidates, state):
 
         preview = state.get('catalog_preview')
         if preview and preview['accessions'] == included:
-            st.caption("Review the proposed rows below. Count-file checks are pending.")
+            st.caption("Review the proposed study and sample rows below.")
             studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
             with studies_tab:
                 st.dataframe(preview['studies'], hide_index=True, width="stretch")

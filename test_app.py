@@ -20,6 +20,12 @@ APP = Path(__file__).resolve().with_name("app.py")
 
 
 class SearchBuilderTests(unittest.TestCase):
+    def setUp(self):
+        checker = patch.object(app.supp_file_checker, 'check_rna_seq',
+                               return_value={'has_rna_seq_counts': False, 'has_rsem_expected_counts': False})
+        self.count_checker = checker.start()
+        self.addCleanup(checker.stop)
+
     def make_app(self):
         test = AppTest.from_file(str(APP), default_timeout=25).run()
         test.button(key="open_discovery").click().run()
@@ -224,7 +230,7 @@ class SearchBuilderTests(unittest.TestCase):
         classifier = Mock()
         both_started = Barrier(2, timeout=5)
 
-        def classify(study, samples):
+        def classify(study, samples, **kwargs):
             both_started.wait()
             if study['gse'] == 'GSE1000':
                 return {'decision': 'include', 'reason': 'Actual CRC cohort'}
@@ -238,12 +244,12 @@ class SearchBuilderTests(unittest.TestCase):
              patch.object(geo, 'read_catalog', return_value=[]), \
              patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
              patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory, \
-             patch('supp_file_checker.check_rna_seq', side_effect=AssertionError('Unexpected count check')), \
              patch.object(geo, 'make_condition_classifier', side_effect=AssertionError('Unexpected annotation classifier')):
             test = self.make_app()
             test.button(key='run_search').click().run()
             factory.assert_not_called()
             fetch.assert_not_called()
+            self.count_checker.assert_not_called()
             self.assertFalse(test.button(key='check_crc_relevance').disabled)
             test.button(key='check_crc_relevance').click().run()
             self.assertFalse(test.exception)
@@ -252,6 +258,7 @@ class SearchBuilderTests(unittest.TestCase):
                              {'GSE1000': 'include', 'GSE1001': 'exclude'})
             self.assertEqual(set(result['metadata']), {'GSE1000'})
             self.assertEqual(classifier.classify_relevance.call_count, 2)
+            self.assertEqual(self.count_checker.call_count, 2)
             self.assertIs(fetch.call_args_list[0].args[1], fetch.call_args_list[1].args[1])
             test.run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
@@ -264,7 +271,7 @@ class SearchBuilderTests(unittest.TestCase):
         failure_reported = Event()
         classifier = Mock()
 
-        def classify(study, samples):
+        def classify(study, samples, **kwargs):
             started.wait()
             if study['gse'] == candidates[0]:
                 raise relevance.LLMClassificationError('API unavailable')
@@ -307,7 +314,7 @@ class SearchBuilderTests(unittest.TestCase):
         result = {'decision': 'include', 'crc_samples_present': 'absent',
                   'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'present',
                   'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
-                  'reason': 'Colorectal FAP adenomas qualify', 'evidence': [
+                  'raw_count_file': '', 'reason': 'Colorectal FAP adenomas qualify', 'evidence': [
                       {'gsm': 'GSM1', 'field': 'characteristics', 'quote': samples[0]['characteristics'],
                        'role': relevance.POLYP_ROLE}]}
         transport = Mock(return_value={'id': 'mock-response', 'status': 'completed', 'output': [
@@ -326,7 +333,7 @@ class SearchBuilderTests(unittest.TestCase):
                 test.button(key='check_crc_relevance').click().run()
                 self.assertFalse(test.exception)
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
-                self.assertEqual(state['prompt_version'], relevance.PROMPT_VERSION)
+                self.assertEqual(state['prompt_version'], relevance.PROMPT_VERSION + relevance.RAW_COUNT_PROMPT_SUFFIX)
                 self.assertEqual(state['rows']['GSE1000']['decision'], 'include')
                 self.assertIn('FAP', transport.call_args.args[0]['instructions'])
                 transport.assert_called_once()
@@ -338,6 +345,91 @@ class SearchBuilderTests(unittest.TestCase):
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 transport.assert_called_once()  # valid on-disk classification reused
+
+    def test_raw_counts_use_geo_report_then_fall_back_to_file_verification(self):
+        candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004']
+        filename = 'GSM1_raw_counts.tsv.gz'
+        reported = f'Supplementary files: {filename} contains raw integer counts from RNA-seq.'
+
+        def fetch_series(gse, **kwargs):
+            gsm = f'GSM{candidates.index(gse) + 1}'
+            return (f'^SERIES = {gse}\n!Series_title = Colorectal cancer study\n'
+                    f'!Series_type = Expression profiling by high throughput sequencing\n!Series_sample_id = {gsm}\n')
+
+        def sample_text(gse, target, *args, **kwargs):
+            gsm = f'GSM{candidates.index(gse) + 1}'
+            record = f'^SAMPLE = {gsm}\n!Sample_title = Colorectal cancer\n!Sample_library_strategy = RNA-Seq\n'
+            if gse == 'GSE2000':
+                record += (f'!Sample_supplementary_file_1 = ftp://ftp.ncbi.nlm.nih.gov/geo/samples/GSMnnn/GSM1/suppl/{filename}\n'
+                           f'!Sample_data_processing = {reported}\n')
+            return record
+
+        def classify(body):
+            payload = json.loads(body['input'])
+            gse = payload['gse']
+            self.assertEqual(payload['raw_count_reports'], {filename: reported} if gse == 'GSE2000' else {})
+            selected_file = {'GSE2000': filename, 'GSE2001': 'invented_counts.tsv'}.get(gse, '')
+            result = {'decision': 'include', 'crc_samples_present': 'present',
+                      'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'absent',
+                      'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
+                      'reason': 'CRC samples profiled.', 'evidence': [
+                          {'gsm': payload['samples'][0]['gsm'], 'field': 'title',
+                           'quote': 'Colorectal cancer', 'role': 'crc_cohort'}],
+                      'raw_count_file': selected_file}
+            return {'id': 'mock', 'status': 'completed', 'output': [
+                {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
+
+        fixtures = {
+            'GSE2001': {'has_rna_seq_counts': True, 'detail': 'Integer matrix previewed'},
+            'GSE2002': {'has_rna_seq_counts': False, 'has_rsem_expected_counts': True, 'rsem_detail': 'RSEM matrix previewed'},
+            'GSE2003': {'has_rna_seq_counts': False, 'detail': 'No qualifying files'},
+        }
+
+        def verify(gse, pace):
+            if gse == 'GSE2004':
+                raise OSError('GEO lookup timed out')
+            return fixtures[gse]
+
+        transport = Mock(side_effect=classify)
+        self.count_checker.side_effect = verify
+        with TemporaryDirectory() as folder:
+            classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
+            with (
+                patch.object(geo, 'search_accessions', return_value=iter(candidates)),
+                patch.object(geo, 'read_catalog', return_value=[]),
+                patch.object(geo, 'fetch_geo_series', side_effect=fetch_series),
+                patch.object(geo, 'request_geo_text', side_effect=sample_text),
+                patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
+            ):
+                test = self.make_app()
+                test.button(key='run_search').click().run()
+                transport.assert_not_called()
+                self.count_checker.assert_not_called()
+                test.button(key='check_crc_relevance').click().run()
+                self.assertFalse(test.exception)
+                transport.assert_called()
+                self.assertEqual(transport.call_count, len(candidates))
+                self.assertCountEqual([call.args[0] for call in self.count_checker.call_args_list], candidates[1:])
+                state = test.session_state[app.RELEVANCE_RESULT_KEY]
+                self.assertEqual({gse: row['raw_counts'] for gse, row in state['rows'].items()}, {
+                    'GSE2000': 'Reported in GEO', 'GSE2001': 'Verified', 'GSE2002': 'RSEM expected counts only',
+                    'GSE2003': 'No raw counts verified', 'GSE2004': 'Check failed',
+                })
+                self.assertTrue(all(row['decision'] == 'include' for row in state['rows'].values()))
+                table = test.dataframe[1].value.set_index('gse')
+                self.assertIn(filename, table.loc['GSE2000', 'count_evidence'])
+                self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
+                self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
+
+                self.count_checker.reset_mock()
+                self.count_checker.side_effect = None
+                self.count_checker.return_value = fixtures['GSE2001']
+                test.checkbox(key=app.RELEVANCE_RETRY_KEY).check().run()
+                test.button(key='check_crc_relevance').click().run()
+                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE2004']['raw_counts'], 'Verified')
+                self.assertEqual(self.count_checker.call_args.args[0], 'GSE2004')
+                self.assertEqual(self.count_checker.call_count, 1)
+                self.assertEqual(transport.call_count, len(candidates))
 
     def test_crc_screening_requires_the_selected_library_strategy(self):
         strategies = {
@@ -386,6 +478,7 @@ class SearchBuilderTests(unittest.TestCase):
                 'evidence': [{'gsm': sample['gsm'], 'field': 'title', 'quote': sample['title'],
                               'role': 'other_cancer' if other_cancer else 'crc_cohort'}],
                 'strategy_check': {'status': check[0], 'gsm': check[1]},
+                'raw_count_file': '',
             }
             return {'id': 'mock', 'status': 'completed', 'output': [
                 {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
@@ -435,7 +528,7 @@ class SearchBuilderTests(unittest.TestCase):
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
         classifier = Mock()
 
-        def classify(study, samples):
+        def classify(study, samples, **kwargs):
             if study['gse'] == 'GSE1000':
                 raise relevance.CRCRelevanceValidationError('Invalid study response')
             return {'decision': 'include', 'reason': 'Colorectal sample cohort'}
@@ -477,7 +570,7 @@ class SearchBuilderTests(unittest.TestCase):
             return {'gse': gse, 'title': gse, 'sample_count': len(records[gse]), 'contain_cell_lines': False}, [], '', records[gse]
 
         screening = Mock()
-        screening.classify_relevance.side_effect = lambda study, samples: {
+        screening.classify_relevance.side_effect = lambda study, samples, **kwargs: {
             'decision': 'exclude' if study['gse'] == 'GSE12' else 'include', 'reason': 'Screened',
         }
         annotation = Mock()
@@ -514,7 +607,7 @@ class SearchBuilderTests(unittest.TestCase):
                 study_rows = test.dataframe[-2].value
                 self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
                 self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
-                self.assertEqual(study_rows['count_status'].tolist(), ['', ''])
+                self.assertEqual(study_rows['count_status'].tolist(), ['needs_review', 'needs_review'])
                 sample_rows = test.dataframe[-1].value.set_index('gsm')
                 self.assertEqual(set(sample_rows.index), {'GSM20', 'GSM21'})
                 self.assertEqual(json.loads(sample_rows.loc['GSM20', 'gse_ids']), ['GSE10', 'GSE11', 'GSE9'])
