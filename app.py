@@ -30,6 +30,7 @@ except FileNotFoundError as error:
 import fetch_geo_data as geo  # noqa: E402
 import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
+import catalog_home  # noqa: E402
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
     GEO_LIBRARY_SOURCES,
@@ -467,52 +468,39 @@ def section_header(title, scope):
     )
 
 
-hosted_catalog_counts = st.cache_data(ttl=60, show_spinner=False)(supabase_catalog.counts)
-
-
 def render():
     st.set_page_config(
-        page_title="GEOsift | CRC Study Atlas",
+        page_title="SiftGeo | CRC Study Atlas",
         page_icon="🧬",
         layout="wide",
         initial_sidebar_state="collapsed",
     )
-    if supabase_catalog.enabled():
-        try:
-            catalog_counts = hosted_catalog_counts()
-        except OSError as error:
-            st.error(str(error))
-            st.stop()
-        st.sidebar.caption(
-            f"Supabase catalog · {catalog_counts['studies']:,} studies · {catalog_counts['samples']:,} samples",
-        )
-    st.markdown(
-        """
-        <style>
-        .block-container {max-width: 1440px; padding-top: 2.25rem; padding-bottom: 3rem;}
-        .atlas-kicker {font-size: .72rem; letter-spacing: .15em; font-weight: 750;
-          color: #087f86; margin-bottom: .45rem;}
-        .atlas-title {font-size: clamp(1.85rem, 3vw, 2.65rem); font-weight: 750;
-          line-height: 1.13; letter-spacing: -.035em; margin: 0 0 .5rem;}
-        .atlas-description {max-width: 780px; color: #64748b; font-size: .99rem;
-          line-height: 1.5; margin-bottom: .15rem;}
-        .preview-banner {display:flex; align-items:center; gap:.55rem; padding:.68rem .85rem;
-          border:1px solid #b8e2dc; background:#ecf8f5; color:#11665c; border-radius:9px;
-          font-size:.84rem; font-weight:600; margin: .15rem 0 .2rem;}
-        .preview-dot {height:8px; width:8px; background:#169481; border-radius:50%; flex:none;}
-        .section-heading {display:flex; align-items:center; gap:.55rem; flex-wrap:wrap; margin-bottom:.15rem;}
-        .section-title {font-size:1.14rem; font-weight:700; letter-spacing:-.015em;}
-        .scope-tag {font-size:.66rem; color:#52657a; border:1px solid #dce5ed; padding: 3px 7px;
-          border-radius:99px; background:#f3f6fa; font-weight:650; margin-left:auto; white-space:nowrap;}
-        .st-key-gse_panel, .st-key-gsm_panel, .st-key-review_panel, .st-key-discovery_results_panel, .st-key-crc_relevance_panel, .st-key-catalog_preview_panel {
-          border-radius:14px; background:#ffffff;}
-        [data-testid="stMetricValue"] {font-size:1.6rem; font-weight:650;}
-        @media (max-width: 700px) {.block-container {padding-top: 1.2rem; padding-left: .85rem;
-          padding-right:.85rem;} .scope-tag {margin-left:0;}}
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.html(APP_ROOT / "app.css")
+
+    hosted = supabase_catalog.enabled()
+    try:
+        if hosted:
+            studies, sample_count = catalog_home.hosted_overview()
+        else:
+            studies, sample_count = catalog_home.local_overview(geo.STUDY_CATALOG, geo.SAMPLE_METADATA)
+    except (OSError, ValueError, csv.Error) as error:
+        catalog_error = str(error)
+        catalog_home.render_hero("supabase" if hosted else "local")
+    else:
+        catalog_error = None
+        catalog_home.render_hero("supabase" if hosted else "local", len(studies), sample_count)
+
+    catalog_tab, discovery_tab = st.tabs(["Study catalog", "GEO discovery"], key="sift_workspace")
+    with catalog_tab:
+        if catalog_error is not None:
+            st.error(catalog_error)
+        else:
+            catalog_home.render_catalog(studies)
+    with discovery_tab:
+        render_discovery()
+
+
+def render_discovery():
     try:
         defaults = widget_defaults()
         recommendations = load_strategy_recommendations()
@@ -533,21 +521,10 @@ def render():
 
     header, action = st.columns([5, 1], vertical_alignment="center")
     with header:
-        st.markdown(
-            '<div class="atlas-kicker">CRC STUDY ATLAS &nbsp;/&nbsp; DISCOVERY</div>'
-            '<h1 class="atlas-title">GEOsift</h1>'
-            '<div class="atlas-description">Discover new GEO Series accessions using your search criteria '
-            'and exclude studies already saved in the CRC catalog.</div>',
-            unsafe_allow_html=True,
-        )
+        st.subheader("Find new GEO studies", anchor=False)
     with action:
         st.button("Reset defaults", key="reset_search", icon=":material/restart_alt:",
                   on_click=reset_defaults, width="stretch")
-    st.markdown(
-        '<div class="preview-banner"><span class="preview-dot"></span>'
-        'Accession discovery followed by optional LLM CRC screening.</div>',
-        unsafe_allow_html=True,
-    )
 
     inputs, preview = st.columns([1.65, 1], gap="large")
     with inputs:

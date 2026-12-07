@@ -52,6 +52,15 @@ def counts():
     return result
 
 
+def overview():
+    with reader() as connection:
+        studies = connection.execute(
+            "SELECT gse, title, geo_experiment_type, sample_count FROM crc_catalog.studies",
+        ).fetchall()
+        sample_count = connection.execute("SELECT count(*) AS samples FROM crc_catalog.samples").fetchone()["samples"]
+    return studies, sample_count
+
+
 def saved_studies():
     with reader() as connection:
         rows = connection.execute("SELECT gse FROM crc_catalog.studies").fetchall()

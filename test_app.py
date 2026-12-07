@@ -25,6 +25,40 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertFalse(test.exception)
         return test
 
+    def test_catalog_landing_shows_hosted_totals_search_and_pagination(self):
+        studies = [
+            {
+                "gse": f"GSE{2000 + index}",
+                "title": f"Catalog entry {index} <draft>",
+                "geo_experiment_type": "RNA profiling",
+                "sample_count": "4",
+            }
+            for index in range(1, 13)
+        ]
+        with (
+            patch.object(app.supabase_catalog, "enabled", return_value=True),
+            patch.object(app.catalog_home, "hosted_overview", return_value=(studies, 1234)),
+            patch.object(app.catalog_home, "local_overview", side_effect=AssertionError("Unexpected local catalog read")),
+        ):
+            test = self.make_app()
+            self.assertEqual([tab.label for tab in test.tabs[:2]], ["Study catalog", "GEO discovery"])
+            self.assertFalse(test.button(key="run_search").disabled)
+            original = "".join(block.proto.body for block in test.get("html"))
+            self.assertIn("Connected to Supabase", original)
+            self.assertIn("1,234", original)
+            self.assertIn("GSE2012", original)
+            self.assertNotIn("GSE2001", original)
+            self.assertIn("&lt;draft&gt;", original)
+            test.button(key="catalog_next").click().run()
+            second = "".join(block.proto.body for block in test.get("html"))
+            self.assertIn("GSE2001", second)
+            self.assertTrue(test.button(key="catalog_next").disabled)
+            test.text_input(key="catalog_filter").set_value("catalog entry 12").run()
+            filtered = "".join(block.proto.body for block in test.get("html"))
+            self.assertIn("GSE2012", filtered)
+            self.assertNotIn("GSE2001", filtered)
+            self.assertTrue(any("1–1 of 1 study" in caption.value for caption in test.caption))
+
     def test_defaults_use_the_existing_configuration_and_complete_vocabularies(self):
         test = self.make_app()
         self.assertEqual(test.text_input(key="search_species").value, "Homo sapiens")
