@@ -10,12 +10,12 @@ from tempfile import NamedTemporaryFile
 from jsonschema import Draft202012Validator
 
 from llm_condition_classifier import (
-    ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
+    CACHE_ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
     json_text, normalize_quote, object_schema,
 )
 
 
-DEFAULT_CACHE = ROOT / 'local_rebuild_inputs' / 'llm_crc_relevance_cache'
+DEFAULT_CACHE = CACHE_ROOT / 'llm_crc_relevance_cache'
 COUNT_PREVIEW_SCHEMA = object_schema({
     'header_row': {'type': 'integer'},
     'feature_column': {'type': 'integer'},

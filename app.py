@@ -25,13 +25,6 @@ if __name__ == "__main__":
         st.secrets.get("SUPABASE_DATABASE_URL")
     except FileNotFoundError:
         pass
-try:
-    from crc_catalog_paths import ROOT
-except FileNotFoundError as error:
-    if __name__ != "__main__":
-        raise
-    st.error(str(error))
-    st.stop()
 import fetch_geo_data as geo  # noqa: E402
 import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
@@ -117,13 +110,9 @@ RAW_COUNT_SOURCES = {
 }
 
 
-def discover_candidates(query, catalog_path=None, *, limit=DEFAULT_LIMIT):
+def discover_candidates(query, *, limit=DEFAULT_LIMIT):
     """Collect up to the requested number of unique, unsaved GSE accessions."""
-    if catalog_path is None and supabase_catalog.enabled():
-        saved = supabase_catalog.saved_studies()
-    else:
-        path = geo.STUDY_CATALOG if catalog_path is None else Path(catalog_path)
-        saved = {value.strip().upper() for value in geo.read_catalog(path) if value.strip()}
+    saved = supabase_catalog.saved_studies()
     if any(not geo.GSE.fullmatch(value) for value in saved):
         raise ValueError("The existing catalog contains an invalid GSE accession.")
     seen = set()
@@ -388,31 +377,20 @@ def prepare_catalog_preview(included, retained, classifier):
     """Build the proposed study and sample rows from the retained GEO records."""
     records_by_study = {gse: retained[gse]['records'] for gse in included}
     included_samples = {gsm for records in records_by_study.values() for gsm in records}
-    remote_catalog = supabase_catalog.enabled()
-    if remote_catalog:
-        saved, existing_samples = supabase_catalog.preview_inputs(included, included_samples)
-        existing_fields = list(supabase_catalog.STUDY_FIELDS)
-    else:
-        existing_fields, existing_studies = geo.read_catalog_rows(geo.STUDY_CATALOG)
-        saved = {row['gse'].strip().upper() for row in existing_studies}
+    saved, existing_samples = supabase_catalog.preview_inputs(included, included_samples)
     already_saved = saved.intersection(included)
     if already_saved:
         raise ValueError(f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again.")
 
     studies = [dict(retained[gse]['study']) for gse in included]
-    if remote_catalog:
-        sample_fields, merged_samples = geo.merge_accepted_sample_rows(
-            supabase_catalog.SAMPLE_FIELDS, existing_samples, studies, records_by_study,
-            source="Supabase catalog",
-        )
-    else:
-        sample_fields, merged_samples = geo.merge_accepted_samples(
-            geo.SAMPLE_METADATA, studies, records_by_study, merge=True,
-        )
+    sample_fields, merged_samples = geo.merge_accepted_sample_rows(
+        supabase_catalog.SAMPLE_FIELDS, existing_samples, studies, records_by_study,
+        source="Supabase catalog",
+    )
     samples = [{field: row.get(field, '') for field in sample_fields}
                for row in merged_samples if row['gsm'] in included_samples]
 
-    study_fields = list(dict.fromkeys([*existing_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
+    study_fields = list(dict.fromkeys([*supabase_catalog.STUDY_FIELDS, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
 
     def annotate(study):
         sample_metadata = [

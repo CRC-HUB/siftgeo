@@ -19,10 +19,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from dotenv import dotenv_values
 from jsonschema import Draft202012Validator
 
-from crc_catalog_paths import ROOT
-
+APP_ROOT = Path(__file__).resolve().parents[2]
+CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6.1-terra'
-DEFAULT_CACHE = ROOT / 'local_rebuild_inputs' / 'llm_condition_cache'
+DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
 PROMPT_VERSION = 'geo-study-annotations-v3'
 SAMPLE_FIELDS = ('title', 'characteristics')
@@ -353,10 +353,7 @@ class OpenAIConditionClassifier:
 
     @classmethod
     def from_env(cls):
-        # Resolve from the project root, even when GEOsift runs in its own
-        # directory. Explicit environment variables take precedence. Do not
-        # copy file-based credentials into the global process environment.
-        local = dotenv_values(ROOT / '.env', interpolate=False, encoding='utf-8-sig')
+        local = dotenv_values(APP_ROOT / '.env', interpolate=False, encoding='utf-8-sig')
         api_key = os.environ.get('OPENAI_API_KEY', local.get('OPENAI_API_KEY') or '').strip()
         model = os.environ.get('GEO_LLM_MODEL', local.get('GEO_LLM_MODEL') or DEFAULT_MODEL)
         return cls(api_key, model)

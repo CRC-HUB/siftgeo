@@ -3,8 +3,8 @@
 from gzip import compress
 from io import BufferedReader, BytesIO
 from pathlib import Path
-import hashlib
 import json
+import os
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import unittest
@@ -32,6 +32,12 @@ class SearchBuilderTests(unittest.TestCase):
                                return_value={'has_rna_seq_counts': False, 'has_rsem_expected_counts': False})
         self.count_checker = checker.start()
         self.addCleanup(checker.stop)
+        counts = patch.object(app.landing, 'hosted_counts', return_value={'studies': 768, 'samples': 13631})
+        counts.start()
+        self.addCleanup(counts.stop)
+        saved = patch.object(app.supabase_catalog, 'saved_studies', return_value=set())
+        self.saved_studies = saved.start()
+        self.addCleanup(saved.stop)
 
     def make_app(self):
         test = AppTest.from_file(str(APP), default_timeout=25).run()
@@ -40,11 +46,7 @@ class SearchBuilderTests(unittest.TestCase):
         return test
 
     def test_welcome_shows_supabase_counts_and_links_to_discovery(self):
-        with (
-            patch.object(app.supabase_catalog, "enabled", return_value=True),
-            patch.object(app.landing, "hosted_counts", return_value={"studies": 768, "samples": 13631}),
-            patch.object(app.landing, "local_counts", side_effect=AssertionError("Unexpected local catalog read")),
-        ):
+        with patch.object(geo, "read_catalog_rows", side_effect=AssertionError("Unexpected local catalog read")):
             test = AppTest.from_file(str(APP), default_timeout=25).run()
             self.assertFalse(test.exception)
             markup = "".join(block.proto.body for block in test.get("html"))
@@ -83,9 +85,7 @@ class SearchBuilderTests(unittest.TestCase):
         }))
 
     def test_editing_fields_updates_the_preview_without_any_network_or_catalog_writes(self):
-        paths = [geo.DEFAULT_SEARCH_CONFIG, app.ROOT / "Geo_studies_metadata.csv",
-                 app.ROOT / "geo_sample_metadata.csv"]
-        before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
+        before = geo.DEFAULT_SEARCH_CONFIG.read_bytes()
         with patch.object(geo, "request_entrez", side_effect=AssertionError("Unexpected Entrez request")), \
              patch.object(geo, "fetch_geo_series", side_effect=AssertionError("Unexpected GEO retrieval")), \
              patch.object(geo, "fetch_study", side_effect=AssertionError("Unexpected GSM retrieval")):
@@ -119,7 +119,8 @@ class SearchBuilderTests(unittest.TestCase):
             defaults = app.widget_defaults()
             self.assertEqual(test.multiselect(key="search_terms").value, defaults["search_terms"])
             self.assertEqual(test.number_input(key="search_limit").value, defaults["search_limit"])
-        self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths])
+        self.assertEqual(before, geo.DEFAULT_SEARCH_CONFIG.read_bytes())
+        self.saved_studies.assert_not_called()
 
     def test_empty_search_terms_do_not_produce_an_exportable_draft(self):
         test = self.make_app()
@@ -130,11 +131,9 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertTrue(test.button(key="run_search").disabled)
 
     def test_discovery_pages_until_the_limit_of_unique_new_accessions(self):
-        source_paths = [geo.DEFAULT_SEARCH_CONFIG, geo.STUDY_CATALOG, app.ROOT / "geo_sample_metadata.csv"]
-        before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in source_paths]
         accessions = [f"GSE{100000+i}" for i in range(405)]
         accessions[202] = accessions[200]
-        saved = [accessions[0].lower(), *accessions[1:200], " GSE100201 ", "GSE999999"]
+        saved = {*accessions[:200], accessions[201], "GSE999999"}
 
         search_accessions = geo.search_accessions
 
@@ -155,7 +154,7 @@ class SearchBuilderTests(unittest.TestCase):
 
         with patch.object(geo, "request_entrez", side_effect=entrez) as request, \
              patch.object(geo, "search_accessions", search_already_loaded_by_streamlit), \
-             patch.object(geo, "read_catalog", return_value=saved) as catalog, \
+             patch.object(app.supabase_catalog, "saved_studies", return_value=saved) as catalog, \
              patch.object(geo, "fetch_geo_series", side_effect=AssertionError("Unexpected GSE retrieval")), \
              patch.object(geo, "fetch_study", side_effect=AssertionError("Unexpected GSM retrieval")), \
              patch.object(geo, "make_condition_classifier", side_effect=AssertionError("Unexpected LLM")), \
@@ -176,7 +175,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertTrue(any("2 of 2 requested" in caption.value for caption in test.caption))
             self.assertEqual(test.number_input(key=app.RELEVANCE_LIMIT_KEY).max, 2)
             self.assertEqual(request.call_count, 3)
-            catalog.assert_called_once_with(geo.STUDY_CATALOG)
+            catalog.assert_called_once_with()
             test.run()
             self.assertEqual(request.call_count, 3)
             test.number_input(key="search_limit").set_value(1).run()
@@ -189,11 +188,9 @@ class SearchBuilderTests(unittest.TestCase):
             test.multiselect(key="search_terms").set_value(["colon cancer"]).run()
             self.assertTrue(any("parameters have changed" in msg.value for msg in test.info))
             self.assertEqual(request.call_count, 6)
-        self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in source_paths])
 
     def test_hosted_discovery_excludes_saved_studies_without_using_local_csv(self):
         with (
-            patch.object(app.supabase_catalog, "enabled", return_value=True),
             patch.object(app.supabase_catalog, "saved_studies", return_value={"GSE9"}),
             patch.object(geo, "read_catalog", side_effect=AssertionError("Attempted a local CSV read")),
             patch.object(geo, "search_accessions", return_value=iter(["GSE9", "GSE10", "GSE11"])),
@@ -212,7 +209,6 @@ class SearchBuilderTests(unittest.TestCase):
         classifier = Mock()
         classifier.classify_study.return_value = {"treatment_type": "none_reported"}
         with (
-            patch.object(app.supabase_catalog, "enabled", return_value=True),
             patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {"GSM20": existing_sample})) as inputs,
             patch.object(geo, "read_catalog_rows", side_effect=AssertionError("Attempted a local CSV read")),
             patch.object(geo, "merge_accepted_samples", side_effect=AssertionError("Attempted a local CSV read")),
@@ -231,9 +227,26 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertTrue(any("Network unavailable" in msg.value for msg in test.error))
             self.assertNotIn(app.DISCOVERY_RESULT_KEY, test.session_state)
 
+    def test_missing_supabase_url_is_visible_and_blocks_discovery(self):
+        with patch.dict(os.environ, {"SUPABASE_DATABASE_URL": ""}):
+            with self.assertRaisesRegex(OSError, "Set SUPABASE_DATABASE_URL") as failure:
+                app.supabase_catalog.counts()
+        with (
+            patch.object(app.landing, "hosted_counts", side_effect=failure.exception),
+            patch.object(app.supabase_catalog, "saved_studies", side_effect=failure.exception),
+            patch.object(geo, "search_accessions") as search,
+        ):
+            test = AppTest.from_file(str(APP), default_timeout=25).run()
+            self.assertFalse(test.exception)
+            self.assertIn("Set SUPABASE_DATABASE_URL", test.error[0].value)
+            test.button(key="open_discovery").click().run()
+            test.button(key="run_search").click().run()
+            self.assertFalse(test.exception)
+            self.assertIn("Set SUPABASE_DATABASE_URL", test.error[0].value)
+            self.assertNotIn(app.DISCOVERY_RESULT_KEY, test.session_state)
+            search.assert_not_called()
+
     def test_crc_screening_requires_explicit_click_and_never_updates_catalog(self):
-        paths = [geo.STUDY_CATALOG, geo.SAMPLE_METADATA]
-        before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
         classifier = Mock()
         both_started = Barrier(2, timeout=5)
 
@@ -248,7 +261,6 @@ class SearchBuilderTests(unittest.TestCase):
         def metadata(gse, pace):
             return {'gse': gse}, [{'gsm': 'GSM1'}], 'series text', {'GSM1': {}}
         with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000', 'GSE1001'])), \
-             patch.object(geo, 'read_catalog', return_value=[]), \
              patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
              patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory, \
              patch.object(geo, 'make_condition_classifier', side_effect=AssertionError('Unexpected annotation classifier')):
@@ -270,7 +282,7 @@ class SearchBuilderTests(unittest.TestCase):
             test.run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
             self.assertEqual(fetch.call_count, 2)
-        self.assertEqual(before, [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths])
+        self.saved_studies.assert_called_once_with()
 
     def test_crc_classifier_failure_stops_remaining_requests(self):
         candidates = [f'GSE{1000 + i}' for i in range(app.RELEVANCE_WORKERS + 2)]
@@ -297,7 +309,6 @@ class SearchBuilderTests(unittest.TestCase):
             return {'gse': gse}, [], '', {}
 
         with patch.object(geo, 'search_accessions', return_value=iter(candidates)), \
-             patch.object(geo, 'read_catalog', return_value=[]), \
              patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
              patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier), \
              patch.object(app.st, 'warning', side_effect=capture_warning):
@@ -329,7 +340,6 @@ class SearchBuilderTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
             with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000'])), \
-                 patch.object(geo, 'read_catalog', return_value=[]), \
                  patch.object(relevance, 'fetch_candidate_metadata', return_value=(study, samples, '', {})), \
                  patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory:
                 test = self.make_app()
@@ -459,7 +469,6 @@ class SearchBuilderTests(unittest.TestCase):
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
             with (
                 patch.object(geo, 'search_accessions', return_value=iter(candidates)),
-                patch.object(geo, 'read_catalog', return_value=[]),
                 patch.object(geo, 'fetch_geo_series', side_effect=fetch_series),
                 patch.object(geo, 'request_geo_text', side_effect=sample_text),
                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
@@ -726,7 +735,6 @@ class SearchBuilderTests(unittest.TestCase):
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
             with (
                 patch.object(geo, 'search_accessions', return_value=iter(strategies)) as search,
-                patch.object(geo, 'read_catalog', return_value=[]),
                 patch.object(geo, 'fetch_geo_series', side_effect=fetch_series),
                 patch.object(geo, 'fetch_study', side_effect=fetch_study),
                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
@@ -777,7 +785,6 @@ class SearchBuilderTests(unittest.TestCase):
             return {'gse': gse}, [], '', {}
 
         with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000', 'GSE1001'])), \
-             patch.object(geo, 'read_catalog', return_value=[]), \
              patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata), \
              patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier):
             test = self.make_app()
@@ -813,47 +820,44 @@ class SearchBuilderTests(unittest.TestCase):
             'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'none_reported',
         }
 
-        with TemporaryDirectory() as folder:
-            catalog = Path(folder) / 'studies.csv'
-            samples = Path(folder) / 'samples.csv'
-            catalog.write_text('gse,title\nGSE9,Existing study\n', encoding='utf-8')
-            samples.write_text('gsm,gse_ids,title,sample_class,cohort_group\n'
-                               'GSM20,"[""GSE9""]",Curated title,crc_tumor,colorectal_cancer\n', encoding='utf-8')
-            before = (catalog.read_bytes(), samples.read_bytes())
-
-            with patch.object(geo, 'STUDY_CATALOG', catalog), patch.object(geo, 'SAMPLE_METADATA', samples), \
-                 patch.object(geo, 'search_accessions', side_effect=lambda query: iter(candidates)), \
-                 patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
-                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=screening), \
-                 patch.object(geo, 'make_condition_classifier', return_value=annotation) as create_classifier:
-                test = self.make_app()
-                test.button(key='run_search').click().run()
-                test.button(key='check_crc_relevance').click().run()
-                create_classifier.assert_not_called()
-                test.button(key='prepare_catalog_preview').click().run()
-                self.assertFalse(test.exception)
-                self.assertFalse(test.error)
-                create_classifier.assert_called_once_with('llm')
-                self.assertEqual(fetch.call_count, len(candidates))
-                public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_study.call_args_list}
-                self.assertEqual(set(public_metadata), {'GSE10', 'GSE11'})
-                self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
-                study_rows = test.dataframe[-2].value
-                self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
-                self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
-                self.assertEqual(study_rows['count_status'].tolist(), ['needs_review', 'needs_review'])
-                sample_rows = test.dataframe[-1].value.set_index('gsm')
-                self.assertEqual(set(sample_rows.index), {'GSM20', 'GSM21'})
-                self.assertEqual(json.loads(sample_rows.loc['GSM20', 'gse_ids']), ['GSE10', 'GSE11', 'GSE9'])
-                self.assertEqual(sample_rows.loc['GSM20', 'title'], 'Curated title')
-                self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
-                self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
-                test.run()
-                self.assertEqual(annotation.classify_study.call_count, 2)
-                test.button(key='run_search').click().run()
-                self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
-
-            self.assertEqual((catalog.read_bytes(), samples.read_bytes()), before)
+        existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, '')
+        existing_sample.update(gsm='GSM20', gse_ids='["GSE9"]', title='Curated title',
+                               sample_class='crc_tumor', cohort_group='colorectal_cancer')
+        with (
+            patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {'GSM20': existing_sample})) as inputs,
+            patch.object(geo, 'search_accessions', side_effect=lambda query: iter(candidates)),
+            patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch,
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=screening),
+            patch.object(geo, 'make_condition_classifier', return_value=annotation) as create_classifier,
+        ):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            create_classifier.assert_not_called()
+            inputs.assert_not_called()
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception)
+            self.assertFalse(test.error)
+            create_classifier.assert_called_once_with('llm')
+            inputs.assert_called_once_with(('GSE10', 'GSE11'), {'GSM20', 'GSM21'})
+            self.assertEqual(fetch.call_count, len(candidates))
+            public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_study.call_args_list}
+            self.assertEqual(set(public_metadata), {'GSE10', 'GSE11'})
+            self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
+            study_rows = test.dataframe[-2].value
+            self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
+            self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
+            self.assertEqual(study_rows['count_status'].tolist(), ['needs_review', 'needs_review'])
+            sample_rows = test.dataframe[-1].value.set_index('gsm')
+            self.assertEqual(set(sample_rows.index), {'GSM20', 'GSM21'})
+            self.assertEqual(json.loads(sample_rows.loc['GSM20', 'gse_ids']), ['GSE10', 'GSE11', 'GSE9'])
+            self.assertEqual(sample_rows.loc['GSM20', 'title'], 'Curated title')
+            self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
+            self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
+            test.run()
+            self.assertEqual(annotation.classify_study.call_count, 2)
+            test.button(key='run_search').click().run()
+            self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
 
     def test_knowledge_map_resolves_valid_strategies_and_combines_sources(self):
         recommendations = app.load_strategy_recommendations()

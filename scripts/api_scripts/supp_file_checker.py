@@ -1314,9 +1314,7 @@ def read_accessions(values, input_path):
     return accessions
 
 
-def check_accessions(accessions, pace, workers, *, include_normalized, skip_series_matrix=False):
-    accessions = list(accessions)
-    exclusions = bulk_review_exclusions(accessions, geo.STUDY_CATALOG)
+def check_accessions(accessions, pace, workers, *, exclusions, include_normalized, skip_series_matrix=False):
     fields = OUTPUT_FIELDS + (NORMALIZED_FIELDS if include_normalized else ())
     for gse, detail in exclusions.items():
         status_fields = (False, "", "", "skipped", detail)
@@ -1340,7 +1338,12 @@ def check_accessions(accessions, pace, workers, *, include_normalized, skip_seri
 
 
 def bulk_review_exclusions(accessions, catalog_path):
-    sys.path.insert(0, str(geo.ROOT / "app"))
+    atlas_app = catalog_path.resolve().parent / "app"
+    if not (atlas_app / "assay_classification.py").is_file():
+        atlas_app = geo.APP_ROOT.parent / "CRC_platform" / "app"
+    if not (atlas_app / "assay_classification.py").is_file():
+        raise OSError("Bulk review requires the CRC_platform assay classification module.")
+    sys.path.insert(0, str(atlas_app))
     from assay_classification import study_assays
 
     _, studies = geo.read_catalog_rows(catalog_path)
@@ -1363,6 +1366,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gse", nargs="*", help="GEO Series accessions")
     parser.add_argument("--input", type=Path, help="Text list of accessions or a CSV with a gse column")
+    parser.add_argument("--catalog", type=Path, required=True, help="Study snapshot CSV for bulk RNA-seq classification")
     parser.add_argument("--output", type=Path, default=Path("geo_rnaseq_counts_availability.csv"),
                         help="New CSV report path (default: %(default)s)")
     parser.add_argument("--include-normalized", action="store_true",
@@ -1378,6 +1382,7 @@ def main(argv=None):
         parser.error("--workers must be positive")
     try:
         accessions = read_accessions(args.gse, args.input)
+        exclusions = bulk_review_exclusions(accessions, args.catalog)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         pace = geo.sample_request_pacer()
         counts = defaultdict(int)
@@ -1388,7 +1393,7 @@ def main(argv=None):
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             stream.flush()
-            scan_options = {"include_normalized": args.include_normalized}
+            scan_options = {"exclusions": exclusions, "include_normalized": args.include_normalized}
             if args.skip_series_matrix:
                 scan_options["skip_series_matrix"] = True
             for result in check_accessions(accessions, pace, args.workers, **scan_options):

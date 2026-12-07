@@ -1,10 +1,7 @@
 """SiftGeo welcome page and live catalog totals."""
 
-import csv
-
 import streamlit as st
 
-import fetch_geo_data as geo
 import supabase_catalog
 
 
@@ -63,23 +60,15 @@ DISCOVERY_OVERVIEW = """
 """
 
 
-@st.cache_data(ttl=60, max_entries=8, show_spinner=False)
-def local_counts(study_path, sample_path):
-    _, studies = geo.read_catalog_rows(study_path)
-    _, samples = geo.read_sample_export(sample_path)
-    return {"studies": len(studies), "samples": len(samples)}
-
-
 @st.cache_data(ttl=60, show_spinner=False)
 def hosted_counts():
     return supabase_catalog.counts()
 
 
 def render(on_open):
-    hosted = supabase_catalog.enabled()
     try:
-        counts = hosted_counts() if hosted else local_counts(geo.STUDY_CATALOG, geo.SAMPLE_METADATA)
-    except (OSError, ValueError, csv.Error) as error:
+        counts = hosted_counts()
+    except OSError as error:
         counts = None
         message = str(error)
 
@@ -88,12 +77,10 @@ def render(on_open):
         study_count = "—"
         samples = ""
     else:
-        status, tone = ("Connected to Supabase", "connected") if hosted else ("Local catalog", "local")
+        status, tone = "Connected to Supabase", "connected"
         study_count = f"{counts['studies']:,}"
         samples = f"<p class='sift-sample-total'><strong>{counts['samples']:,}</strong> saved samples</p>"
 
-    catalog_type = "Supabase database" if hosted else "Local catalog"
-    source = "the CRC Atlas database in Supabase" if hosted else "the local CRC Atlas catalog"
     with st.container(key="sift_welcome"):
         st.html(f"""
             <div class="sift-masthead">
@@ -119,7 +106,7 @@ def render(on_open):
                       </h1>
                       {samples}
                       <p class="sift-welcome-description">
-                        SiftGeo uses {source} to count saved
+                        SiftGeo uses the CRC Atlas database in Supabase to count saved
                         studies and skip duplicate GEO results.
                       </p>
                     </div>
@@ -155,7 +142,7 @@ def render(on_open):
                         <div class="sift-node-icon sift-node-icon--catalog">
                           <span class="sift-database"></span>
                         </div>
-                        <strong>CRC Atlas</strong><small>{catalog_type}</small>
+                        <strong>CRC Atlas</strong><small>Supabase database</small>
                       </div>
                     </div>
                 """)

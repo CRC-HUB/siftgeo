@@ -14,13 +14,13 @@ SiftGeo uses a large language model (LLM) to screen GEO Series (GSE) records fro
 
 For selected studies, SiftGeo helps build a standardized database of the biological metadata reported for each study and its samples. The review records capture sample types, biological material, cohort groups, treatments, and experimental comparisons. SiftGeo also checks whether raw or RSEM counts are available.
 
-The hosted application connects to the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_atlas) study and sample database in Supabase. It uses that catalog to identify studies that are already recorded.
+SiftGeo reads the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_atlas) study and sample catalog in Supabase to show catalog totals, skip saved studies, and prepare review tables.
 
 **[Open SiftGeo](https://siftgeo.streamlit.app/)**
 
 ## Run locally
 
-Use a sibling `CRC_platform` folder containing `Geo_studies_metadata.csv` and `geo_sample_metadata.csv`, or point `CRC_PLATFORM_ROOT` to their directory. To read the catalog from Supabase, set `SUPABASE_DATABASE_URL`. Set `OPENAI_API_KEY` to enable AI screening.
+Set `SUPABASE_DATABASE_URL` to the read-only CRC Atlas Postgres connection string in the environment or in `.streamlit/secrets.toml`. Set `OPENAI_API_KEY` in the environment or in the app's `.env` file to enable AI screening. SiftGeo stores screening and count-verification caches under `local_rebuild_inputs/` in this checkout.
 
 Run these commands from the SiftGeo checkout.
 

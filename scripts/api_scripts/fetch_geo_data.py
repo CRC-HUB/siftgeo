@@ -113,9 +113,7 @@ from urllib.parse import unquote, urlencode, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import xml.etree.ElementTree as ET
 
-from crc_catalog_paths import ROOT
-
-
+APP_ROOT = Path(__file__).resolve().parents[2]
 GEO_URL = 'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi'
 USER_AGENT = 'CRC-GEO-supplement-fetch/1.0'
 TRUSTED_HOSTS = {'ftp.ncbi.nlm.nih.gov', 'www.ncbi.nlm.nih.gov'}
@@ -150,10 +148,8 @@ RAW_UNAVAILABLE = re.compile(
 )
 COUNT_FIELDS = ('count_status', 'count_terms', 'count_evidence')
 
-DEFAULT_COUNT_FILES = ROOT / "input_data" / "GEO_count_files"
-DEFAULT_SAMPLE_OUTPUT = ROOT / "geo_sample_metadata_by_gse.csv"
-SAMPLE_METADATA = ROOT / "geo_sample_metadata.csv"
-STUDY_CATALOG = ROOT / "Geo_studies_metadata.csv"
+DEFAULT_COUNT_FILES = APP_ROOT / "input_data" / "GEO_count_files"
+DEFAULT_SAMPLE_OUTPUT = APP_ROOT / "geo_sample_metadata_by_gse.csv"
 ENTREZ_URL = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils'
 GSE = re.compile(r"GSE\d+")
 SERIES_SAMPLE = re.compile(r"^!Series_sample_id\s*=\s*(GSM\d+)\s*$", re.I | re.M)
@@ -1214,10 +1210,9 @@ def read_study_samples(database, studies):
 
 
 def seq_type_study_texts(catalog=None, *, database=None):
-    source = catalog or STUDY_CATALOG
     studies = {}
-    if catalog is not None or source.is_file():
-        _, rows = read_catalog_rows(source)
+    if catalog is not None:
+        _, rows = read_catalog_rows(catalog)
         studies.update((row["gse"].strip().upper(), (row.get("title", ""), row.get("geo_overall_design", "")))
                        for row in rows if row.get("gse"))
     if database is not None:
@@ -1323,7 +1318,7 @@ def export_samples(database, studies, output, pace, *, merge=False, catalog=None
 
 
 def backfill_biosamples(args, pace):
-    output = (args.output or SAMPLE_METADATA).resolve()
+    output = args.output.resolve()
     _, rows = read_sample_export(output)
     if args.dry_run:
         print(f"Selected {len(rows):,} saved GEO samples.")
@@ -1348,7 +1343,7 @@ def backfill_biosamples(args, pace):
 
 
 def backfill_seq_types(args, pace):
-    output = (args.output or SAMPLE_METADATA).resolve()
+    output = args.output.resolve()
     _, rows = read_sample_export(output)
     if args.dry_run:
         print(f"Selected {len(rows):,} saved GEO samples.")
@@ -1545,6 +1540,8 @@ def run_files(args, parser):
 
 def run_samples(args, parser):
     if args.biosample_only or args.seq_type_only:
+        if args.output is None:
+            parser.error('Specify the existing sample CSV with --output for a backfill.')
         if args.biosample_only and (args.gse or args.catalog is not None or args.merge or args.limit is not None):
             parser.error("--biosample-only reads the saved CSV and takes only --output or --dry-run.")
         if args.seq_type_only and (args.gse or args.merge or args.limit is not None):
@@ -1761,7 +1758,7 @@ def search_accessions(query):
     if search.get('errorlist'):
         raise ValueError(f'GEO query contains unrecognized terms: {search["errorlist"]}')
     total = int(search['count'])
-    print(f'GEO search matched {total} series before CSV exclusions.', flush=True)
+    print(f'GEO search matched {total} series before excluding saved accessions.', flush=True)
     for start in range(0, total, 200):
         time.sleep(0.4)
         result = entrez_json(
@@ -3570,9 +3567,11 @@ def run_search(args, parser):
     if args.classify_conditions:
         if args.audit or args.merge or args.exclude_csv or args.output is None:
             parser.error('--classify-conditions requires a separate --output review CSV, not --audit or --merge')
+        if args.input is None or args.sample_metadata is None:
+            parser.error('--classify-conditions requires explicit --input and --sample-metadata CSV paths')
         try:
-            source = args.input or STUDY_CATALOG
-            sample_csv = args.sample_metadata or SAMPLE_METADATA
+            source = args.input
+            sample_csv = args.sample_metadata
             if args.output.resolve() in {source.resolve(), sample_csv.resolve()} or args.output.exists():
                 parser.error('Choose a new review output CSV, separate from the existing study and sample metadata.')
             limit = 5 if args.limit is None else args.limit
@@ -3585,14 +3584,11 @@ def run_search(args, parser):
             print(f'GEO condition classification failed: {exc}', file=sys.stderr)
             return 1
     if args.cell_lines_only:
-        if args.audit or args.merge or args.exclude_csv or args.limit is not None:
-            parser.error('--cell-lines-only uses --input and --output for a saved catalog and optional --sample-metadata')
+        if args.input is None or args.audit or args.merge or args.exclude_csv or args.limit is not None:
+            parser.error('--cell-lines-only requires --input for a saved catalog and accepts --output and --sample-metadata')
         try:
-            source = args.input or STUDY_CATALOG
-            sample_csv = args.sample_metadata
-            if sample_csv is None and source.resolve() == STUDY_CATALOG.resolve() and SAMPLE_METADATA.is_file():
-                sample_csv = SAMPLE_METADATA
-            return backfill_study_flag(source, args.output or source, 'contain_cell_lines', sample_csv=sample_csv)
+            return backfill_study_flag(args.input, args.output or args.input, 'contain_cell_lines',
+                                       sample_csv=args.sample_metadata)
         except (OSError, ValueError, csv.Error) as exc:
             print(f'GEO cell-line backfill failed: {exc}', file=sys.stderr)
             return 1
@@ -3601,13 +3597,15 @@ def run_search(args, parser):
             parser.error('--audit accepts either --input for a study catalog or --accession-file for GSE accessions')
         if args.merge or args.exclude_csv or args.limit is not None:
             parser.error('--audit screens the full input catalog and cannot be combined with --merge, --exclude-csv, or --limit')
+        if args.accession_file is None and (args.input is None or args.sample_metadata is None):
+            parser.error('--audit requires --accession-file or both --input and --sample-metadata CSV paths')
         try:
             config = load_search_config(args.config or DEFAULT_SEARCH_CONFIG)
             if args.accession_file:
                 output = args.output or args.accession_file.with_suffix('.crc_audit.csv')
                 return audit_accessions(args.accession_file, output, config, sample_csv=args.sample_metadata,
                                         snapshot=args.audit_snapshot)
-            return audit_catalog(args.input or STUDY_CATALOG, args.sample_metadata or SAMPLE_METADATA, config, args.output)
+            return audit_catalog(args.input, args.sample_metadata, config, args.output)
         except (OSError, ValueError, csv.Error, sqlite3.Error) as exc:
             print(f'GEO audit failed: {exc}', file=sys.stderr)
             return 1
@@ -3627,12 +3625,10 @@ def run_search(args, parser):
     if args.input:
         parser.error('--input requires --audit, --overall-design, --experiment-types, or a study label backfill option')
     limit = 10 if args.limit is None else args.limit
-    # Configured discovery appends to the curated pair by default. An explicit
-    # alternate output gets its own companion sample CSV, never the live one.
+    # A configured search writes standalone study and sample exports.
     configured = args.accession_file is None
-    output = args.output or (STUDY_CATALOG if configured else DEFAULT_CATALOG)
-    sample_output = (SAMPLE_METADATA if output.resolve() == STUDY_CATALOG.resolve()
-                     else output.with_name(f'{output.stem}_samples.csv')) if configured else None
+    output = args.output or DEFAULT_CATALOG
+    sample_output = output.with_name(f'{output.stem}_samples.csv') if configured else None
     merge = args.merge
     if configured:
         existing_studies, existing_samples = output.is_file(), sample_output.is_file()
@@ -4001,7 +3997,7 @@ def main():
     samples_parser.add_argument("--catalog", type=Path,
                                 help="CSV with a gse column. With --seq-type-only, supplies Series titles and designs.")
     samples_parser.add_argument("--output", type=Path,
-                        help="Sample CSV path. Defaults to geo_sample_metadata_by_gse.csv for exports and geo_sample_metadata.csv for backfills.")
+                        help="Sample CSV path. Required for backfills and defaults to geo_sample_metadata_by_gse.csv for exports.")
     samples_parser.add_argument("--merge", action="store_true",
                                 help="Merge by GSM into the existing output CSV, preserving its fields.")
     backfills = samples_parser.add_mutually_exclusive_group()
@@ -4040,8 +4036,7 @@ def main():
     search_parser.add_argument('--only-unresolved', action='store_true',
                                help='With --classify-conditions, select previously unresolved studies only')
     search_parser.add_argument('--output', type=Path,
-                        help=f'Study CSV (configured searches default to {STUDY_CATALOG.name} with {SAMPLE_METADATA.name}; '
-                             f'custom outputs get a companion _samples.csv; accession imports default to {DEFAULT_CATALOG})')
+                        help=f'Study export CSV (default: {DEFAULT_CATALOG}). Configured searches also write a companion _samples.csv.')
     search_parser.add_argument('--exclude-csv', type=Path, help='Skip every GSE already listed in this CSV')
     search_parser.add_argument('--merge', action='store_true', help='Add new accessions to existing output; configured searches merge the paired CSVs automatically')
     search_parser.set_defaults(handler=run_search, command_parser=search_parser)

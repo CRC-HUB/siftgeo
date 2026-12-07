@@ -23,15 +23,14 @@ SAMPLE_FIELDS = (
 MEMBERSHIP_FIELDS = ("gse_ids", "queried_gse_ids")
 
 
-def enabled():
-    return bool(os.environ.get("SUPABASE_DATABASE_URL"))
-
-
 @contextmanager
 def reader():
+    database_url = os.environ.get("SUPABASE_DATABASE_URL", "").strip()
+    if not database_url:
+        raise OSError("Set SUPABASE_DATABASE_URL to the read-only CRC Atlas connection string.")
     try:
         with connect(
-            os.environ["SUPABASE_DATABASE_URL"], sslmode="require", connect_timeout=10, row_factory=dict_row,
+            database_url, sslmode="require", connect_timeout=10, row_factory=dict_row,
         ) as connection:
             connection.read_only = True
             connection.isolation_level = IsolationLevel.REPEATABLE_READ
