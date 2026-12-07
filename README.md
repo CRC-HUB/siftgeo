@@ -1,13 +1,17 @@
+<p align="center">
+  <img src="https://avatars.githubusercontent.com/u/365505490?v=4&amp;s=192" width="96" height="96" alt="CRC-HUB organization icon">
+</p>
+
 # SiftGeo
 
 GEOsift is a local Streamlit app for discovering and reviewing new GEO studies. It uses Entrez ESearch and paginated ESummary to find accessions and skips studies already in `Geo_studies_metadata.csv`. Users can then screen studies for CRC relevance and preview the proposed study and sample rows in read-only tables.
 
-SiftGeo uses `Geo_studies_metadata.csv` and `geo_sample_metadata.csv` from a checkout of `Colorectal_project`. Set `CRC_PLATFORM_ROOT` to its `CRC_platform` directory. The app can also find that directory when `siftgeo` and `Colorectal_project` are sibling checkouts.
+SiftGeo uses the study and sample catalog maintained by [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_atlas). For local use with CSVs, set `CRC_PLATFORM_ROOT` to the directory containing `Geo_studies_metadata.csv` and `geo_sample_metadata.csv`. SiftGeo can find both files automatically in a sibling `CRC_platform` folder.
 
 From the SiftGeo checkout in PowerShell:
 
 ```powershell
-$env:CRC_PLATFORM_ROOT = 'C:\path\to\Colorectal_project\CRC_platform'
+$env:CRC_PLATFORM_ROOT = 'C:\path\to\CRC_platform'
 python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ```
@@ -21,8 +25,8 @@ To validate and load the existing catalog, run these commands from the SiftGeo c
 
 ```powershell
 python -m pip install -r requirements.txt
-python scripts/import_atlas_catalog.py "C:\\path\\to\\CRC_atlas\\CRC_platform" --check
-python scripts/import_atlas_catalog.py "C:\\path\\to\\CRC_atlas\\CRC_platform" --create-reader
+python scripts/import_atlas_catalog.py "C:\path\to\CRC_platform" --check
+python scripts/import_atlas_catalog.py "C:\path\to\CRC_platform" --create-reader
 ```
 
 The import prompts for the Supabase administrator's Postgres connection URI and the
