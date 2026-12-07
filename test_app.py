@@ -22,42 +22,32 @@ APP = Path(__file__).resolve().with_name("app.py")
 class SearchBuilderTests(unittest.TestCase):
     def make_app(self):
         test = AppTest.from_file(str(APP), default_timeout=25).run()
+        test.button(key="open_discovery").click().run()
         self.assertFalse(test.exception)
         return test
 
-    def test_catalog_landing_shows_hosted_totals_search_and_pagination(self):
-        studies = [
-            {
-                "gse": f"GSE{2000 + index}",
-                "title": f"Catalog entry {index} <draft>",
-                "geo_experiment_type": "RNA profiling",
-                "sample_count": "4",
-            }
-            for index in range(1, 13)
-        ]
+    def test_welcome_shows_supabase_counts_and_links_to_discovery(self):
         with (
             patch.object(app.supabase_catalog, "enabled", return_value=True),
-            patch.object(app.catalog_home, "hosted_overview", return_value=(studies, 1234)),
-            patch.object(app.catalog_home, "local_overview", side_effect=AssertionError("Unexpected local catalog read")),
+            patch.object(app.landing, "hosted_counts", return_value={"studies": 768, "samples": 13631}),
+            patch.object(app.landing, "local_counts", side_effect=AssertionError("Unexpected local catalog read")),
         ):
-            test = self.make_app()
-            self.assertEqual([tab.label for tab in test.tabs[:2]], ["Study catalog", "GEO discovery"])
+            test = AppTest.from_file(str(APP), default_timeout=25).run()
+            self.assertFalse(test.exception)
+            markup = "".join(block.proto.body for block in test.get("html"))
+            self.assertIn("Connected to Supabase", markup)
+            self.assertIn("768", markup)
+            self.assertIn("13,631", markup)
+            self.assertFalse(any(button.key == "run_search" for button in test.button))
+            self.assertFalse(test.dataframe)
+            test.button(key="open_discovery").click().run()
+            self.assertFalse(test.exception)
             self.assertFalse(test.button(key="run_search").disabled)
-            original = "".join(block.proto.body for block in test.get("html"))
-            self.assertIn("Connected to Supabase", original)
-            self.assertIn("1,234", original)
-            self.assertIn("GSE2012", original)
-            self.assertNotIn("GSE2001", original)
-            self.assertIn("&lt;draft&gt;", original)
-            test.button(key="catalog_next").click().run()
-            second = "".join(block.proto.body for block in test.get("html"))
-            self.assertIn("GSE2001", second)
-            self.assertTrue(test.button(key="catalog_next").disabled)
-            test.text_input(key="catalog_filter").set_value("catalog entry 12").run()
-            filtered = "".join(block.proto.body for block in test.get("html"))
-            self.assertIn("GSE2012", filtered)
-            self.assertNotIn("GSE2001", filtered)
-            self.assertTrue(any("1–1 of 1 study" in caption.value for caption in test.caption))
+            test.number_input(key="search_limit").set_value(3).run()
+            test.button(key="open_home").click().run()
+            self.assertFalse(test.exception)
+            test.button(key="open_discovery").click().run()
+            self.assertEqual(test.number_input(key="search_limit").value, 3)
 
     def test_defaults_use_the_existing_configuration_and_complete_vocabularies(self):
         test = self.make_app()

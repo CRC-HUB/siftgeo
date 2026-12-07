@@ -30,7 +30,7 @@ except FileNotFoundError as error:
 import fetch_geo_data as geo  # noqa: E402
 import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
-import catalog_home  # noqa: E402
+import landing  # noqa: E402
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
     GEO_LIBRARY_SOURCES,
@@ -477,27 +477,18 @@ def render():
     )
     st.html(APP_ROOT / "app.css")
 
-    hosted = supabase_catalog.enabled()
-    try:
-        if hosted:
-            studies, sample_count = catalog_home.hosted_overview()
-        else:
-            studies, sample_count = catalog_home.local_overview(geo.STUDY_CATALOG, geo.SAMPLE_METADATA)
-    except (OSError, ValueError, csv.Error) as error:
-        catalog_error = str(error)
-        catalog_home.render_hero("supabase" if hosted else "local")
-    else:
-        catalog_error = None
-        catalog_home.render_hero("supabase" if hosted else "local", len(studies), sample_count)
-
-    catalog_tab, discovery_tab = st.tabs(["Study catalog", "GEO discovery"], key="sift_workspace")
-    with catalog_tab:
-        if catalog_error is not None:
-            st.error(catalog_error)
-        else:
-            catalog_home.render_catalog(studies)
-    with discovery_tab:
+    if st.session_state.get("show_discovery", False):
+        st.button(
+            "Home", key="open_home", icon=":material/arrow_back:", type="tertiary",
+            on_click=lambda: st.session_state.update(show_discovery=False),
+        )
         render_discovery()
+    else:
+        # Keep discovery widgets while the user is on the welcome page.
+        for key in st.session_state:
+            if key.startswith("search_") or key in (RELEVANCE_LIMIT_KEY, RELEVANCE_RETRY_KEY):
+                st.session_state[key] = st.session_state[key]
+        landing.render(on_open=lambda: st.session_state.update(show_discovery=True))
 
 
 def render_discovery():
