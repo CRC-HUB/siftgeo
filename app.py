@@ -102,7 +102,7 @@ DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_WORKERS = 3
-RAW_COUNT_RESULT_VERSION = 3
+RAW_COUNT_RESULT_VERSION = 4
 RAW_COUNT_SOURCES = {
     'submitter_supplementary': 'Supplementary file',
     'submitter_series_matrix': 'NCBI',
@@ -160,9 +160,9 @@ def clear_relevance_state():
         st.session_state.pop(key, None)
 
 
-def screen_raw_counts(gse, pace):
+def screen_raw_counts(gse, pace, *, review_preview=None):
     try:
-        result = supp_file_checker.check_rna_seq(gse, pace)
+        result = supp_file_checker.check_rna_seq(gse, pace, verify_rsem=True, review_preview=review_preview)
     except supp_file_checker.LOOKUP_ERRORS:
         return {'raw_counts': 'Not available', 'count_status': 'lookup_failed',
                 'count_terms': '', 'count_evidence': ''}
@@ -170,8 +170,10 @@ def screen_raw_counts(gse, pace):
         return {'raw_counts': 'Available', 'count_status': 'raw_counts_reported',
                 'count_terms': 'RAW', 'count_evidence': RAW_COUNT_SOURCES.get(result.get('source'), '')}
     if result.get('has_rsem_expected_counts') is True:
-        return {'raw_counts': 'Not available', 'count_status': 'estimated_count_candidate',
-                'count_terms': 'RSEM', 'count_evidence': ''}
+        source = result.get('rsem_source')
+        evidence = 'RSEM supplementary file' if source == 'submitter_supplementary' else RAW_COUNT_SOURCES.get(source, '')
+        return {'raw_counts': 'Available', 'count_status': 'estimated_count_candidate',
+                'count_terms': 'RSEM', 'count_evidence': evidence}
     return {'raw_counts': 'Not available', 'count_status': 'needs_review',
             'count_terms': '', 'count_evidence': ''}
 
@@ -205,14 +207,14 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             stop.set()
             return {'decision': 'unverified', 'reason': str(error)}, None, "CRC classification failed. Stopped starting new studies."
 
-        counts = screen_raw_counts(gse, pace)
+        counts = screen_raw_counts(gse, pace, review_preview=classifier.review_count_preview)
         metadata = None
         if decision['decision'] == 'include':
             study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
             metadata = {'study': study, 'samples': samples, 'series': series, 'records': records}
         return {**decision, **counts}, metadata, None
 
-    progress = st.progress(0, text="Checking CRC relevance and raw-count availability…")
+    progress = st.progress(0, text="Checking CRC relevance and count availability…")
     pending = iter(selected)
     active = {}
     completed = 0
@@ -304,7 +306,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             st.dataframe(table, hide_index=True, width="stretch", height=350, column_config={
                 'library_strategy_match': 'Library strategy match', 'matching_gsm': 'Matching GSM',
                 'raw_counts': st.column_config.TextColumn(
-                    'Raw counts', help='Available means a downloadable raw-count file was verified.',
+                    'Counts', help='Available includes verified raw integer counts and RSEM expected counts.',
                 ),
                 'count_evidence': 'Count evidence',
             })

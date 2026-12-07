@@ -23,7 +23,7 @@ from html import unescape
 from html.parser import HTMLParser
 from http.client import HTTPException
 from io import BufferedReader, BytesIO
-from itertools import chain
+from itertools import chain, islice, tee
 from pathlib import Path
 import re
 from struct import error as StructError
@@ -45,6 +45,8 @@ PREVIEW_BYTES = 4 * 1024 * 1024
 # The binary Excel reader needs the complete workbook before inspecting rows.
 LEGACY_WORKBOOK_BYTES = 16 * 1024 * 1024
 PREVIEW_ROWS = 20
+LLM_PREVIEW_ROWS = 6
+LLM_PREVIEW_COLUMNS = 32
 ZIP_BLOCK_BYTES = 64 * 1024
 ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 RAW_FIELDS = ("has_rna_seq_counts", "source", "download_url", "status", "detail")
@@ -516,7 +518,17 @@ def inspect_supplementary_table(stream, **options):
     return inspect_count_rows(rows, **options)
 
 
-def inspect_count_rows(rows, *, rsem=False, require_expected_column=False,
+def inspect_count_rows(rows, *, collect_preview=None, **options):
+    if collect_preview is None or options.get("documented_nonraw"):
+        return verify_count_rows(rows, **options)
+    rows, preview_rows = tee(rows)
+    result = verify_count_rows(rows, **options)
+    if result.available is None:
+        collect_preview(list(islice(preview_rows, PREVIEW_ROWS + LLM_PREVIEW_ROWS)))
+    return result
+
+
+def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
                        require_count_columns=False, require_raw_column=False, documented_nonraw=False,
                        allow_paired_count_columns=False):
     columns = next(rows, [])
@@ -606,6 +618,46 @@ def inspect_count_rows(rows, *, rsem=False, require_expected_column=False,
         column_names += f" | (+{len(populated) - 6} additional columns)"
     columns_label = "column" if len(populated) == 1 else "columns"
     return Check(True, f"Streamed {rows_seen} feature rows and verified {unit} in {len(populated)} {columns_label} ({column_names})")
+
+
+def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_column=False):
+    count_columns = selection.get("count_columns", [])
+    header_row = selection.get("header_row")
+    feature_column = selection.get("feature_column")
+    if (not count_columns or not isinstance(header_row, int) or not isinstance(feature_column, int)
+            or not 0 <= header_row < min(len(rows) - 1, LLM_PREVIEW_ROWS)):
+        return Check(None, "No supported count columns identified in the reviewed preview")
+
+    header = rows[header_row]
+    indices = [feature_column, *count_columns]
+    if (any(not isinstance(index, int) or not 0 <= index < min(len(header), LLM_PREVIEW_COLUMNS)
+            for index in indices) or len(set(indices)) != len(indices)):
+        return Check(None, "Count preview review selected invalid column indices")
+
+    data = rows[header_row + 1:]
+    if any(len(row) != len(header) for row in data):
+        return Check(None, "The reviewed preview contains a malformed feature row")
+    if (geo.normalize_seq_text(header[feature_column]) not in FEATURE_IDS
+            and not all(ENSEMBL_FEATURE.fullmatch(row[feature_column]) or REFSEQ_FEATURE.fullmatch(row[feature_column])
+                        for row in data)):
+        return Check(None, "Could not verify feature identifiers in the reviewed preview")
+
+    columns = [header[index] for index in count_columns]
+    for column in columns:
+        label = geo.normalize_seq_text(column)
+        if (label in FEATURE_ANNOTATIONS or FEATURE_LOCATION.fullmatch(label)
+                or geo.NORMALIZED.search(column) or label in ESTIMATED_READ_COLUMNS
+                or label.endswith((" numreads", " num reads"))
+                or re.fullmatch(r"(?i)(?:p ?(?:adj|val(?:ue)?)|q ?val(?:ue)?|fdr|log2? ?fc|fold ?change)", label)
+                or (DERIVED_COUNT_COLUMN.search(label) and not (rsem and label in RSEM_COUNT_COLUMNS))):
+            return Check(None, "The reviewed preview selected an annotation or derived value")
+    if require_expected_column and not any(geo.normalize_seq_text(column) in RSEM_COUNT_COLUMNS for column in columns):
+        return Check(None, "The reviewed preview lacks a labeled RSEM expected count column")
+
+    # Give each selected sample the same count label so all selected values are checked.
+    count_header = ["gene_id", *(f"sample {index} count" for index in count_columns)]
+    projected_rows = ([row[index] for index in indices] for row in data)
+    return verify_count_rows(chain((count_header,), projected_rows), rsem=rsem)
 
 
 def inspect_sparse_counts(stream):
@@ -885,7 +937,8 @@ def normalized_attachment(entry, pace, detail):
         return Check(None, f"Could not verify the normalized file link ({error})")
 
 
-def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need_normalized=False):
+def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need_normalized=False,
+                         verify_rsem=False, review_preview=None):
     try:
         series = geo.geo_metadata(accession, series_only=True, timeout=REQUEST_TIMEOUT, before_request=pace)
     except LOOKUP_ERRORS as error:
@@ -951,6 +1004,7 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
     issues = {kind: uncertain.copy() for kind in needed}
     excluded = []
     found = {}
+    review_candidate = None
     for entry in entries:
         if needed <= found.keys():
             break
@@ -988,17 +1042,19 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
         named_rsem = bool(RSEM.search(name)) and not normalized_name
         method_conflict = any(COUNT_QUANTIFIER.search(note) or STAR_COUNT_METHOD.search(note) or OTHER_ESTIMATOR.search(note)
                               for note in count_methods)
-        rsem = not named_rsem and (
+        documented_rsem = (
             standard_rsem or any(rsem_count_evidence(note) for note in evidence)
             or (not method_conflict and any(RSEM.search(note) for note in count_methods))
         )
+        listed_rsem = named_rsem and not verify_rsem
+        rsem = not listed_rsem and (named_rsem or documented_rsem)
         raw_description = next(
             (note for note in evidence if documented_raw_counts(FILE_REFERENCE.sub(" ", note))), ""
         )
         count_hint = count_filename_hint(name)
         candidate = count_hint or bool(EXPRESSION_MATRIX_FILENAME.search(name))
         supported_preview = previewable_table(name) or name.casefold().endswith((".zip", ".zip.gz"))
-        if named_rsem:
+        if listed_rsem:
             if "rsem" in needed and "rsem" not in found:
                 if entry["issue"] or not rna_file:
                     issues["rsem"].append(f"{name} (RSEM attachment link or assay needs review){description}")
@@ -1035,7 +1091,9 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
         if entry["issue"] or not supported_preview:
             issues[kind].append(f"{name} (file format or link needs review){description}")
             continue
-        expected_column = rsem and (standard_rsem or (not mixed_rsem and bool(normalized_notes)))
+        expected_column = rsem and (
+            standard_rsem or (named_rsem and not documented_rsem) or (not mixed_rsem and bool(normalized_notes))
+        )
         uncertain_units = any(OTHER_ESTIMATOR.search(note) or ESTIMATED_COUNT_UNITS.search(note)
                               or RAW_NOT_PROVIDED.search(note)
                               for note in [geo.normalize_seq_text(name), *evidence, *count_methods])
@@ -1049,12 +1107,22 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
         allow_paired_count_columns = (
             not rsem and not named_rsem and not uncertain_units and any(FPKM_AND_COUNTS.search(note) for note in evidence)
         )
+        previews = []
+        preview_options = {}
+        if (review_preview is not None and review_candidate is None and not ({"raw", "rsem"} & found.keys())
+                and (rsem or (not uncertain_units and not declared_nonraw
+                              and (units is True or documented_raw_counts(name))))):
+            def keep_first_preview(rows):
+                if len(rows) >= 2 and not previews:
+                    previews.append(rows)
+            preview_options["collect_preview"] = keep_first_preview
         try:
             result = inspect_supplementary_attachment(entry, pace, rsem=rsem, require_expected_column=expected_column,
                                                        require_count_columns=require_count_columns,
                                                        require_raw_column=require_raw_column,
                                                        documented_nonraw=declared_nonraw,
-                                                       allow_paired_count_columns=allow_paired_count_columns)
+                                                       allow_paired_count_columns=allow_paired_count_columns,
+                                                       **preview_options)
         except HTTPError as error:
             if error.code not in {404, 410}:
                 issues[kind].append(f"{name} (download returned HTTP {error.code}){description}")
@@ -1071,6 +1139,20 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             excluded.append(f"{name} ({reason}{result.detail}){description}")
         else:
             issues[kind].append(f"{name} ({result.detail}){description}")
+            if previews:
+                review_candidate = (entry, kind, evidence[:4] + count_methods[:2], previews[0], expected_column)
+    if review_candidate is not None and not ({"raw", "rsem"} & found.keys()):
+        entry, kind, evidence, rows, expected_column = review_candidate
+        preview = {
+            "accession": accession, "filename": entry["filename"][:160], "count_units": kind,
+            "processing_notes": [note[:400] for note in evidence],
+            "rows": [[cell[:100] for cell in row[:LLM_PREVIEW_COLUMNS]] for row in rows[:LLM_PREVIEW_ROWS]],
+        }
+        selection = review_preview(preview)
+        verified = verify_reviewed_count_rows(rows, selection, rsem=kind == "rsem",
+                                              require_expected_column=expected_column)
+        if verified.available is True:
+            found[kind] = Check(True, f"{entry['filename']}. {verified.detail}", entry["url"], kind=kind)
     labels = {"raw": "integer raw RNA-seq", "rsem": "RSEM expected counts", "normalized": "normalized RNA-seq expression"}
     for kind, label in labels.items():
         if kind not in found:
@@ -1097,7 +1179,8 @@ def availability_fields(checks, *, binary_label=None):
     return False if absent else None, "", "", "not_available" if absent else "unverified", detail
 
 
-def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matrix=False):
+def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matrix=False,
+                  verify_rsem=False, review_preview=None):
     """Check file availability for one RNA-Seq candidate GSE, including unsaved studies."""
     series_options = {"include_normalized": True} if include_normalized else {}
     series = (CountChecks.shared(False, "Check skipped")
@@ -1119,8 +1202,13 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
     need_rsem = series.rsem.available is not True
     need_normalized = include_normalized and normalized[-1][2].available is not True
     if need_raw or need_rsem or need_normalized:
+        supplement_options = {}
+        if verify_rsem:
+            supplement_options["verify_rsem"] = True
+        if review_preview is not None and need_raw and need_rsem:
+            supplement_options["review_preview"] = review_preview
         supplement = supplementary_counts(accession, pace, need_raw=need_raw, need_rsem=need_rsem,
-                                          need_normalized=need_normalized)
+                                          need_normalized=need_normalized, **supplement_options)
         if need_raw:
             raw.append(("Supplementary", "submitter_supplementary", supplement.raw))
         if need_rsem:

@@ -437,7 +437,9 @@ class SearchBuilderTests(unittest.TestCase):
             'GSE2006': {'has_rna_seq_counts': True, 'source': 'submitter_series_matrix'},
         }
 
-        def verify(gse, pace):
+        def verify(gse, pace, *, verify_rsem, review_preview):
+            self.assertTrue(verify_rsem)
+            self.assertTrue(callable(review_preview))
             if gse == 'GSE2004':
                 raise OSError('GEO lookup timed out')
             return fixtures[gse]
@@ -466,12 +468,12 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertTrue(all(row['decision'] == 'include' for row in state['rows'].values()))
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table['raw_counts'].to_dict(), {
-                    'GSE2000': 'Not available', 'GSE2001': 'Available', 'GSE2002': 'Not available',
+                    'GSE2000': 'Not available', 'GSE2001': 'Available', 'GSE2002': 'Available',
                     'GSE2003': 'Not available', 'GSE2004': 'Not available', 'GSE2005': 'Available',
                     'GSE2006': 'Available',
                 })
                 self.assertEqual(table['count_evidence'].to_dict(), {
-                    'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': '',
+                    'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': 'RSEM supplementary file',
                     'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI', 'GSE2006': 'NCBI',
                 })
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
@@ -480,6 +482,67 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(state['rows']['GSE2004']['count_status'], 'lookup_failed')
                 test.run()
                 self.assertTrue(test.button(key='check_crc_relevance').disabled)
+
+    def test_count_preview_review_uses_one_bounded_request_and_checks_selected_values(self):
+        checker = app.supp_file_checker
+        gse = 'GSE12345'
+        filename = f'{gse}_raw_counts.tsv'
+        url = f'https://ftp.ncbi.nlm.nih.gov/{filename}'
+        series = (f'^SERIES = {gse}\n!Series_type = Expression profiling by high throughput sequencing\n'
+                  f'!Series_supplementary_file = {url}\n')
+        header = b'features_accession\tCtrl\tDrug\tTPM\tFDR\n'
+        row = b'ENSG00000000003\t1554\t20\t884\t0\n'
+        rows = row * 25
+        response = {'id': 'mock', 'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': ''}]}]}
+
+        with TemporaryDirectory() as folder:
+            for name, table, columns, expected in (
+                ('valid', header + rows, [1, 2], True),
+                ('normalized', header + rows, [3], False),
+                ('statistic', header + rows, [4], False),
+                ('fraction outside model preview', header + row * 7 + row.replace(b'\t20\t', b'\t20.5\t'), [1, 2], False),
+                ('invalid indices', header + rows, [1000], False),
+                ('already verified', b'gene_id\tCtrl_Count\tDrug_Count\tTPM\tFDR\n' + rows, [], True),
+            ):
+                with self.subTest(name=name):
+                    result = {'header_row': 0, 'feature_column': 0, 'count_columns': columns}
+                    response['output'][0]['content'][0]['text'] = json.dumps(result)
+                    transport = Mock(return_value=response)
+                    classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
+                    with (
+                        patch.object(geo, 'geo_metadata', return_value=series),
+                        patch.object(checker, 'open_download', side_effect=lambda *args, **kwargs: BytesIO(table)),
+                    ):
+                        checks = checker.supplementary_counts(gse, Mock(), verify_rsem=True,
+                                                               review_preview=classifier.review_count_preview)
+                    self.assertIs(checks.raw.available is True, expected)
+                    if name == 'already verified':
+                        transport.assert_not_called()
+                    else:
+                        transport.assert_called_once()
+                        request = transport.call_args.args[0]
+                        self.assertEqual(request['text']['format']['name'], 'geo_count_preview')
+                        payload = json.loads(request['input'])
+                        self.assertEqual(payload['filename'], filename)
+                        self.assertEqual(len(payload['rows']), checker.LLM_PREVIEW_ROWS)
+                        self.assertEqual(payload['rows'][0], ['features_accession', 'Ctrl', 'Drug', 'TPM', 'FDR'])
+
+    def test_rsem_supplementary_filename_requires_verified_counts_for_screening(self):
+        checker = app.supp_file_checker
+        gse = 'GSE12345'
+        url = f'https://ftp.ncbi.nlm.nih.gov/{gse}_RSEM.tsv'
+        series = (f'^SERIES = {gse}\n!Series_type = Expression profiling by high throughput sequencing\n'
+                  f'!Series_supplementary_file = {url}\n')
+        for column, expected in ((b'expected_count', True), (b'TPM', False)):
+            with self.subTest(column=column):
+                table = b'gene_id\t' + column + b'\nENSG00000000003\t22.5\n'
+                with (
+                    patch.object(geo, 'geo_metadata', return_value=series),
+                    patch.object(checker, 'open_download', return_value=BytesIO(table)),
+                ):
+                    result = checker.supplementary_counts(gse, Mock(), verify_rsem=True)
+                self.assertIs(result.rsem.available is True, expected)
 
     def test_crc_screening_requires_the_selected_library_strategy(self):
         strategies = {
