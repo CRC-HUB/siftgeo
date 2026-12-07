@@ -1,8 +1,6 @@
 """SiftGeo welcome page and live catalog totals."""
 
-from base64 import b64encode
 import csv
-from pathlib import Path
 
 import streamlit as st
 
@@ -10,7 +8,45 @@ import fetch_geo_data as geo
 import supabase_catalog
 
 
-ART_PATH = Path(__file__).resolve().parent / "assets" / "siftgeo-microscopy.webp"
+DISCOVERY_OVERVIEW = """
+<div class="sift-overview">
+  <section id="ncbi-discovery" class="sift-feature" aria-labelledby="sift-geo-heading">
+    <div class="sift-feature-copy">
+      <p class="sift-feature-label">NCBI Entrez API</p>
+      <h2 id="sift-geo-heading">Find new studies in GEO</h2>
+      <p>SiftGeo sends your search terms, organism, and experiment type to the NCBI
+        Entrez API. It retrieves GEO Series accessions (GSE IDs) and shows you matching
+        studies that aren&rsquo;t already in your Atlas.</p>
+      <a class="sift-feature-link" href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html"
+        target="_blank" rel="noopener noreferrer">NCBI GEO API documentation <span aria-hidden="true">↗</span></a>
+    </div>
+    <div class="sift-geo-illustration" aria-hidden="true">
+      <div class="sift-geo-filters">
+        <span>Search terms</span><span>Organism</span><span>Experiment type</span>
+      </div>
+      <div class="sift-geo-step">
+        <i class="sift-search-icon"></i>
+        <div><strong>NCBI GEO</strong><small>Entrez search</small></div>
+      </div>
+      <div class="sift-geo-result"><strong>GSE</strong><span>Matching study accessions</span></div>
+    </div>
+  </section>
+  <section class="sift-feature sift-feature--screen" aria-labelledby="sift-screen-heading">
+    <div class="sift-feature-copy">
+      <p class="sift-feature-label">LLM screening</p>
+      <h2 id="sift-screen-heading">Keep the focus on colorectal research</h2>
+      <p>When you run CRC screening, a large language model (LLM) reviews study and
+        sample metadata. It filters out studies without eligible colorectal samples and
+        studies that profile a separate non-CRC cancer or disease cohort.</p>
+    </div>
+    <dl class="sift-screen-decisions">
+      <div><dt>Include</dt><dd>Eligible colorectal samples</dd></div>
+      <div><dt>Exclude</dt><dd>Unrelated studies or separate disease cohorts</dd></div>
+      <div><dt>Uncertain</dt><dd>Too little evidence to decide</dd></div>
+    </dl>
+  </section>
+</div>
+"""
 
 
 @st.cache_data(ttl=60, max_entries=8, show_spinner=False)
@@ -23,12 +59,6 @@ def local_counts(study_path, sample_path):
 @st.cache_data(ttl=60, show_spinner=False)
 def hosted_counts():
     return supabase_catalog.counts()
-
-
-@st.cache_data(show_spinner=False)
-def microscopy_art():
-    data = b64encode(ART_PATH.read_bytes()).decode("ascii")
-    return '<img class="sift-welcome-art" alt="" src="data:image/webp;base64,' + data + '">'
 
 
 def render(on_open):
@@ -48,7 +78,8 @@ def render(on_open):
         study_count = f"{counts['studies']:,}"
         samples = f"<p class='sift-sample-total'><strong>{counts['samples']:,}</strong> saved samples</p>"
 
-    source = "your CRC Atlas database in Supabase" if hosted else "your local CRC Atlas catalog"
+    catalog_type = "Supabase database" if hosted else "Local catalog"
+    source = "the CRC Atlas database in Supabase" if hosted else "your local CRC Atlas catalog"
     with st.container(key="sift_welcome"):
         st.html(f"""
             <div class="sift-masthead">
@@ -56,7 +87,7 @@ def render(on_open):
               <span class="sift-connection sift-connection--{tone}">{status}</span>
             </div>
         """)
-        copy, art = st.columns([1, 1], gap="large", vertical_alignment="center")
+        copy, visual = st.columns([1, 1], gap="large", vertical_alignment="center")
         with copy, st.container(key="sift_welcome_copy"):
             st.html(f"""
                 <div class="sift-welcome-intro">
@@ -66,8 +97,8 @@ def render(on_open):
                   </h1>
                   {samples}
                   <p class="sift-welcome-description">
-                    SiftGeo checks new searches in the NCBI Gene Expression Omnibus (GEO)
-                    against {source} and skips studies you already have.
+                    SiftGeo reads from {source} and uses it to
+                    skip studies you already have when you search GEO.
                   </p>
                 </div>
             """)
@@ -77,5 +108,28 @@ def render(on_open):
                 "Open GEO discovery", key="open_discovery", icon=":material/arrow_forward:", type="primary",
                 on_click=on_open,
             )
-        with art:
-            st.html(microscopy_art())
+            st.html("""
+                <a class="sift-overview-link" href="#ncbi-discovery">
+                  <span aria-hidden="true">↓</span> How discovery works
+                </a>
+            """)
+        with visual:
+            st.html(f"""
+                <div class="sift-connection-visual sift-connection-visual--{tone}" aria-hidden="true">
+                  <div class="sift-connection-node">
+                    <div class="sift-node-icon"><span class="sift-mark"></span></div>
+                    <strong>SiftGeo</strong><small>Discovery app</small>
+                  </div>
+                  <div class="sift-connection-track">
+                    <span class="sift-packet sift-packet--request"></span>
+                    <span class="sift-packet sift-packet--reply"></span>
+                  </div>
+                  <div class="sift-connection-node">
+                    <div class="sift-node-icon sift-node-icon--catalog">
+                      <span class="sift-database"></span>
+                    </div>
+                    <strong>CRC Atlas</strong><small>{catalog_type}</small>
+                  </div>
+                </div>
+            """)
+        st.html(DISCOVERY_OVERVIEW)
