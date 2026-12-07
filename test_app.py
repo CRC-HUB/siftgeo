@@ -396,7 +396,7 @@ class SearchBuilderTests(unittest.TestCase):
                     self.assertNotIn("FPKM", result.detail)
 
     def test_raw_counts_status_requires_file_verification_even_with_a_geo_report(self):
-        candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004', 'GSE2005']
+        candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004', 'GSE2005', 'GSE2006']
         filename = 'GSM1_raw_counts.tsv.gz'
         reported = f'Supplementary files: {filename} contains raw integer counts from RNA-seq.'
 
@@ -434,6 +434,7 @@ class SearchBuilderTests(unittest.TestCase):
             'GSE2002': {'has_rna_seq_counts': False, 'has_rsem_expected_counts': True, 'rsem_source': 'submitter_supplementary'},
             'GSE2003': {'has_rna_seq_counts': False, 'detail': 'No qualifying files'},
             'GSE2005': {'has_rna_seq_counts': True, 'source': 'ncbi_generated'},
+            'GSE2006': {'has_rna_seq_counts': True, 'source': 'submitter_series_matrix'},
         }
 
         def verify(gse, pace):
@@ -467,25 +468,18 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(table['raw_counts'].to_dict(), {
                     'GSE2000': 'Not available', 'GSE2001': 'Available', 'GSE2002': 'Not available',
                     'GSE2003': 'Not available', 'GSE2004': 'Not available', 'GSE2005': 'Available',
+                    'GSE2006': 'Available',
                 })
                 self.assertEqual(table['count_evidence'].to_dict(), {
                     'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': '',
-                    'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI',
+                    'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI', 'GSE2006': 'NCBI',
                 })
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
 
-                self.count_checker.reset_mock()
-                self.count_checker.side_effect = None
-                self.count_checker.return_value = {'has_rna_seq_counts': True, 'source': 'submitter_series_matrix'}
-                test.checkbox(key=app.RELEVANCE_RETRY_KEY).check().run()
-                test.button(key='check_crc_relevance').click().run()
-                retried = test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE2004']
-                self.assertEqual(retried['raw_counts'], 'Available')
-                self.assertEqual(retried['count_evidence'], 'NCBI')
-                self.assertEqual(self.count_checker.call_args.args[0], 'GSE2004')
-                self.assertEqual(self.count_checker.call_count, 1)
-                self.assertEqual(transport.call_count, len(candidates))
+                self.assertEqual(state['rows']['GSE2004']['count_status'], 'lookup_failed')
+                test.run()
+                self.assertTrue(test.button(key='check_crc_relevance').disabled)
 
     def test_crc_screening_requires_the_selected_library_strategy(self):
         strategies = {
@@ -607,12 +601,8 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(rows['GSE1001']['decision'], 'include')
             test.run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
-            test.checkbox(key=app.RELEVANCE_RETRY_KEY).check().run()
-            classifier.classify_relevance.side_effect = None
-            classifier.classify_relevance.return_value = {'decision': 'include', 'reason': 'Valid retry'}
-            test.button(key='check_crc_relevance').click().run()
-            self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
-            self.assertEqual(classifier.classify_relevance.call_count, 3)
+            self.assertNotIn('Retry previously unverified studies', [checkbox.label for checkbox in test.checkbox])
+            self.assertEqual(classifier.classify_relevance.call_count, 2)
 
     def test_catalog_preview_annotates_included_studies_and_preserves_sample_memberships(self):
         candidates = ['GSE10', 'GSE11', 'GSE12']

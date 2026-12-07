@@ -101,7 +101,6 @@ DISCOVERY_RESULT_KEY = "discovery_result"
 DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
-RELEVANCE_RETRY_KEY = "crc_relevance_retry"
 RELEVANCE_WORKERS = 3
 RAW_COUNT_RESULT_VERSION = 3
 RAW_COUNT_SOURCES = {
@@ -157,7 +156,7 @@ def render_discovery_results(result):
 
 
 def clear_relevance_state():
-    for key in (RELEVANCE_RESULT_KEY, RELEVANCE_LIMIT_KEY, RELEVANCE_RETRY_KEY):
+    for key in (RELEVANCE_RESULT_KEY, RELEVANCE_LIMIT_KEY):
         st.session_state.pop(key, None)
 
 
@@ -193,7 +192,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             warning = None
             if isinstance(error, (OSError, HTTPException)):
                 stop.set()
-                warning = "GEO retrieval failed. Stopped starting new studies. Retry after connectivity is restored."
+                warning = "GEO retrieval failed. Run GEO search again once connectivity is restored."
             return {'decision': 'unverified', 'reason': f'Metadata retrieval: {error}'}, None, warning
 
         if stop.is_set():
@@ -269,13 +268,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         section_header("Check CRC relevance")
         limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
                                 value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
-        retry = st.checkbox("Retry previously unverified studies", key=RELEVANCE_RETRY_KEY,
-                            help="Retry failed metadata, screening, or raw-count lookups.")
-        pending = [
-            gse for gse in candidates if gse not in rows or (
-                retry and (rows[gse]['decision'] == 'unverified' or rows[gse].get('count_status') == 'lookup_failed')
-            )
-        ]
+        pending = [gse for gse in candidates if gse not in rows]
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
         label = ("Check CRC, library strategy, and raw counts (LLM)" if library_strategies
                  else "Check CRC relevance and raw counts (LLM)")
@@ -548,7 +541,7 @@ def render():
     else:
         # Keep discovery widgets while the user is on the welcome page.
         for key in st.session_state:
-            if key.startswith("search_") or key in (RELEVANCE_LIMIT_KEY, RELEVANCE_RETRY_KEY):
+            if key.startswith("search_") or key == RELEVANCE_LIMIT_KEY:
                 st.session_state[key] = st.session_state[key]
         landing.render(on_open=lambda: st.session_state.update(show_discovery=True))
 
