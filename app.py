@@ -131,10 +131,13 @@ def discover_candidates(query, catalog_path=None, *, limit=DEFAULT_LIMIT):
 
 def render_discovery_results(result):
     with st.container(border=True, key="discovery_results_panel"):
-        section_header("Discovery results", "ACCESSIONS ONLY")
+        section_header("Discovery results")
+        found, skipped = st.columns(2)
+        found.metric("New studies found", f"{len(result['candidates']):,}")
+        skipped.metric("Saved studies skipped", f"{len(result['excluded']):,}")
         if result["candidates"]:
-            st.caption(f"New candidates found · {len(result['candidates']):,} of {result['limit']:,} requested")
-            st.dataframe({"gse": result["candidates"]}, hide_index=True, width="stretch", height=350)
+            st.caption(f"{len(result['candidates']):,} of {result['limit']:,} requested")
+            st.dataframe({"gse": result["candidates"]}, hide_index=True, width="stretch", height="auto")
             st.download_button("Download new accessions (CSV)",
                                data="gse\n" + "\n".join(result["candidates"]) + "\n",
                                file_name="geo_new_candidates.csv", mime="text/csv",
@@ -473,11 +476,15 @@ def render():
     st.html(APP_ROOT / "app.css")
 
     if st.session_state.get("show_discovery", False):
-        st.button(
-            "Home", key="open_home", icon=":material/arrow_back:", type="tertiary",
-            on_click=lambda: st.session_state.update(show_discovery=False),
-        )
-        render_discovery()
+        with st.container(key="sift_discovery"):
+            with st.container(horizontal=True, horizontal_alignment="distribute",
+                              vertical_alignment="center", key="sift_discovery_nav"):
+                st.html(landing.WORDMARK, width="content")
+                st.button(
+                    "Home", key="open_home", icon=":material/arrow_back:", type="tertiary",
+                    on_click=lambda: st.session_state.update(show_discovery=False),
+                )
+            render_discovery()
     else:
         # Keep discovery widgets while the user is on the welcome page.
         for key in st.session_state:
@@ -505,97 +512,87 @@ def render_discovery():
         if key not in st.session_state:
             st.session_state[key] = list(value) if isinstance(value, list) else value
 
-    header, action = st.columns([5, 1], vertical_alignment="center")
-    with header:
-        st.subheader("Find new GEO studies", anchor=False)
-    with action:
-        st.button("Reset defaults", key="reset_search", icon=":material/restart_alt:",
-                  on_click=reset_defaults, width="stretch")
+    st.title("Find new GEO studies", anchor=False)
 
-    with st.container(key="sift_search_workspace"):
-        inputs, preview = st.columns([1.65, 1], gap="medium")
-    with inputs:
-        with st.container(border=True, key="gse_panel"):
-            section_header("Study search (GSE)", "REQUIRED · NCBI QUERY")
-            st.caption("These fields build the initial GEO Series search.")
-            organism, assay_col = st.columns([1, 1.8])
-            with organism:
-                st.text_input("Species / organism", key="search_species", placeholder="Homo sapiens",
-                              help="One organism, matching the current discovery script.")
-            with assay_col:
-                choices = tuple(dict.fromkeys((*GEO_SERIES_TYPES, defaults["search_experiment_type"])))
-                st.selectbox("Experiment type", choices, key="search_experiment_type",
-                             help="One GEO Series type. The options follow NCBI's public Series types.")
-            st.multiselect(
-                "Search terms", options=defaults["search_terms"], key="search_terms",
-                accept_new_options=True, placeholder="Type a disease-related phrase and press Enter",
-                help="Add or remove phrases. The script combines them with OR across indexed GEO fields.",
-            )
-            st.caption("Terms are combined with **OR**; the organism and experiment type are combined with **AND**.")
+    with st.container(border=True, key="gse_panel"):
+        section_header("Study search")
+        st.multiselect(
+            "Search terms", options=defaults["search_terms"], key="search_terms",
+            accept_new_options=True, placeholder="Add a search term and press Enter",
+            help="Search terms are joined with OR. Organism and experiment type are applied as AND filters.",
+        )
+        organism, assay, maximum = st.columns([1.15, 2.25, 1], gap="medium")
+        with organism:
+            st.text_input("Species / organism", key="search_species", placeholder="Homo sapiens")
+        with assay:
+            choices = tuple(dict.fromkeys((*GEO_SERIES_TYPES, defaults["search_experiment_type"])))
+            st.selectbox("Experiment type", choices, key="search_experiment_type")
+        with maximum:
             limit = st.number_input(
-                "Maximum new studies", min_value=1, max_value=10000, step=1, key="search_limit", width=240,
-                help="GEOsift stops when it reaches this many new accessions. Studies already saved are skipped.",
+                "Maximum new studies", min_value=1, max_value=10000, step=1, key="search_limit",
+                help="Maximum number of new GEO accessions returned after skipping studies already in CRC Atlas.",
             )
 
-        with st.container(border=True, key="gsm_panel"):
-            section_header("Library filters (GSM)", "OPTIONAL · AFTER RETRIEVAL")
-            st.caption("Configure later GSM-level screening. These filters are not applied to accession-only discovery.")
-            sources = st.multiselect(
-                "Library source", GEO_LIBRARY_SOURCES, key="search_library_source",
-                format_func=source_label, placeholder="Any library source",
-                help="Select one or more reported GSM library sources. Leave blank for no source filter.",
-            )
-            st.markdown("**Library strategy**")
-            show_all = st.checkbox("Show all strategies", key=SHOW_ALL_STRATEGIES_KEY,
-                                   help="Display the entire GEO vocabulary, including values outside the curated recommendations.")
-            recommended = recommended_strategies(sources, recommendations)
-            narrowed = recommended is not None and not show_all
-            menu_values = recommended if narrowed else None
-            options, retained = strategy_selector_options(menu_values, st.session_state)
-            if narrowed:
-                st.caption(f"**{len(recommended)} of {len(NATIVE_STRATEGIES)} strategies recommended** for your selected sources. "
-                           "Knowledge-based guidance, not an NCBI compatibility rule.")
-            elif show_all:
-                st.caption(f"All {len(NATIVE_STRATEGIES)} strategies are available; recommendations are overridden.")
-            elif sources:
-                st.caption(f"A selected source has no curated recommendation. All {len(NATIVE_STRATEGIES)} strategies remain available.")
-            else:
-                st.caption(f"Choose a library source to narrow recommendations. All {len(NATIVE_STRATEGIES)} strategies are available.")
-            if retained:
-                st.warning("Existing selections outside the recommendations have been retained: " + ", ".join(retained) + ".")
-            st.caption("Select at any level. All selections are combined with OR and overlapping strategies are deduplicated.")
-            if narrowed:
-                st.caption("A category or subcategory still selects its full group. Choose exact values to select only individual recommended strategies.")
-            categories, groups = st.columns(2)
-            with categories:
-                st.multiselect("Major category", options[STRATEGY_KEYS[0]], key=STRATEGY_KEYS[0],
-                               placeholder="Choose a major category")
-            with groups:
-                st.multiselect("Subcategory", options[STRATEGY_KEYS[1]], key=STRATEGY_KEYS[1],
-                               placeholder="Choose a subcategory",
-                               help="Choose a biological subcategory, such as Conventional RNA-seq.")
-            st.multiselect("Exact GEO library strategy", options[STRATEGY_KEYS[2]], key=STRATEGY_KEYS[2],
-                           placeholder="Choose individual strategies, e.g. RNA-Seq or scRNA-seq")
-            browse_values = recommended if narrowed else set(NATIVE_STRATEGIES)
-            browse_rows = [
-                {"Category": category, "Subcategory": group,
-                 "Reported strategy": ", ".join(value for value in strategies if value in browse_values)}
-                for category, group_map in GEO_LIBRARY_STRATEGY_GROUPS.items()
-                for group, strategies in group_map.items()
-                if browse_values.intersection(strategies)
-            ]
-            with st.expander(f"Browse {len(browse_values)} recommended strategies" if narrowed
-                             else f"Browse all {len(NATIVE_STRATEGIES)} strategies"):
-                st.caption(f"{len({row['Category'] for row in browse_rows})} major categories · {len(browse_rows)} subcategories")
-                st.table(browse_rows)
+    with st.expander("Library filters", expanded=False, key="gsm_panel"):
+        st.caption("Sample-level filters are saved in the YAML for later screening.")
+        sources = st.multiselect(
+            "Library source", GEO_LIBRARY_SOURCES, key="search_library_source",
+            format_func=source_label, placeholder="Any library source",
+            help="Select one or more reported GSM library sources. Leave blank for no source filter.",
+        )
+        st.markdown("**Library strategy**")
+        show_all = st.checkbox("Show all strategies", key=SHOW_ALL_STRATEGIES_KEY,
+                               help="Display the entire GEO vocabulary, including values outside the curated recommendations.")
+        recommended = recommended_strategies(sources, recommendations)
+        narrowed = recommended is not None and not show_all
+        menu_values = recommended if narrowed else None
+        options, retained = strategy_selector_options(menu_values, st.session_state)
+        if narrowed:
+            st.caption(f"**{len(recommended)} of {len(NATIVE_STRATEGIES)} strategies recommended** for your selected sources. "
+                       "Knowledge-based guidance, not an NCBI compatibility rule.")
+        elif show_all:
+            st.caption(f"All {len(NATIVE_STRATEGIES)} strategies are available; recommendations are overridden.")
+        elif sources:
+            st.caption(f"A selected source has no curated recommendation. All {len(NATIVE_STRATEGIES)} strategies remain available.")
+        else:
+            st.caption(f"Choose a library source to narrow recommendations. All {len(NATIVE_STRATEGIES)} strategies are available.")
+        if retained:
+            st.warning("Existing selections outside the recommendations have been retained: " + ", ".join(retained) + ".")
+        st.caption("Select at any level. All selections are combined with OR and overlapping strategies are deduplicated.")
+        if narrowed:
+            st.caption("A category or subcategory still selects its full group. Choose exact values to select only individual recommended strategies.")
+        categories, groups = st.columns(2)
+        with categories:
+            st.multiselect("Major category", options[STRATEGY_KEYS[0]], key=STRATEGY_KEYS[0],
+                           placeholder="Choose a major category")
+        with groups:
+            st.multiselect("Subcategory", options[STRATEGY_KEYS[1]], key=STRATEGY_KEYS[1],
+                           placeholder="Choose a subcategory",
+                           help="Choose a biological subcategory, such as Conventional RNA-seq.")
+        st.multiselect("Exact GEO library strategy", options[STRATEGY_KEYS[2]], key=STRATEGY_KEYS[2],
+                       placeholder="Choose individual strategies, e.g. RNA-Seq or scRNA-seq")
+        browse_values = recommended if narrowed else set(NATIVE_STRATEGIES)
+        browse_rows = [
+            {"Category": category, "Subcategory": group,
+             "Reported strategy": ", ".join(value for value in strategies if value in browse_values)}
+            for category, group_map in GEO_LIBRARY_STRATEGY_GROUPS.items()
+            for group, strategies in group_map.items()
+            if browse_values.intersection(strategies)
+        ]
+        with st.expander(f"Browse {len(browse_values)} recommended strategies" if narrowed
+                         else f"Browse all {len(NATIVE_STRATEGIES)} strategies"):
+            st.caption(f"{len({row['Category'] for row in browse_rows})} major categories · {len(browse_rows)} subcategories")
+            st.table(browse_rows)
 
     query = None
-    with preview, st.expander("Search preview", expanded=False, key="review_panel"):
-        st.caption("Preview your parameters. NCBI is queried only when you run the search.")
+    search_error = None
+    with st.expander("Search preview", expanded=False, key="review_panel"):
         try:
             draft, resolved = draft_configuration(st.session_state)
         except ValueError as error:
-            st.warning(str(error))
+            search_error = str(error)
+            if not any(term.strip() for term in st.session_state["search_terms"]):
+                search_error = "Add at least one search term to run GEO discovery."
         else:
             sources = resolved.get("library_source", [])
             strategies = resolved.get("library_strategy", [])
@@ -608,7 +605,7 @@ def render_discovery():
             export = configuration_yaml(draft, limit)
             query = build_search_query(resolved)
             with query_tab:
-                st.caption("GSE criteria · parameters sent to ESearch")
+                st.caption("GEO Series query · [NCBI Series types](https://www.ncbi.nlm.nih.gov/geo/summary/)")
                 st.code(query, language=None, wrap_lines=True)
                 st.markdown("**GSM criteria · reserved for later screening**")
                 st.markdown("Library source")
@@ -618,15 +615,19 @@ def render_discovery():
                 st.info("When both library filters are enabled, at least one same GSM must match both. "
                         "CRC relevance and cohort screening remain separate.", icon=":material/info:")
             with yaml_tab:
-                st.caption("Compatible with the existing discovery script. The original YAML is unchanged.")
+                st.caption("Configuration for the GEO discovery script.")
                 st.code(export, language="yaml", wrap_lines=True)
 
             st.download_button("Export configuration (YAML)", data=export, file_name="geo_search.yaml",
                                mime="application/yaml", icon=":material/download:", width="stretch",
                                on_click="ignore", help="Download a draft without modifying the project's YAML.")
 
-    run_search = st.button("Run GEO search", key="run_search", type="primary", icon=":material/search:",
-                           width="stretch", disabled=query is None)
+    if search_error is not None:
+        st.warning(search_error)
+    with st.container(horizontal=True, vertical_alignment="center", key="sift_search_actions"):
+        run_search = st.button("Run GEO search", key="run_search", type="primary",
+                               icon=":material/search:", disabled=query is None)
+        st.button("Reset defaults", key="reset_search", type="tertiary", on_click=reset_defaults)
     if query is None:
         return
     search_parameters = (query, limit)
@@ -650,9 +651,6 @@ def render_discovery():
             render_relevance_screen(result)
         else:
             st.info("Your search parameters have changed. Run GEO search again to refresh the results.")
-
-    st.caption("GEO Series type options: [NCBI GEO summary](https://www.ncbi.nlm.nih.gov/geo/summary/). "
-               "Library vocabulary: the project's discovery script.")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,14 @@ import fetch_geo_data as geo
 import supabase_catalog
 
 
+WORDMARK = """
+<div class="sift-brand">
+  <span class="sift-mark" aria-hidden="true"></span>
+  <div>SiftGeo <small>Part of CRC-HUB</small></div>
+</div>
+"""
+
+
 DISCOVERY_OVERVIEW = """
 <div class="sift-overview">
   <section id="ncbi-discovery" class="sift-feature sift-feature--geo" aria-labelledby="sift-geo-heading">
@@ -89,10 +97,7 @@ def render(on_open):
     with st.container(key="sift_welcome"):
         st.html(f"""
             <div class="sift-masthead">
-              <div class="sift-brand">
-                <span class="sift-mark" aria-hidden="true"></span>
-                <div>SiftGeo <small>Part of CRC-HUB</small></div>
-              </div>
+              {WORDMARK}
               <div class="sift-masthead-controls">
                 <label class="sift-motion">
                   <input type="checkbox" id="sift-motion-toggle">

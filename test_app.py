@@ -112,7 +112,7 @@ class SearchBuilderTests(unittest.TestCase):
         test = self.make_app()
         test.multiselect(key="search_terms").set_value([]).run()
         self.assertFalse(test.exception)
-        self.assertTrue(any("search_terms must be a nonempty list" in warning.value for warning in test.warning))
+        self.assertIn("Add at least one search term to run GEO discovery.", [warning.value for warning in test.warning])
         self.assertFalse(test.get("code"))
         self.assertTrue(test.button(key="run_search").disabled)
 
