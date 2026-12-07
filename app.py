@@ -103,7 +103,12 @@ RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_RETRY_KEY = "crc_relevance_retry"
 RELEVANCE_WORKERS = 3
-RAW_COUNT_RESULT_VERSION = 2
+RAW_COUNT_RESULT_VERSION = 3
+RAW_COUNT_SOURCES = {
+    'submitter_supplementary': 'Supplementary file',
+    'submitter_series_matrix': 'NCBI',
+    'ncbi_generated': 'NCBI',
+}
 
 
 def discover_candidates(query, catalog_path=None, *, limit=DEFAULT_LIMIT):
@@ -159,19 +164,17 @@ def clear_relevance_state():
 def screen_raw_counts(gse, pace):
     try:
         result = supp_file_checker.check_rna_seq(gse, pace)
-    except supp_file_checker.LOOKUP_ERRORS as error:
+    except supp_file_checker.LOOKUP_ERRORS:
         return {'raw_counts': 'Not available', 'count_status': 'lookup_failed',
-                'count_terms': '', 'count_evidence': f"GEO count lookup failed. {error}"}
+                'count_terms': '', 'count_evidence': ''}
     if result.get('has_rna_seq_counts') is True:
-        evidence = result.get('download_url') or result.get('detail', '')
         return {'raw_counts': 'Available', 'count_status': 'raw_counts_reported',
-                'count_terms': 'RAW', 'count_evidence': f"Verified integer raw counts · {evidence}"}
+                'count_terms': 'RAW', 'count_evidence': RAW_COUNT_SOURCES.get(result.get('source'), '')}
     if result.get('has_rsem_expected_counts') is True:
-        evidence = result.get('rsem_download_url') or result.get('rsem_detail', '')
         return {'raw_counts': 'Not available', 'count_status': 'estimated_count_candidate',
-                'count_terms': 'RSEM', 'count_evidence': f"Only RSEM expected counts verified · {evidence}"}
-    return {'raw_counts': 'Not available', 'count_status': 'needs_review', 'count_terms': '',
-            'count_evidence': result.get('detail') or 'No downloadable raw counts were verified.'}
+                'count_terms': 'RSEM', 'count_evidence': ''}
+    return {'raw_counts': 'Not available', 'count_status': 'needs_review',
+            'count_terms': '', 'count_evidence': ''}
 
 
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=()):
@@ -303,7 +306,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                     values.update(library_strategy_match=check.get('status', 'unverified'),
                                   matching_gsm=check.get('gsm', ''))
                 values.update(raw_counts=row.get('raw_counts', 'Not available'),
-                              count_evidence=row.get('count_evidence', 'The raw-count check did not run.'))
+                              count_evidence=row.get('count_evidence', ''))
                 table.append({key: values[key] for key in fields})
             st.dataframe(table, hide_index=True, width="stretch", height=350, column_config={
                 'library_strategy_match': 'Library strategy match', 'matching_gsm': 'Matching GSM',

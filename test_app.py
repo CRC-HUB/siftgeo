@@ -396,7 +396,7 @@ class SearchBuilderTests(unittest.TestCase):
                     self.assertNotIn("FPKM", result.detail)
 
     def test_raw_counts_status_requires_file_verification_even_with_a_geo_report(self):
-        candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004']
+        candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004', 'GSE2005']
         filename = 'GSM1_raw_counts.tsv.gz'
         reported = f'Supplementary files: {filename} contains raw integer counts from RNA-seq.'
 
@@ -430,9 +430,10 @@ class SearchBuilderTests(unittest.TestCase):
 
         fixtures = {
             'GSE2000': {'has_rna_seq_counts': False, 'detail': f'{filename} could not be verified'},
-            'GSE2001': {'has_rna_seq_counts': True, 'detail': 'Integer matrix previewed'},
-            'GSE2002': {'has_rna_seq_counts': False, 'has_rsem_expected_counts': True, 'rsem_detail': 'RSEM matrix previewed'},
+            'GSE2001': {'has_rna_seq_counts': True, 'source': 'submitter_supplementary'},
+            'GSE2002': {'has_rna_seq_counts': False, 'has_rsem_expected_counts': True, 'rsem_source': 'submitter_supplementary'},
             'GSE2003': {'has_rna_seq_counts': False, 'detail': 'No qualifying files'},
+            'GSE2005': {'has_rna_seq_counts': True, 'source': 'ncbi_generated'},
         }
 
         def verify(gse, pace):
@@ -465,20 +466,23 @@ class SearchBuilderTests(unittest.TestCase):
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table['raw_counts'].to_dict(), {
                     'GSE2000': 'Not available', 'GSE2001': 'Available', 'GSE2002': 'Not available',
-                    'GSE2003': 'Not available', 'GSE2004': 'Not available',
+                    'GSE2003': 'Not available', 'GSE2004': 'Not available', 'GSE2005': 'Available',
                 })
-                self.assertIn(filename, table.loc['GSE2000', 'count_evidence'])
-                self.assertIn('RSEM expected counts', table.loc['GSE2002', 'count_evidence'])
-                self.assertIn('GEO lookup timed out', table.loc['GSE2004', 'count_evidence'])
+                self.assertEqual(table['count_evidence'].to_dict(), {
+                    'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': '',
+                    'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI',
+                })
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
 
                 self.count_checker.reset_mock()
                 self.count_checker.side_effect = None
-                self.count_checker.return_value = fixtures['GSE2001']
+                self.count_checker.return_value = {'has_rna_seq_counts': True, 'source': 'submitter_series_matrix'}
                 test.checkbox(key=app.RELEVANCE_RETRY_KEY).check().run()
                 test.button(key='check_crc_relevance').click().run()
-                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE2004']['raw_counts'], 'Available')
+                retried = test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE2004']
+                self.assertEqual(retried['raw_counts'], 'Available')
+                self.assertEqual(retried['count_evidence'], 'NCBI')
                 self.assertEqual(self.count_checker.call_args.args[0], 'GSE2004')
                 self.assertEqual(self.count_checker.call_count, 1)
                 self.assertEqual(transport.call_count, len(candidates))
