@@ -370,6 +370,31 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertIs(result.available, expected)
                 open_workbook.assert_called_once_with(file_contents=workbook_bytes, on_demand=True)
 
+    def test_fpkm_attachment_checks_paired_integer_counts(self):
+        checker = app.supp_file_checker
+        filename = "GSE12345.all_fpkm.list.txt.gz"
+        mixed = (
+            b"# DESeq2 export\n"
+            b"#ID\tSymbol\tA1_Count\tA2_Count\tA1_FPKM\tA2_FPKM\tFDR\n"
+            b"ENSMUSG000001\tGeneA\t3164\t4200\t15.14\t15.05\t0.032\n"
+        )
+        for name, table, geo_reports_both_units, expected in (
+            ("paired", mixed, True, True),
+            ("undocumented", mixed, False, False),
+            ("normalized only", mixed.replace(b"\tA1_Count\tA2_Count", b"").replace(b"\t3164\t4200", b""), True, False),
+            ("unmatched", mixed.replace(b"A1_Count", b"B1_Count").replace(b"A2_Count", b"B2_Count"), True, False),
+            ("fractional", mixed.replace(b"3164", b"3164.5"), True, None),
+        ):
+            with self.subTest(name=name), BufferedReader(BytesIO(compress(table))) as stream:
+                result = checker.inspect_attachment_stream(
+                    stream, filename, require_raw_column=True, documented_nonraw=True,
+                    allow_paired_count_columns=geo_reports_both_units,
+                )
+                self.assertIs(result.available, expected)
+                if expected is True:
+                    self.assertIn("A1_Count | A2_Count", result.detail)
+                    self.assertNotIn("FPKM", result.detail)
+
     def test_raw_counts_use_geo_report_then_fall_back_to_file_verification(self):
         candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004']
         filename = 'GSM1_raw_counts.tsv.gz'

@@ -128,6 +128,8 @@ RAW_FILENAME = re.compile(r"(?<![a-z0-9])(?:raw|rc)(?![a-z0-9])", re.I)
 DEDUP_COUNT_FILENAME = re.compile(r"(?<![a-z])rmdupcounts?(?![a-z])", re.I)
 EXPRESSION_MATRIX_FILENAME = re.compile(r"(?<![a-z])expression[_. -]*matri(?:x|ces)(?![a-z])", re.I)
 NORMALIZED_FILENAME = re.compile(r"(?<![a-z])(?:norm|scaled)(?![a-z])", re.I)
+COMMENTED_FEATURE_HEADER = re.compile(r"^#(?:ID|Gene(?:[ _]?ID)?)\t", re.I)
+FPKM_AND_COUNTS = re.compile(r"\bfpkm\s*(?:,|/|and)\s*(?:raw\s+)?counts?\b(?!\s+per\b)", re.I)
 WORKSHEET_RAW_READS = re.compile(r"\braw reads?\b", re.I)
 COUNT_COLUMN = re.compile(r"\b(?:raw|counts?|(?:raw(?:read)?|read|fragment|umi)counts?|rc)\b", re.I)
 EXPLICIT_RAW_COLUMN = re.compile(r"\b(?:raw|raw(?:read)?counts?|rc|un ?normali[sz]ed)\b", re.I)
@@ -469,9 +471,9 @@ def is_normalized_filename(name):
 
 def inspect_supplementary_table(stream, **options):
     lines = (line for line in matrix_lines(stream) if line.strip() and (
-        not line.startswith("#") or bool(re.match(r"^#Gene\t", line, re.I))))
+        not line.startswith("#") or bool(COMMENTED_FEATURE_HEADER.match(line))))
     header = next(lines, "")
-    if re.match(r"^#Gene\t", header, re.I):
+    if COMMENTED_FEATURE_HEADER.match(header):
         header = header[1:]
     first = next(lines, "")
     data_lines = chain((first,), lines) if first else ()
@@ -515,7 +517,8 @@ def inspect_supplementary_table(stream, **options):
 
 
 def inspect_count_rows(rows, *, rsem=False, require_expected_column=False,
-                       require_count_columns=False, require_raw_column=False, documented_nonraw=False):
+                       require_count_columns=False, require_raw_column=False, documented_nonraw=False,
+                       allow_paired_count_columns=False):
     columns = next(rows, [])
     first = next(rows, [])
     if (columns and first and len(columns) == len(first) and columns[0].strip().casefold() == "sample"
@@ -546,7 +549,14 @@ def inspect_count_rows(rows, *, rsem=False, require_expected_column=False,
                        if index in estimated_columns or geo.NORMALIZED.search(columns[index])
                        or DERIVED_COUNT_COLUMN.search(labels[index])}
     count_label = EXPLICIT_RAW_COLUMN if require_raw_column else COUNT_COLUMN
-    count_columns = [index for index in data_columns if index not in derived_columns and count_label.search(labels[index])]
+    paired_counts = set()
+    if allow_paired_count_columns:
+        # GEO documents both units. Match Count and FPKM labels for the same sample.
+        fpkm_samples = {labels[index].removesuffix(" fpkm") for index in data_columns
+                        if labels[index].endswith(" fpkm")}
+        paired_counts = {f"{sample} {unit}" for sample in fpkm_samples for unit in ("count", "counts")}
+    count_columns = [index for index in data_columns if index not in derived_columns
+                     and (count_label.search(labels[index]) or labels[index] in paired_counts)]
     needs_labels = False
     if rsem and expected_columns:
         indices = expected_columns
@@ -1036,11 +1046,15 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             or (normalized_name and not documented_raw_counts(name))
         )
         require_raw_column = not rsem and (named_rsem or declared_nonraw or normalized_name or uncertain_units)
+        allow_paired_count_columns = (
+            not rsem and not named_rsem and not uncertain_units and any(FPKM_AND_COUNTS.search(note) for note in evidence)
+        )
         try:
             result = inspect_supplementary_attachment(entry, pace, rsem=rsem, require_expected_column=expected_column,
                                                        require_count_columns=require_count_columns,
                                                        require_raw_column=require_raw_column,
-                                                       documented_nonraw=declared_nonraw)
+                                                       documented_nonraw=declared_nonraw,
+                                                       allow_paired_count_columns=allow_paired_count_columns)
         except HTTPError as error:
             if error.code not in {404, 410}:
                 issues[kind].append(f"{name} (download returned HTTP {error.code}){description}")
