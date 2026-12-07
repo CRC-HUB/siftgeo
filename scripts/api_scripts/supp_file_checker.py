@@ -26,6 +26,7 @@ from io import BufferedReader, BytesIO
 from itertools import chain
 from pathlib import Path
 import re
+from struct import error as StructError
 import sys
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
@@ -41,6 +42,8 @@ BULK_RNA_SEQ_ASSAYS = {"Bulk RNA-seq", "Strand-specific bulk RNA-seq"}
 DOWNLOAD_PAGE = "https://www.ncbi.nlm.nih.gov/geo/download/"
 REQUEST_TIMEOUT = 25
 PREVIEW_BYTES = 4 * 1024 * 1024
+# The binary Excel reader needs the complete workbook before inspecting rows.
+LEGACY_WORKBOOK_BYTES = 16 * 1024 * 1024
 PREVIEW_ROWS = 20
 ZIP_BLOCK_BYTES = 64 * 1024
 ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
@@ -83,7 +86,7 @@ RAW_NOT_PROVIDED = re.compile(
 SUPPLEMENTARY_TABLE = re.compile(r"\.(?:csv|tsv|txt|tab|tabular|counts|matrix)(?:\.gz)?$", re.I)
 RC_TABLE = re.compile(r"(?<![a-z0-9])rc(?:[_. -]+(?:gene|transcript))?(?:\.gz)?$", re.I)
 SPARSE_MATRIX = re.compile(r"\.mtx(?:\.gz)?$", re.I)
-WORKBOOK_TABLE = re.compile(r"\.xlsx(?:\.gz)?$", re.I)
+WORKBOOK_TABLE = re.compile(r"\.xlsx?(?:\.gz)?$", re.I)
 ENRICHMENT_REPORT = re.compile(
     r"(?<![a-z0-9])(?:gseapy|gsea|fgsea)[_. -]+(?:gene[_. -]+set[_. -]+)?"
     r"(?:prerank[_. -]+)?(?:report|results?)",
@@ -629,55 +632,87 @@ def count_filename_hint(name):
                 or DEDUP_COUNT_FILENAME.search(name))
 
 
-def inspect_workbook_counts(source, *, rsem=False, **options):
+def inspect_workbook_sheets(names, read_rows, *, rsem=False, **options):
+    issues = []
+    ruled_out = []
+    has_normalized_sheet = any(is_normalized_filename(name) for name in names)
+    for name in names:
+        rows = (["" if value is None else str(value) for value in row]
+                for row in read_rows(name) if any(value is not None and value != "" for value in row))
+        sheet_options = options.copy()
+        title = geo.normalize_seq_text(name)
+        if not rsem:
+            if (is_normalized_filename(title) or ESTIMATED_COUNT_UNITS.search(title)
+                    or RSEM.search(title) or OTHER_ESTIMATOR.search(title) or RAW_NOT_PROVIDED.search(title)):
+                sheet_options["require_raw_column"] = True
+                if not documented_raw_counts(title):
+                    sheet_options["documented_nonraw"] = True
+            elif documented_raw_counts(title) or WORKSHEET_RAW_READS.search(title):
+                sheet_options["require_count_columns"] = False
+            elif title in {"count", "counts"} and has_normalized_sheet:
+                # This workbook separates the count and normalized matrices.
+                sheet_options["require_count_columns"] = False
+        result = inspect_count_rows(rows, rsem=rsem, **sheet_options)
+        if result.available:
+            return Check(True, f"Excel worksheet {name!r}. {result.detail}")
+        findings = ruled_out if result.available is False else issues
+        findings.append(f"{name!r} ({result.detail})")
+    detail = geo.summarize_filenames([*issues, *ruled_out]) or "no worksheets"
+    return Check(False if ruled_out and not issues else None, f"Excel preview found {detail}")
+
+
+def inspect_workbook_counts(source, **options):
     try:
         from openpyxl import load_workbook
         from openpyxl.utils.exceptions import InvalidFileException
     except ImportError:
-        return Check(None, "Excel previews require openpyxl from scripts/api_scripts/requirements.txt")
+        return Check(None, "Excel previews require openpyxl")
 
-    issues = []
-    ruled_out = []
     try:
         with closing(load_workbook(source, read_only=True, data_only=True, keep_links=False)) as workbook:
-            has_normalized_sheet = any(is_normalized_filename(sheet.title) for sheet in workbook.worksheets)
-            for worksheet in workbook.worksheets:
+            def read_rows(name):
+                worksheet = workbook[name]
                 if worksheet.max_row == worksheet.max_column == 1:
                     worksheet.reset_dimensions()
-                cells = worksheet.iter_rows(max_row=PREVIEW_ROWS + 5, values_only=True)
-                rows = (["" if value is None else str(value) for value in row]
-                        for row in cells if any(value is not None and value != "" for value in row))
-                sheet_options = options.copy()
-                title = geo.normalize_seq_text(worksheet.title)
-                if not rsem:
-                    if (is_normalized_filename(title) or ESTIMATED_COUNT_UNITS.search(title)
-                            or RSEM.search(title) or OTHER_ESTIMATOR.search(title) or RAW_NOT_PROVIDED.search(title)):
-                        sheet_options["require_raw_column"] = True
-                        if not documented_raw_counts(title):
-                            sheet_options["documented_nonraw"] = True
-                    elif documented_raw_counts(title) or WORKSHEET_RAW_READS.search(title):
-                        sheet_options["require_count_columns"] = False
-                    elif title in {"count", "counts"} and has_normalized_sheet:
-                        # This workbook separates the count and normalized matrices.
-                        sheet_options["require_count_columns"] = False
-                result = inspect_count_rows(rows, rsem=rsem, **sheet_options)
-                if result.available:
-                    return Check(True, f"Excel worksheet {worksheet.title!r}. {result.detail}")
-                findings = ruled_out if result.available is False else issues
-                findings.append(f"{worksheet.title!r} ({result.detail})")
+                return worksheet.iter_rows(max_row=PREVIEW_ROWS + 5, values_only=True)
+
+            return inspect_workbook_sheets(workbook.sheetnames, read_rows, **options)
     except (InvalidFileException, SyntaxError, LookupError) as error:
         return Check(None, f"Could not read the Excel workbook ({error})")
-    detail = geo.summarize_filenames([*issues, *ruled_out]) or "no worksheets"
-    return Check(False if ruled_out and not issues else None, f"Excel preview found {detail}")
+
+
+def inspect_legacy_workbook_counts(data, **options):
+    try:
+        from xlrd import XLRDError, open_workbook
+        from xlrd.compdoc import CompDocError
+    except ImportError:
+        return Check(None, "Legacy Excel previews require xlrd")
+
+    try:
+        with open_workbook(file_contents=data, on_demand=True) as workbook:
+            def read_rows(name):
+                worksheet = workbook.sheet_by_name(name)
+                try:
+                    return [worksheet.row_values(row) for row in range(min(worksheet.nrows, PREVIEW_ROWS + 5))]
+                finally:
+                    workbook.unload_sheet(name)
+
+            return inspect_workbook_sheets(workbook.sheet_names(), read_rows, **options)
+    except (XLRDError, CompDocError, StructError, LookupError, ValueError) as error:
+        return Check(None, f"Could not read the legacy Excel workbook ({error})")
 
 
 def inspect_attachment_stream(stream, name, **options):
     opened = gzip.GzipFile(fileobj=stream) if stream.peek(2).startswith(b"\x1f\x8b") else nullcontext(stream)
     with opened as table:
         if WORKBOOK_TABLE.search(name):
-            data = table.read(PREVIEW_BYTES + 1)
-            if len(data) > PREVIEW_BYTES:
-                return Check(None, "The compressed Excel workbook exceeds the preview limit")
+            legacy = name.casefold().removesuffix(".gz").endswith(".xls")
+            limit = LEGACY_WORKBOOK_BYTES if legacy else PREVIEW_BYTES
+            data = table.read(limit + 1)
+            if len(data) > limit:
+                return Check(None, "The Excel workbook exceeds the preview limit")
+            if legacy and not data.startswith(ZIP_SIGNATURES):
+                return inspect_legacy_workbook_counts(data, **options)
             return inspect_workbook_counts(BytesIO(data), **options)
         if SPARSE_MATRIX.search(name):
             if options.get("rsem"):

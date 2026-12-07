@@ -1,12 +1,14 @@
 """Offline regression tests for the Streamlit accession-discovery app."""
 
+from gzip import compress
+from io import BufferedReader, BytesIO
 from pathlib import Path
 import hashlib
 import json
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from streamlit.testing.v1 import AppTest
 import yaml
@@ -345,6 +347,28 @@ class SearchBuilderTests(unittest.TestCase):
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 transport.assert_called_once()  # valid on-disk classification reused
+
+    def test_legacy_excel_count_preview_handles_gzip_and_checks_units(self):
+        checker = app.supp_file_checker
+        workbook_bytes = bytes.fromhex("d0 cf 11 e0 a1 b1 1a e1") + bytes(checker.PREVIEW_BYTES)
+        filename = "GSE12345_counts.xls.gz"
+        workbook = MagicMock()
+        workbook.__enter__.return_value = workbook
+
+        for title, value, expected in (("counts", 1554.0, True), ("TPM", 4.2, False)):
+            with self.subTest(worksheet=title):
+                worksheet = Mock(nrows=2)
+                worksheet.row_values.side_effect = [["", "GSM1"], ["ENSG00000000003", value]]
+                workbook.sheet_names.return_value = [title]
+                workbook.sheet_by_name.return_value = worksheet
+                self.assertTrue(checker.previewable_table(filename))
+                with (
+                    patch("xlrd.open_workbook", return_value=workbook) as open_workbook,
+                    BufferedReader(BytesIO(compress(workbook_bytes))) as stream,
+                ):
+                    result = checker.inspect_attachment_stream(stream, filename)
+                self.assertIs(result.available, expected)
+                open_workbook.assert_called_once_with(file_contents=workbook_bytes, on_demand=True)
 
     def test_raw_counts_use_geo_report_then_fall_back_to_file_verification(self):
         candidates = ['GSE2000', 'GSE2001', 'GSE2002', 'GSE2003', 'GSE2004']
