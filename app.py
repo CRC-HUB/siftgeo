@@ -228,15 +228,9 @@ def render_relevance_screen(discovery):
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
     with st.container(border=True, key="crc_relevance_panel"):
-        section_header("Check CRC relevance", "LLM SCREENING · NO CATALOG WRITES")
-        st.caption("Optional step: retrieve complete GSE and GSM metadata in SOFT format, then screen the new candidates using the shared LLM classifier. No count checks or catalog writes are made here.")
-        st.info("Eligible: CRC samples, healthy or normal colorectal samples, colorectal polyps, adenomas and FAP-derived colorectal samples. Independent unrelated disease or cancer cohorts remain excluded. Screening does not require invasive CRC.", icon=":material/info:")
-        left, right = st.columns([1, 2], vertical_alignment="center")
-        with left:
-            limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
-                                    value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY)
-        with right:
-            st.caption(f"Up to {RELEVANCE_WORKERS} studies run in parallel. Uncached studies with complete metadata use a billable OpenAI API request. Validated results are cached locally.")
+        section_header("Check CRC relevance")
+        limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
+                                value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
         retry = st.checkbox("Retry previously unverified studies", key=RELEVANCE_RETRY_KEY,
                             help="Retry failed metadata or API requests; validated decisions are not repeated.")
         pending = [gse for gse in candidates if gse not in rows or (retry and rows[gse]['decision'] == 'unverified')]
@@ -459,11 +453,12 @@ def source_label(value):
     return "Viral RNA" if value == "VIRAL RNA" else value.capitalize()
 
 
-def section_header(title, scope):
+def section_header(title, scope=None):
     # These labels are static, not user-supplied HTML.
+    badge = f'<span class="scope-tag">{scope}</span>' if scope else ''
     st.markdown(
         '<div class="section-heading">'
-        f'<span class="section-title">{title}</span><span class="scope-tag">{scope}</span></div>',
+        f'<span class="section-title">{title}</span>{badge}</div>',
         unsafe_allow_html=True,
     )
 
