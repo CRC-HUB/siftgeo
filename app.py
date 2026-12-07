@@ -154,9 +154,10 @@ def clear_relevance_state():
         st.session_state.pop(key, None)
 
 
-def screen_relevance_candidates(selected, classifier, state):
+def screen_relevance_candidates(selected, classifier, state, *, library_strategies=()):
     pace = geo.sample_request_pacer()
     stop = Event()
+    criteria = {'library_strategies': library_strategies} if library_strategies else {}
 
     def screen_candidate(gse):
         if stop.is_set():
@@ -173,7 +174,7 @@ def screen_relevance_candidates(selected, classifier, state):
         if stop.is_set():
             return None
         try:
-            decision = classifier.classify_relevance(study, samples)
+            decision = classifier.classify_relevance(study, samples, **criteria)
         except relevance.CRCRelevanceValidationError as error:
             return {'decision': 'unverified', 'reason': str(error)}, None, "Invalid study response. Marked unverified."
         except (OSError, ValueError) as error:
@@ -185,7 +186,7 @@ def screen_relevance_candidates(selected, classifier, state):
             metadata = {'study': study, 'samples': samples, 'series': series, 'records': records}
         return decision, metadata, None
 
-    progress = st.progress(0, text="Retrieving study metadata and screening for CRC relevance…")
+    progress = st.progress(0, text="Retrieving study metadata and screening candidates…")
     pending = iter(selected)
     active = {}
     completed = 0
@@ -218,16 +219,18 @@ def screen_relevance_candidates(selected, classifier, state):
     progress.empty()
 
 
-def render_relevance_screen(discovery):
+def render_relevance_screen(discovery, *, library_strategies=()):
     """An explicit, separately billable step; never publish to curated CSVs."""
     candidates = discovery['candidates']
     if not candidates:
         return
-    # A changed eligibility policy must not leave stale exclusions in a live
-    # browser session. The shared classifier can still reuse valid disk caches.
+    # A change to the screening criteria invalidates prior decisions and review tables.
+    prompt_version = relevance.STRATEGY_PROMPT_VERSION if library_strategies else relevance.PROMPT_VERSION
     state = st.session_state.get(RELEVANCE_RESULT_KEY)
-    if state is None or state.get('prompt_version') != relevance.PROMPT_VERSION:
-        state = {'prompt_version': relevance.PROMPT_VERSION, 'rows': {}, 'metadata': {}}
+    if (state is None or state.get('prompt_version') != prompt_version
+            or state.get('library_strategies', ()) != library_strategies):
+        state = {'prompt_version': prompt_version, 'library_strategies': library_strategies,
+                 'rows': {}, 'metadata': {}}
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
     with st.container(border=True, key="crc_relevance_panel"):
@@ -238,14 +241,15 @@ def render_relevance_screen(discovery):
                             help="Retry failed metadata or API requests; validated decisions are not repeated.")
         pending = [gse for gse in candidates if gse not in rows or (retry and rows[gse]['decision'] == 'unverified')]
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
-        if st.button("Check CRC relevance (LLM)", key="check_crc_relevance", type="primary", disabled=not pending,
+        label = "Check CRC and library strategy (LLM)" if library_strategies else "Check CRC relevance (LLM)"
+        if st.button(label, key="check_crc_relevance", type="primary", disabled=not pending,
                      icon=":material/fact_check:"):
             try:
                 classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
             except (OSError, ValueError) as error:
                 st.error(f"CRC screening could not start: {error}")
             else:
-                screen_relevance_candidates(pending[:limit], classifier, state)
+                screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies)
         if rows:
             decisions = [rows[gse] for gse in candidates if gse in rows]
             counts = st.columns(4)
@@ -253,15 +257,28 @@ def render_relevance_screen(discovery):
                                            ('include', 'exclude', 'uncertain', 'unverified')):
                 column.metric(label, sum(row['decision'] == value for row in decisions))
             st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Only validated 'include' decisions can advance to the next stage.")
-            table = [{key: row[key] for key in ('gse', 'decision', 'reason')} for row in decisions]
-            st.dataframe(table, hide_index=True, width="stretch", height=350)
+            fields = ['gse', 'decision']
+            if library_strategies:
+                fields.extend(('library_strategy_match', 'matching_gsm'))
+            fields.append('reason')
+            table = []
+            for row in decisions:
+                values = {key: row[key] for key in ('gse', 'decision', 'reason')}
+                if library_strategies:
+                    check = row.get('strategy_check', {})
+                    values.update(library_strategy_match=check.get('status', 'unverified'),
+                                  matching_gsm=check.get('gsm', ''))
+                table.append({key: values[key] for key in fields})
+            st.dataframe(table, hide_index=True, width="stretch", height=350, column_config={
+                'library_strategy_match': 'Library strategy match', 'matching_gsm': 'Matching GSM',
+            })
             accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
             if accepted:
                 st.download_button("Download CRC-relevant accessions (CSV)",
                                    data="gse\n" + "\n".join(accepted) + "\n", file_name="geo_crc_relevant_candidates.csv",
                                    mime="text/csv", on_click="ignore")
             audit = StringIO(newline='')
-            writer = csv.DictWriter(audit, fieldnames=['gse', 'decision', 'reason'])
+            writer = csv.DictWriter(audit, fieldnames=fields)
             writer.writeheader()
             writer.writerows(table)
             st.download_button("Download screening review (CSV)", data=audit.getvalue(),
@@ -344,7 +361,7 @@ def render_catalog_preview(candidates, state):
 
         preview = state.get('catalog_preview')
         if preview and preview['accessions'] == included:
-            st.caption("Review the proposed rows below. Count-file and configured library eligibility checks are pending.")
+            st.caption("Review the proposed rows below. Count-file checks are pending.")
             studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
             with studies_tab:
                 st.dataframe(preview['studies'], hide_index=True, width="stretch")
@@ -534,7 +551,7 @@ def render_discovery():
             )
 
     with st.expander("Library filters", expanded=False, key="gsm_panel"):
-        st.caption("Sample-level filters are saved in the YAML for later screening.")
+        st.caption("Selected library strategies are checked during CRC screening. Library source is saved in the YAML.")
         sources = st.multiselect(
             "Library source", GEO_LIBRARY_SOURCES, key="search_library_source",
             format_func=source_label, placeholder="Any library source",
@@ -607,13 +624,11 @@ def render_discovery():
             with query_tab:
                 st.caption("GEO Series query · [NCBI Series types](https://www.ncbi.nlm.nih.gov/geo/summary/)")
                 st.code(query, language=None, wrap_lines=True)
-                st.markdown("**GSM criteria · reserved for later screening**")
+                st.markdown("**Sample-level library filters**")
                 st.markdown("Library source")
                 st.caption(", ".join(map(source_label, sources)) if sources else "Any — no source filter")
                 st.markdown("Library strategy")
                 st.caption(", ".join(strategies) if strategies else "Any — no strategy filter")
-                st.info("When both library filters are enabled, at least one same GSM must match both. "
-                        "CRC relevance and cohort screening remain separate.", icon=":material/info:")
             with yaml_tab:
                 st.caption("Configuration for the GEO discovery script.")
                 st.code(export, language="yaml", wrap_lines=True)
@@ -648,7 +663,8 @@ def render_discovery():
     if result:
         if (result["query"], result.get("limit")) == search_parameters:
             render_discovery_results(result)
-            render_relevance_screen(result)
+            library_strategies = tuple(sorted(resolved.get("library_strategy", ())))
+            render_relevance_screen(result, library_strategies=library_strategies)
         else:
             st.info("Your search parameters have changed. Run GEO search again to refresh the results.")
 

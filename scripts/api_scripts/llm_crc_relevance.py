@@ -85,7 +85,28 @@ Exclude the entire GSE if actual profiled samples include an independent non-CRC
 Use present, absent or unclear for all five status fields. Include requires a complete sample roster, at least one eligible sample category present (CRC, healthy colorectal, or colorectal polyp/adenoma/FAP), and both disqualifying cohort fields absent. Exclude requires a confirmed disqualifying non-CRC cancer/disease cohort or affirmative evidence that all three eligible sample categories are absent. Otherwise use uncertain. Give a concise reason. Cite actual supplied GSM accessions and metadata fields, or use an empty gsm for a Series field. Use crc_cohort, healthy_colorectal_cohort, colorectal_polyp_or_fap_cohort, other_cancer, other_disease, no_crc_cohort (no eligible colorectal cohort), or uncertainty as applicable. Do not invent references. Python retains original metadata for cited fields. Return only the structured result.'''
 
 
-def prepare_payload(study, samples):
+STRATEGY_PROMPT_VERSION = f'{PROMPT_VERSION}-strategy-v1'
+STRATEGY_RESULT_SCHEMA = object_schema({
+    **RESULT_SCHEMA['properties'],
+    'strategy_check': object_schema({
+        'status': {'type': 'string', 'enum': ['matched', 'mismatch', 'uncertain']},
+        'gsm': {'type': 'string'},
+    }),
+})
+STRATEGY_VALIDATOR = Draft202012Validator(STRATEGY_RESULT_SCHEMA)
+STRATEGY_INSTRUCTIONS = INSTRUCTIONS + '''
+
+Assess the requested library strategies separately from the CRC decision above.
+Compare the reported library_strategy field of every GSM with the values in requested_library_strategies.
+The requested values are alternatives, and any one matching GSM establishes a match.
+Ignore differences in capitalization and spacing or dashes. Use the reported strategy field as evidence.
+A blank or unknown annotation does not establish a match, and OTHER is a reported strategy.
+Return strategy_check.status as matched and cite a matching GSM in strategy_check.gsm when a match exists.
+Otherwise return mismatch if all GSMs have reported nonmatching strategies, or uncertain if any strategy is missing.
+Use an empty strategy_check.gsm for mismatch or uncertain.'''
+
+
+def prepare_payload(study, samples, *, library_strategies=()):
     gse = str(study.get('gse') or '').strip().upper()
     if not re.fullmatch(r'GSE\d+', gse):
         raise LLMClassificationError('CRC relevance needs a valid GSE accession.')
@@ -93,27 +114,36 @@ def prepare_payload(study, samples):
         expected = int(study.get('sample_count') or 0)
     except (TypeError, ValueError):
         expected = 0
+    fields = (*SAMPLE_FIELDS, 'library_strategy') if library_strategies else SAMPLE_FIELDS
     records, seen = [], set()
     for sample in samples:
         gsm = str(sample.get('gsm') or '').strip().upper()
         if not re.fullmatch(r'GSM\d+', gsm) or gsm in seen:
             raise LLMClassificationError(f'{gse}: invalid or duplicate GSM accession.')
         seen.add(gsm)
-        records.append({'gsm': gsm, **{field: str(sample.get(field) or '') for field in SAMPLE_FIELDS}})
-    return {'gse': gse, 'title': str(study.get('title') or ''),
-            'summary': str(study.get('geo_summary') or study.get('summary') or ''),
-            'overall_design': str(study.get('geo_overall_design') or study.get('overall_design') or ''),
-            'expected_sample_count': expected,
-            'samples': sorted(records, key=lambda row: int(row['gsm'][3:]))}
+        records.append({'gsm': gsm, **{field: str(sample.get(field) or '') for field in fields}})
+    payload = {'gse': gse, 'title': str(study.get('title') or ''),
+               'summary': str(study.get('geo_summary') or study.get('summary') or ''),
+               'overall_design': str(study.get('geo_overall_design') or study.get('overall_design') or ''),
+               'expected_sample_count': expected,
+               'samples': sorted(records, key=lambda row: int(row['gsm'][3:]))}
+    if library_strategies:
+        payload['requested_library_strategies'] = sorted(set(library_strategies))
+    return payload
+
+
+def prompt_configuration(payload, *, legacy=False):
+    if legacy == 'v3':
+        return PREVIOUS_PROMPT_VERSION, PREVIOUS_INSTRUCTIONS, PREVIOUS_RESULT_SCHEMA
+    if legacy:
+        return LEGACY_PROMPT_VERSION, LEGACY_INSTRUCTIONS, LEGACY_RESULT_SCHEMA
+    if 'requested_library_strategies' in payload:
+        return STRATEGY_PROMPT_VERSION, STRATEGY_INSTRUCTIONS, STRATEGY_RESULT_SCHEMA
+    return PROMPT_VERSION, INSTRUCTIONS, RESULT_SCHEMA
 
 
 def payload_fingerprint(payload, model, *, legacy=False):
-    if legacy == 'v3':
-        version, instructions, schema = PREVIOUS_PROMPT_VERSION, PREVIOUS_INSTRUCTIONS, PREVIOUS_RESULT_SCHEMA
-    elif legacy:
-        version, instructions, schema = LEGACY_PROMPT_VERSION, LEGACY_INSTRUCTIONS, LEGACY_RESULT_SCHEMA
-    else:
-        version, instructions, schema = PROMPT_VERSION, INSTRUCTIONS, RESULT_SCHEMA
+    version, instructions, schema = prompt_configuration(payload, legacy=legacy)
     material = {'version': version, 'instructions': instructions,
                 'schema': schema, 'model': model, 'payload': payload}
     return hashlib.sha256(json_text(material).encode('utf-8')).hexdigest()
@@ -123,13 +153,48 @@ def complete_roster(payload):
     return payload['expected_sample_count'] > 0 and len(payload['samples']) == payload['expected_sample_count']
 
 
+def validate_strategy_check(check, payload, samples):
+    """Confirm the model's strategy result against GEO's reported GSM fields."""
+    import fetch_geo_data as geo
+
+    config = {'library_strategy': payload['requested_library_strategies']}
+    records = {gsm: {'library_strategy': sample['library_strategy'].splitlines()}
+               for gsm, sample in samples.items()}
+    failure = geo.screen_library_filters(records, config)
+    status = 'matched' if failure is None else 'mismatch' if failure[0] == 'excluded' else 'uncertain'
+    if check['status'] != status:
+        raise LLMClassificationError('The library strategy decision disagrees with the reported GEO metadata.')
+    gsm = check['gsm']
+    if status == 'matched':
+        if gsm not in records or geo.screen_library_filters({gsm: records[gsm]}, config) is not None:
+            raise LLMClassificationError('The cited GSM does not report a selected library strategy.')
+    elif gsm:
+        raise LLMClassificationError('A library strategy match is required to cite a GSM.')
+
+
+def apply_strategy_check(result):
+    """Allow review only when both the CRC and selected strategy checks pass."""
+    check = result.get('strategy_check')
+    if check is None or check['status'] == 'matched':
+        return result
+    if check['status'] == 'mismatch':
+        decision, reason = 'exclude', 'No GSM reports a selected library strategy.'
+    else:
+        decision = 'exclude' if result['decision'] == 'exclude' else 'uncertain'
+        reason = 'The selected library strategy could not be confirmed from GSM metadata.'
+    return {**result, 'decision': decision, 'reason': f"{reason} {result['reason']}"}
+
+
 def validate_result(result, payload):
     """Verify response structure and metadata references without rejecting paraphrased evidence."""
-    if not VALIDATOR.is_valid(result):
+    validator = STRATEGY_VALIDATOR if 'requested_library_strategies' in payload else VALIDATOR
+    if not validator.is_valid(result):
         raise LLMClassificationError('CRC relevance response does not match the schema.')
     if not result['reason'].strip():
         raise LLMClassificationError('CRC relevance response needs a reason.')
     samples = {sample['gsm']: sample for sample in payload['samples']}
+    if 'strategy_check' in result:
+        validate_strategy_check(result['strategy_check'], payload, samples)
     roles = set()
     for item in result['evidence']:
         gsm, field, quote = item['gsm'], item['field'], normalize_quote(item['quote'])
@@ -201,16 +266,19 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
     def __init__(self, api_key, model=DEFAULT_MODEL, cache_dir=DEFAULT_CACHE, **kwargs):
         super().__init__(api_key, model, cache_dir, **kwargs)
 
-    def classify_relevance(self, study, samples):
-        payload = prepare_payload(study, samples)
+    def classify_relevance(self, study, samples, *, library_strategies=()):
+        payload = prepare_payload(study, samples, library_strategies=library_strategies)
         if not complete_roster(payload):
             # Never send a partial roster and assume it establishes eligibility.
-            return {'decision': 'uncertain', 'crc_samples_present': 'unclear',
-                    'healthy_colorectal_samples_present': 'unclear',
-                    POLYP_FIELD: 'unclear',
-                    'other_disease_cohorts_present': 'unclear', 'other_cancer_cohorts_present': 'unclear',
-                    'reason': f"Incomplete GSM roster ({len(payload['samples'])}/{payload['expected_sample_count'] or 'unknown'}); manual review required.",
-                    'evidence': []}
+            result = {'decision': 'uncertain', 'crc_samples_present': 'unclear',
+                      'healthy_colorectal_samples_present': 'unclear',
+                      POLYP_FIELD: 'unclear',
+                      'other_disease_cohorts_present': 'unclear', 'other_cancer_cohorts_present': 'unclear',
+                      'reason': f"Incomplete GSM roster ({len(payload['samples'])}/{payload['expected_sample_count'] or 'unknown'}); manual review required.",
+                      'evidence': []}
+            if library_strategies:
+                result['strategy_check'] = {'status': 'uncertain', 'gsm': ''}
+            return result
         serialized = json_text(payload)
         if len(serialized) > self.max_input_chars:
             raise LLMClassificationError('CRC relevance metadata exceeds the configured input limit; no GSMs were truncated.')
@@ -221,12 +289,15 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 saved = json.loads(cache_path.read_text(encoding='utf-8'))
                 if saved['fingerprint'] != fingerprint or saved['model'] != self.model:
                     raise ValueError('Mismatched cache provenance.')
-                return validate_result(saved['classification'], payload)
+                return apply_strategy_check(validate_result(saved['classification'], payload))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise LLMClassificationError('Cached CRC relevance result failed validation.') from exc
         # Both earlier policies were narrower. Preserve their validated
         # inclusions, while exclusions and uncertain outcomes need reassessment.
-        for version, schema in (('v3', PREVIOUS_RESULT_SCHEMA), (True, LEGACY_RESULT_SCHEMA)):
+        historical_schemas = () if library_strategies else (
+            ('v3', PREVIOUS_RESULT_SCHEMA), (True, LEGACY_RESULT_SCHEMA),
+        )
+        for version, schema in historical_schemas:
             old_fingerprint = payload_fingerprint(payload, self.model, legacy=version)
             old_path = self.cache_dir / f'{payload["gse"]}_{old_fingerprint}.json'
             if old_path.is_file():
@@ -239,10 +310,11 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                         return validate_result({'healthy_colorectal_samples_present': 'unclear', POLYP_FIELD: 'unclear', **old}, payload)
                 except (OSError, ValueError, KeyError, TypeError):
                     pass  # An unusable historical cache is never accepted silently.
-        body = {'model': self.model, 'instructions': INSTRUCTIONS, 'input': serialized, 'store': False,
+        version, instructions, schema = prompt_configuration(payload)
+        body = {'model': self.model, 'instructions': instructions, 'input': serialized, 'store': False,
                 'max_output_tokens': min(self.max_output_tokens, 4000),
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_crc_relevance',
-                                    'strict': True, 'schema': RESULT_SCHEMA}}}
+                                    'strict': True, 'schema': schema}}}
         response = self.transport(body)
         try:
             result = validate_result(decode_response(response), payload)
@@ -250,7 +322,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
             raise CRCRelevanceValidationError(str(error)) from error
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
-                 'prompt_version': PROMPT_VERSION, 'response_id': response.get('id'),
+                 'prompt_version': version, 'response_id': response.get('id'),
                  'usage': response.get('usage'), 'classification': result}
         with NamedTemporaryFile('w', encoding='utf-8', dir=self.cache_dir, suffix='.tmp', delete=False) as stream:
             staged = Path(stream.name)
@@ -259,7 +331,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
             staged.replace(cache_path)
         finally:
             staged.unlink(missing_ok=True)
-        return result
+        return apply_strategy_check(result)
 
 
 def fetch_candidate_metadata(gse, pace):
@@ -270,6 +342,7 @@ def fetch_candidate_metadata(gse, pace):
     records, _ = geo.fetch_study(gse, pace, series=series)
     study = geo.study_row(gse, series, use_summary=False)
     study['geo_summary'] = '\n'.join(geo.series_values(series, 'summary'))
+    fields = (*SAMPLE_FIELDS, 'library_strategy')
     samples = [{'gsm': gsm, **{field: geo.field_values(record, geo.EXPORT_FIELDS[field])
-                              for field in SAMPLE_FIELDS}} for gsm, record in records.items()]
+                              for field in fields}} for gsm, record in records.items()]
     return study, samples, series, records

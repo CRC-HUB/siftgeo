@@ -339,6 +339,99 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 transport.assert_called_once()  # valid on-disk classification reused
 
+    def test_crc_screening_requires_the_selected_library_strategy(self):
+        strategies = {
+            'GSE1000': {'GSM1': 'rna seq', 'GSM9': 'ATAC-seq'},
+            'GSE1001': {'GSM2': 'ATAC-seq'},
+            'GSE1002': {'GSM3': 'not reported'},
+            'GSE1003': {'GSM4': 'RNA-Seq'},
+            'GSE1004': {'GSM5': 'RNA-Seq'},
+        }
+
+        def fetch_series(gse, **kwargs):
+            samples = '\n'.join(f'!Series_sample_id = {gsm}' for gsm in strategies[gse])
+            return f'^SERIES = {gse}\n!Series_title = Cohort study\n{samples}\n'
+
+        def fetch_study(gse, *args, **kwargs):
+            cohort = 'Breast cancer' if gse == 'GSE1004' else 'Colorectal cancer'
+            return ({gsm: {'title': [cohort], 'library_strategy': [strategy]}
+                     for gsm, strategy in strategies[gse].items()}, ('Cohort study', ''))
+
+        def classify(body):
+            payload = json.loads(body['input'])
+            gse = payload['gse']
+            sample = payload['samples'][0]
+            self.assertEqual({row['gsm']: row['library_strategy'] for row in payload['samples']}, strategies[gse])
+            self.assertIn('strategy_check', body['text']['format']['schema']['properties'])
+            if payload['requested_library_strategies'] == ['RNA-Seq', 'ssRNA-Seq']:
+                check = {
+                    'GSE1000': ('matched', 'GSM1'),
+                    'GSE1001': ('mismatch', ''),
+                    'GSE1002': ('uncertain', ''),
+                    'GSE1003': ('matched', 'GSM99'),
+                    'GSE1004': ('matched', 'GSM5'),
+                }[gse]
+            else:
+                self.assertIn('Bisulfite-Seq', payload['requested_library_strategies'])
+                check = ('mismatch', '')
+            other_cancer = gse == 'GSE1004'
+            result = {
+                'decision': 'exclude' if other_cancer else 'include',
+                'crc_samples_present': 'absent' if other_cancer else 'present',
+                'healthy_colorectal_samples_present': 'absent',
+                relevance.POLYP_FIELD: 'absent',
+                'other_disease_cohorts_present': 'absent',
+                'other_cancer_cohorts_present': 'present' if other_cancer else 'absent',
+                'reason': sample['title'],
+                'evidence': [{'gsm': sample['gsm'], 'field': 'title', 'quote': sample['title'],
+                              'role': 'other_cancer' if other_cancer else 'crc_cohort'}],
+                'strategy_check': {'status': check[0], 'gsm': check[1]},
+            }
+            return {'id': 'mock', 'status': 'completed', 'output': [
+                {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
+
+        transport = Mock(side_effect=classify)
+        with TemporaryDirectory() as folder:
+            classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
+            with (
+                patch.object(geo, 'search_accessions', return_value=iter(strategies)) as search,
+                patch.object(geo, 'read_catalog', return_value=[]),
+                patch.object(geo, 'fetch_geo_series', side_effect=fetch_series),
+                patch.object(geo, 'fetch_study', side_effect=fetch_study),
+                patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
+            ):
+                test = self.make_app()
+                test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+                test.button(key='run_search').click().run()
+                transport.assert_not_called()
+                test.button(key='check_crc_relevance').click().run()
+                self.assertFalse(test.exception)
+                state = test.session_state[app.RELEVANCE_RESULT_KEY]
+                self.assertEqual({gse: row['decision'] for gse, row in state['rows'].items()}, {
+                    'GSE1000': 'include', 'GSE1001': 'exclude', 'GSE1002': 'uncertain',
+                    'GSE1003': 'unverified', 'GSE1004': 'exclude',
+                })
+                self.assertEqual(list(state['metadata']), ['GSE1000'])
+                table = test.dataframe[1].value.set_index('gse')
+                self.assertEqual(table.loc['GSE1000', 'matching_gsm'], 'GSM1')
+                self.assertEqual(table.loc['GSE1004', 'library_strategy_match'], 'matched')
+                self.assertEqual(transport.call_count, 5)
+
+                test.multiselect(key='search_strategy_subcategories').set_value(['DNA methylation']).run()
+                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
+                self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
+                test.number_input(key=app.RELEVANCE_LIMIT_KEY).set_value(1).run()
+                test.button(key='check_crc_relevance').click().run()
+                state = test.session_state[app.RELEVANCE_RESULT_KEY]
+                self.assertEqual(state['rows']['GSE1000']['decision'], 'exclude')
+                self.assertEqual(transport.call_count, 6)
+
+                test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+                test.button(key='check_crc_relevance').click().run()
+                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
+                self.assertEqual(transport.call_count, 6)
+                search.assert_called_once()
+
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
         classifier = Mock()
 
