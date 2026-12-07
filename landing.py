@@ -126,10 +126,15 @@ def render(on_open):
                 """)
                 if counts is None:
                     st.error(message)
-                st.button(
-                    "Open GEO discovery", key="open_discovery", icon=":material/arrow_forward:", type="primary",
-                    on_click=on_open,
-                )
+                with st.container(horizontal=True, vertical_alignment="center", key="sift_welcome_actions"):
+                    st.button(
+                        "Open GEO discovery", key="open_discovery", icon=":material/arrow_forward:", type="primary",
+                        on_click=on_open,
+                    )
+                    st.link_button(
+                        "Open CRC Atlas", "https://crc-study-atlas.onrender.com/", key="open_crc_atlas",
+                        type="tertiary", icon=":material/north_east:", icon_position="right",
+                    )
                 st.html("""
                     <a class="sift-overview-link" href="#ncbi-discovery">
                       <span aria-hidden="true">↓</span> How discovery works

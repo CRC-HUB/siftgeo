@@ -183,8 +183,19 @@
   line-height: 1.56;
 }
 
+.st-key-sift_welcome_actions { margin-top: .38rem; }
+
+.st-key-open_crc_atlas a {
+  color: #255b43;
+  font-weight: 680;
+}
+
+.st-key-open_crc_atlas a:is(:hover, :focus-visible) {
+  color: var(--sift-forest);
+  text-decoration: underline;
+}
+
 .st-key-open_discovery button {
-  margin-top: .38rem;
   padding: .65rem 1.05rem;
   min-height: 2.85rem;
   border-color: var(--sift-forest);
