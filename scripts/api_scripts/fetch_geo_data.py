@@ -2226,7 +2226,7 @@ CRC_SITE = r'(?:colorectal|colonic|colon|rectal)'
 CRC_TOPIC_TERMS = rf'(?:{CRC_SITE} (?:cancers?|carcinomas?|adenocarcinomas?)|crc)'
 CRC_TOPIC = re.compile(rf'\b{CRC_TOPIC_TERMS}\b')
 CRC_DISEASE_TERM = re.compile(rf'{CRC_SITE} (?:cancer|carcinoma|adenocarcinoma)s?')
-CRC_CELL_LINE_REFERENCE = Path(__file__).resolve().with_name('crc_cell_lines.csv')
+CRC_CELL_LINE_REFERENCE = Path(__file__).resolve().with_name('crc_cell_lines.json')
 
 
 def crc_cell_line_alias_pattern(alias):
@@ -2237,23 +2237,20 @@ def crc_cell_line_alias_pattern(alias):
 
 def load_crc_cell_line_patterns(path=CRC_CELL_LINE_REFERENCE):
     """Compile the versioned local reference; no external lookups at runtime."""
-    automatic, contextual, seen = set(), set(), set()
-    with path.open(encoding='utf-8-sig', newline='') as stream:
-        reader = csv.DictReader(stream)
-        if not {'name', 'cellosaurus_id', 'aliases', 'context_only_aliases'} <= set(reader.fieldnames or []):
-            raise ValueError(f'{path} is missing CRC cell-line reference columns.')
-        for row in reader:
-            rrid = row['cellosaurus_id']
-            if not row['name'].strip() or not re.fullmatch(r'CVCL_[A-Z0-9]{4}', rrid) or rrid in seen:
-                raise ValueError(f'{path}: invalid or duplicate CRC cell-line record {rrid!r}.')
-            seen.add(rrid)
-            names = {row['name'], rrid, *row['aliases'].split('|')}
-            contexts = {crc_cell_line_alias_pattern(name) for name in row['context_only_aliases'].split('|') if name.strip()}
-            patterns = {crc_cell_line_alias_pattern(name) for name in names if name.strip()}
-            if not contexts <= patterns:
-                raise ValueError(f'{path}: unknown context-only alias for {row["name"]}.')
-            automatic.update(patterns - contexts)
-            contextual.update(contexts)
+    with path.open(encoding='utf-8') as stream:
+        reference = json.load(stream)
+    if not isinstance(reference, dict):
+        raise ValueError(f'{path} must contain a CRC cell-line reference object.')
+
+    patterns = {}
+    for key in ('names_and_aliases', 'context_only_aliases'):
+        aliases = reference.get(key)
+        if not isinstance(aliases, list) or any(not isinstance(alias, str) or not alias.strip() for alias in aliases):
+            raise ValueError(f'{path}: {key} must be a list of nonempty strings.')
+        patterns[key] = {crc_cell_line_alias_pattern(alias) for alias in aliases}
+
+    contextual = patterns['context_only_aliases']
+    automatic = patterns['names_and_aliases'] - contextual
     if not automatic:
         raise ValueError(f'{path} has no CRC cell-line references.')
 
@@ -2262,7 +2259,7 @@ def load_crc_cell_line_patterns(path=CRC_CELL_LINE_REFERENCE):
         return re.compile(r'\b(?:' + '|'.join(sorted(patterns, key=lambda p: (-len(p), p))) + r')\b'
                           if patterns else r'(?!)')
 
-    return compile_aliases(automatic - contextual), compile_aliases(contextual)
+    return compile_aliases(automatic), compile_aliases(contextual)
 
 
 # Kept separate from CELL_LINE_NAME, which also includes non-cancer and
