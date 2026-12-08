@@ -79,12 +79,7 @@ SUBCATEGORY_PARENTS = {
     for category, groups in GEO_LIBRARY_STRATEGY_GROUPS.items()
     for group in groups
 }
-NATIVE_STRATEGIES = tuple(
-    strategy
-    for groups in GEO_LIBRARY_STRATEGY_GROUPS.values()
-    for strategies in groups.values()
-    for strategy in strategies
-)
+NATIVE_STRATEGIES = geo.GEO_REPORTED_STRATEGIES
 STRATEGY_KEYS = (
     "search_strategy_categories",
     "search_strategy_subcategories",
@@ -408,7 +403,8 @@ def prepare_catalog_preview(included, retained, classifier):
     samples = [{field: row.get(field, '') for field in sample_fields}
                for row in merged_samples if row['gsm'] in included_samples]
 
-    study_fields = list(dict.fromkeys([*supabase_catalog.STUDY_FIELDS, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
+    catalog_fields = [field for field in supabase_catalog.STUDY_FIELDS if field != 'comparisons' and field not in geo.RETIRED_STUDY_FIELDS]
+    study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
 
     def annotate(study):
         sample_metadata = [
@@ -453,19 +449,21 @@ def render_catalog_preview(candidates, state):
                 st.session_state[RELEVANCE_RESULT_KEY] = state
 
         preview = state.get('catalog_preview')
-        if preview and preview['accessions'] == included:
+        if (preview and preview['accessions'] == included
+                and all(set(geo.LLM_ANNOTATION_FIELDS) <= row.keys() for row in preview['studies'])):
             st.caption("Review the proposed study and sample rows below.")
             studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
             with studies_tab:
+                hidden = geo.RETIRED_STUDY_FIELDS.union({'count_status', 'count_terms'})
                 study_rows = [
-                    {field: value for field, value in row.items() if field not in ('count_status', 'count_terms')}
+                    {field: value for field, value in row.items() if field not in hidden}
                     for row in preview['studies']
                 ]
                 st.dataframe(study_rows, hide_index=True, width="stretch")
             with samples_tab:
                 st.dataframe(preview['samples'], hide_index=True, width="stretch")
         elif preview:
-            st.info("The included studies have changed. Prepare the tables again to see the current selection.")
+            st.info("Prepare the tables again to see the current study annotations.")
 
 
 def load_strategy_recommendations(path=STRATEGY_RECOMMENDATIONS):

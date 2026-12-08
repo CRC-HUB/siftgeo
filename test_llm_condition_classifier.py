@@ -1,11 +1,14 @@
+import json
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts' / 'api_scripts'))
 
 from llm_condition_classifier import (  # noqa: E402
-    LLMClassificationError, format_study_classification, prepare_payload, validate_result,
+    CATEGORY_FILE, LLMClassificationError, OpenAIConditionClassifier, format_study_classification,
+    prepare_payload, validate_result,
 )
 
 
@@ -35,18 +38,63 @@ class ConditionCountTests(unittest.TestCase):
         sample = self.samples[index]
         return {'gsm': sample['gsm'], 'field': 'title', 'quote': sample['title']}
 
-    def count(self, axes, condition_axes):
-        result = {
+    def result(self, axes, condition_axes):
+        return {
+            'study_category': [{'label': 'clinical', 'evidence': [self.title_evidence(0)]}],
             'same_condition': 'mixed',
             'condition_evidence': [self.title_evidence(0)],
+            'uniform_condition': '',
             'axes': axes,
             'condition_axes': condition_axes,
-            'sample_types': [{'label': 'unknown', 'evidence': []}],
-            'seq_type': [{'label': 'unknown', 'evidence': []}],
+            'sample_types': [],
+            'seq_type': [{'label': 'OTHER', 'evidence': []}],
             'contain_treatment': 'none_reported',
-            'treatment_type': [{'label': 'none_reported', 'evidence': []}],
+            'treatment_type': [{'label': 'not_reported', 'evidence': []}],
+            'technical_replicates': {'present': False, 'evidence': []},
+            'biological_replicates': {'present': False, 'evidence': []},
         }
-        return format_study_classification(validate_result(result, self.payload), self.payload)['n_of_conditions']
+
+    def formatted(self, axes, condition_axes):
+        result = self.result(axes, condition_axes)
+        return format_study_classification(validate_result(result, self.payload), self.payload)
+
+    def test_study_classifier_exports_all_supported_categories_in_catalog_order(self):
+        categories = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
+        result = self.result([], [])
+        result['study_category'] = [
+            {'label': 'treatment', 'evidence': [{'gsm': '', 'field': 'overall_design', 'quote': 'drug response'}]},
+            {'label': 'genes', 'evidence': [{'gsm': '', 'field': 'overall_design', 'quote': 'gene knockdown'}]},
+        ]
+
+        def transport(body):
+            schema = body['text']['format']['schema']['properties']['study_category']
+            self.assertEqual(schema['items']['properties']['label']['enum'], [c['id'] for c in categories])
+            self.assertNotIn('biological_condition', body['text']['format']['schema']['properties'])
+            self.assertEqual(len(categories), 6)
+            for category in categories:
+                self.assertNotIn('subcategories', category)
+                self.assertIn(category['description'], body['instructions'])
+            return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(result)}]}]}
+
+        with TemporaryDirectory() as cache:
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'We compare drug response after gene knockdown.'}
+            self.assertEqual(classifier.classify_study(study, self.samples)['study_category'], 'Molecular Genetics; Treatments')
+
+    def test_study_categories_require_distinct_known_ids_and_evidence_for_each(self):
+        result = self.result([], [])
+        valid = result['study_category'][0]
+        columns = format_study_classification(validate_result(result, self.payload), self.payload)
+        self.assertEqual(columns['study_category'], 'Clinical Features')
+        for categories in (
+            [], [valid, valid],
+            [valid, {'label': 'new_category', 'evidence': [self.title_evidence(0)]}],
+            [valid, {'label': 'genes', 'evidence': []}],
+            [valid, {'label': 'genes', 'evidence': [{'gsm': 'GSM1', 'field': 'title', 'quote': 'Absent quote'}]}],
+        ):
+            with self.subTest(categories=categories), self.assertRaises(LLMClassificationError):
+                validate_result({**result, 'study_category': categories}, self.payload)
 
     def test_counts_study_groups_with_partial_secondary_axes(self):
         axes = [
@@ -54,25 +102,247 @@ class ConditionCountTests(unittest.TestCase):
             self.axis('Biopsy status', {'Normal': (0,), 'Tumor': (1,)}),
             self.axis('Organoid source', {'Primary CRC': (2,), 'Metastatic CRC': (3,)}),
         ]
-        self.assertEqual(self.count(axes, ['Study groups']), 3)
+        columns = self.formatted(axes, ['Study groups'])
+        self.assertEqual(json.loads(columns['conditions']), ['Normal biopsy', 'Tumor biopsy', 'CRC organoids'])
+        self.assertEqual(columns['n_of_conditions'], 3)
+        self.assertNotIn('comparisons', columns)
 
     def test_counts_only_combinations_present_in_the_roster(self):
         axes = [
             self.axis('Treatment', {'Control': (0, 1, 2), 'Treated': (3,)}),
-            self.axis('Exposure', {'No exposure': (0, 1), 'Exposure': (2, 3)}),
+            self.axis('Exposure', {'No exposure': (0, 1), 'Exposed': (2, 3)}),
         ]
-        self.assertEqual(self.count(axes, ['Treatment', 'Exposure']), 3)
+        columns = self.formatted(axes, ['Treatment', 'Exposure'])
+        self.assertEqual(json.loads(columns['conditions']), [
+            'Treatment: Control + Exposure: No exposure',
+            'Treatment: Control + Exposure: Exposed',
+            'Treatment: Treated + Exposure: Exposed',
+        ])
+        self.assertEqual(columns['n_of_conditions'], 3)
+
+    def test_four_crossed_conditions_have_four_labels(self):
+        axes = [
+            self.axis('Tissue', {'Normal': (0, 1), 'Tumor': (2, 3)}),
+            self.axis('Treatment', {'Control': (0, 2), 'Treated': (1, 3)}),
+        ]
+        columns = self.formatted(axes, ['Tissue', 'Treatment'])
+        self.assertEqual(json.loads(columns['conditions']), [
+            'Tissue: Normal + Treatment: Control', 'Tissue: Normal + Treatment: Treated',
+            'Tissue: Tumor + Treatment: Control', 'Tissue: Tumor + Treatment: Treated',
+        ])
+        self.assertEqual(columns['n_of_conditions'], 4)
+
+    def test_uniform_study_exports_one_evidence_backed_label(self):
+        samples = [{'gsm': 'GSM1', 'title': 'Adjacent normal biopsy'}]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 1}, samples)
+        result = {**self.result([], []), 'same_condition': 'same', 'uniform_condition': 'Adjacent normal biopsy'}
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(json.loads(columns['conditions']), ['Adjacent normal biopsy'])
+        self.assertEqual(columns['n_of_conditions'], 1)
+        self.assertTrue(columns['same_condition'])
+        with self.assertRaisesRegex(LLMClassificationError, 'invalid group label'):
+            validate_result({**result, 'uniform_condition': ''}, payload)
 
     def test_partial_selected_axis_leaves_count_blank(self):
         axis = self.axis('Biopsy status', {'Normal': (0,), 'Tumor': (1,)})
-        self.assertIsNone(self.count([axis], ['Biopsy status']))
+        columns = self.formatted([axis], ['Biopsy status'])
+        self.assertIsNone(columns['n_of_conditions'])
+        self.assertEqual(columns['conditions'], '')
+
+    def test_recovers_one_unselected_grouping_supported_by_sample_metadata(self):
+        samples = [{**sample, 'source_name': sample['title']} for sample in self.samples]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': len(samples)}, samples)
+        axis = self.axis('Specimen', {'Biopsy': (0, 1), 'Organoid': (2, 3)})
+        for group in axis['groups']:
+            group['evidence'][0]['field'] = 'source_name'
+        result = self.result([axis], [])
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(json.loads(columns['conditions']), ['Biopsy', 'Organoid'])
+        self.assertEqual(columns['n_of_conditions'], 2)
+
+        axis['groups'][1]['gsms'].remove('GSM4')
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['conditions'], '')
+        self.assertIsNone(columns['n_of_conditions'])
+
+    def test_unselected_groups_need_more_than_sample_titles(self):
+        axis = self.axis('Sample-title prefixes', {'Prefix A': (0, 1), 'Prefix B': (2, 3)})
+        columns = self.formatted([axis], [])
+        self.assertEqual(columns['conditions'], '')
+        self.assertIsNone(columns['n_of_conditions'])
+
+    def test_recovers_design_supported_grouping_but_does_not_choose_among_multiple_axes(self):
+        design = 'Biopsy and organoid specimens were compared.'
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': design}, self.samples)
+        axis = self.axis('Specimen', {'Biopsy': (0, 1), 'Organoid': (2, 3)})
+        axis['contrasts'] = [{'groups': ['Biopsy', 'Organoid'], 'basis': 'explicit', 'evidence': [
+            {'gsm': '', 'field': 'overall_design', 'quote': design},
+        ]}]
+        result = self.result([axis], [])
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(json.loads(columns['conditions']), ['Biopsy', 'Organoid'])
+        result['axes'].append(self.axis('Disease status', {'Normal': (0,), 'Tumor-derived': (1, 2, 3)}))
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['conditions'], '')
 
     def test_undefined_or_duplicate_selected_axes_fail_validation(self):
         axis = self.axis('Biopsy status', {'Normal': (0,), 'Tumor': (1,)})
         for selected in (['Unknown axis'], ['Biopsy status', 'Biopsy status']):
             with self.subTest(selected=selected):
                 with self.assertRaisesRegex(LLMClassificationError, 'undefined or duplicate axes'):
-                    self.count([axis], selected)
+                    self.formatted([axis], selected)
+
+    def test_gene_perturbation_and_treatment_have_independent_values(self):
+        study = {'gse': 'GSE1', 'sample_count': 4,
+                 'geo_summary': 'The experiment compared controls with MDM4 overexpression.'}
+        payload = prepare_payload(study, self.samples)
+        evidence = {'gsm': '', 'field': 'series_summary', 'quote': 'MDM4 overexpression'}
+        result = self.result([], [])
+        result['study_category'] = [{'label': 'genes', 'evidence': [evidence]}]
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['study_category'], 'Molecular Genetics')
+        self.assertNotIn('biological_condition', columns)
+        self.assertEqual(columns['treatment_type'], 'not_reported')
+        self.assertFalse(columns['contain_treatment'])
+
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result({**result, 'treatment_type': [{'label': 'gene_overexpression', 'evidence': [evidence]}]}, payload)
+
+    def test_treatment_type_can_be_not_reported_with_or_without_confirmed_treatment(self):
+        result = self.result([], [])
+        study = {'gse': 'GSE1', 'sample_count': 4,
+                 'geo_summary': 'Biopsies from the profiled cohort were collected after neoadjuvant therapy. '
+                                'Some related cohorts may have received treatment.'}
+        payload = prepare_payload(study, self.samples)
+        for status, quote, expected_flag in (
+            ('present', 'collected after neoadjuvant therapy', True),
+            ('unclear', 'may have received treatment', False),
+        ):
+            with self.subTest(status=status):
+                result['contain_treatment'] = status
+                result['treatment_type'] = [{'label': 'not_reported', 'evidence': []}]
+                with self.assertRaisesRegex(LLMClassificationError, 'missing evidence'):
+                    validate_result(result, payload)
+                result['treatment_type'][0]['evidence'] = [{'gsm': '', 'field': 'series_summary', 'quote': quote}]
+                columns = format_study_classification(validate_result(result, payload), payload)
+                self.assertEqual(columns['treatment_type'], 'not_reported')
+                self.assertEqual(columns['contain_treatment'], expected_flag)
+
+        result['treatment_type'][0]['label'] = 'unknown'
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result(result, payload)
+
+    def test_replicate_flags_are_independent_and_require_evidence_when_true(self):
+        study = {'gse': 'GSE1', 'sample_count': 4,
+                 'geo_summary': 'Each condition included two biological replicates of the HCT116 cell line. '
+                                'Each RNA sample was measured twice.'}
+        payload = prepare_payload(study, self.samples)
+        result = self.result([], [])
+        result['sample_types'] = [{'label': 'cell_line', 'evidence': [
+            {'gsm': '', 'field': 'series_summary', 'quote': 'HCT116 cell line'},
+        ]}]
+        result['biological_replicates'] = {'present': True, 'evidence': [
+            {'gsm': '', 'field': 'series_summary', 'quote': 'two biological replicates'},
+        ]}
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual((columns['technical_replicates'], columns['biological_replicates']), ('F', 'T'))
+
+        result['technical_replicates']['present'] = True
+        with self.assertRaisesRegex(LLMClassificationError, 'missing evidence'):
+            validate_result(result, payload)
+
+        result['technical_replicates']['evidence'] = [
+            {'gsm': '', 'field': 'series_summary', 'quote': 'Each RNA sample was measured twice'},
+        ]
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual((columns['technical_replicates'], columns['biological_replicates']), ('T', 'T'))
+
+        result['condition_evidence'] = result['biological_replicates']['evidence']
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result(result, payload)
+
+    def test_gastrocnemius_accepts_skeletal_muscle_label(self):
+        samples = [{'gsm': 'GSM1', 'title': 'Gastrocnemius sample',
+                    'characteristics': 'tissue: Gastrocnemius'}]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 1}, samples)
+        result = self.result([], [])
+        evidence = {'gsm': 'GSM1', 'field': 'characteristics', 'quote': 'tissue: Gastrocnemius'}
+        result['study_category'][0]['evidence'] = [evidence]
+        result['condition_evidence'] = [evidence]
+        result['sample_types'] = [{'label': 'skeletal_muscle', 'evidence': [evidence]}]
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['sample_types'], 'skeletal_muscle')
+
+    def test_biopsy_source_name_supports_biospecimen(self):
+        samples = [dict(self.samples[0], source_name='adjacent normal colorectal biopsy',
+                        private_note='local note')]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 1}, samples)
+        self.assertEqual(payload['samples'][0], {
+            'gsm': 'GSM1', 'title': 'Adjacent normal biopsy', 'characteristics': '',
+            'source_name': 'adjacent normal colorectal biopsy', 'description': '',
+        })
+        result = self.result([], [])
+        result['sample_types'] = [{'label': 'biospecimen', 'evidence': [
+            {'gsm': 'GSM1', 'field': 'source_name', 'quote': 'adjacent normal colorectal biopsy'},
+        ]}]
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['sample_types'], 'biospecimen')
+        result['sample_types'][0]['label'] = 'biopsy'
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result(result, payload)
+
+    def test_metastatic_site_is_excluded_from_sample_type(self):
+        samples = [{'gsm': 'GSM1', 'description': 'Stroma derived from metastasis in the ovary'}]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 1}, samples)
+        result = self.result([], [])
+        evidence = {'gsm': 'GSM1', 'field': 'description', 'quote': samples[0]['description']}
+        result['study_category'][0]['evidence'] = [evidence]
+        result['condition_evidence'] = [evidence]
+        result['sample_types'] = [{'label': 'stromal', 'evidence': [evidence]}]
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['sample_types'], 'stromal')
+        self.assertNotIn('sample_condition', columns)
+
+        metastatic_site = [{'label': 'ovarian_metastasis', 'evidence': [evidence]}]
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result({**result, 'sample_types': metastatic_site}, payload)
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result({**result, 'sample_condition': metastatic_site}, payload)
+
+    def test_sample_descriptions_can_distinguish_groups_with_identical_characteristics(self):
+        samples = [
+            {'gsm': 'GSM1', 'title': 'Sample A', 'characteristics': 'tissue: colorectal',
+             'source_name': 'colorectal', 'description': 'colorectal cancer tissues'},
+            {'gsm': 'GSM2', 'title': 'Sample B', 'characteristics': 'tissue: colorectal',
+             'source_name': 'colorectal', 'description': 'adjacent normal tissues'},
+        ]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 2}, samples)
+        groups = [
+            {'label': label, 'gsms': [sample['gsm']], 'evidence': [
+                {'gsm': sample['gsm'], 'field': 'description', 'quote': sample['description']},
+            ]}
+            for label, sample in zip(('Colorectal cancer tissue', 'Adjacent normal tissue'), samples)
+        ]
+        axis = {'axis': 'Tissue status', 'basis': 'observed', 'groups': groups, 'contrasts': []}
+        result = self.result([axis], [])
+        result['condition_evidence'] = [group['evidence'][0].copy() for group in groups]
+        result['study_category'][0]['evidence'] = result['condition_evidence']
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(json.loads(columns['conditions']), ['Colorectal cancer tissue', 'Adjacent normal tissue'])
+        self.assertEqual(columns['n_of_conditions'], 2)
+
+        groups[0]['evidence'][0]['quote'] = samples[1]['description']
+        with self.assertRaisesRegex(LLMClassificationError, 'quote is not present'):
+            validate_result(result, payload)
+
+    def test_unsupported_sample_type_is_blank_and_unknown_is_invalid(self):
+        result = self.result([], [])
+        columns = format_study_classification(validate_result(result, self.payload), self.payload)
+        self.assertEqual(columns['sample_types'], '')
+
+        result['sample_types'] = [{'label': 'unknown', 'evidence': []}]
+        with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
+            validate_result(result, self.payload)
 
 
 if __name__ == '__main__':

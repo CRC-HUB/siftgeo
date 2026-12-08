@@ -429,7 +429,22 @@ class DownloadLinks(HTMLParser):
 
 
 def ncbi_matrix_checks(accession, pace, *, need_raw=True, need_normalized=False):
-    kinds = [kind for kind, needed in (("raw", need_raw), ("normalized", need_normalized)) if needed]
+    # NCBI documents a direct URL for the human GRCh38.p13 raw matrix.
+    direct_raw_url = DOWNLOAD_PAGE + "?" + urlencode({
+        "type": "rnaseq_counts", "acc": accession, "format": "file",
+        "file": f"{accession}_raw_counts_GRCh38.p13_NCBI.tsv.gz",
+    })
+    results = {}
+    kinds = []
+    if need_raw:
+        results["raw"] = ncbi_matrix_link({direct_raw_url}, "raw", pace)
+        if results["raw"].available is not True:
+            kinds.append("raw")
+    if need_normalized:
+        kinds.append("normalized")
+    if not kinds:
+        return results
+
     page_url = DOWNLOAD_PAGE + "?" + urlencode({"acc": accession})
     try:
         with open_download(page_url, pace) as response:
@@ -443,8 +458,17 @@ def ncbi_matrix_checks(accession, pace, *, need_raw=True, need_normalized=False)
         links.feed(html)
         links.close()
     except LOOKUP_ERRORS as error:
-        return {kind: Check(None, f"Could not check the NCBI download listing ({error})") for kind in kinds}
-    return {kind: ncbi_matrix_link(links.urls[kind], kind, pace) for kind in kinds}
+        results.update((kind, Check(None, f"Could not check the NCBI download listing ({error})"))
+                       for kind in kinds)
+        return results
+
+    links.urls["raw"].discard(direct_raw_url)
+    for kind in kinds:
+        listed = ncbi_matrix_link(links.urls[kind], kind, pace)
+        if kind == "raw" and listed.available is False and results["raw"].available is None:
+            continue
+        results[kind] = listed
+    return results
 
 
 def ncbi_matrix_link(urls, kind, pace):
@@ -456,8 +480,8 @@ def ncbi_matrix_link(urls, kind, pace):
         try:
             with open_download(url, pace, probe=True) as response:
                 if response.read(2) == b"\x1f\x8b":
-                    return Check(True, f"The listed NCBI {label} file responded with gzip data", url)
-            errors.append(f"The listed NCBI {label} link returned unexpected data")
+                    return Check(True, f"The NCBI {label} file responded with gzip data", url)
+            errors.append(f"The NCBI {label} link returned unexpected data")
         except HTTPError as error:
             if error.code not in {404, 410}:
                 errors.append(f"NCBI {label} download returned HTTP {error.code}")
@@ -465,7 +489,7 @@ def ncbi_matrix_link(urls, kind, pace):
             errors.append(f"Could not verify the NCBI {label} file ({error})")
     if errors:
         return Check(None, " | ".join(dict.fromkeys(errors)))
-    return Check(False, f"The listed NCBI {label} files are unavailable")
+    return Check(False, f"The NCBI {label} files are unavailable")
 
 
 def ncbi_counts(accession, pace):

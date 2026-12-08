@@ -9,7 +9,7 @@ import re
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from streamlit.testing.v1 import AppTest
 import yaml
@@ -556,6 +556,38 @@ class SearchBuilderTests(unittest.TestCase):
         included = csv_downloads['geo_crc_relevant_candidates.csv'].splitlines()[1:]
         self.assertEqual(included, [gse for gse in candidates if outcomes[gse] == 'include'])
 
+    def test_ncbi_raw_count_check_uses_documented_direct_download(self):
+        checker = app.supp_file_checker
+        pace = Mock()
+        url = (f'{checker.DOWNLOAD_PAGE}?type=rnaseq_counts&acc=GSE132868&format=file'
+               '&file=GSE132868_raw_counts_GRCh38.p13_NCBI.tsv.gz')
+        with patch.object(checker, 'open_download', return_value=BytesIO(b'\x1f\x8b')) as download:
+            result = checker.ncbi_counts('GSE132868', pace)
+
+        self.assertTrue(result.available)
+        self.assertEqual(result.url, url)
+        download.assert_called_once_with(url, pace, probe=True)
+
+    def test_ncbi_raw_count_check_falls_back_to_listed_assembly(self):
+        checker = app.supp_file_checker
+        pace = Mock()
+        gse = 'GSE12345'
+        download_base = f'{checker.DOWNLOAD_PAGE}?type=rnaseq_counts&acc={gse}&format=file&file='
+        direct_url = f'{download_base}{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz'
+        listed_url = f'{download_base}{gse}_raw_counts_GRCm39_NCBI.tsv.gz'
+        listing = f'<title>Download data for {gse}</title><a href="{listed_url}">Raw counts</a>'
+        responses = [BytesIO(b'<html>Unexpected response</html>'), BytesIO(listing.encode()), BytesIO(b'\x1f\x8b')]
+        with patch.object(checker, 'open_download', side_effect=responses) as download:
+            result = checker.ncbi_counts(gse, pace)
+
+        self.assertTrue(result.available)
+        self.assertEqual(result.url, listed_url)
+        self.assertEqual(download.call_args_list, [
+            call(direct_url, pace, probe=True),
+            call(f'{checker.DOWNLOAD_PAGE}?acc={gse}', pace),
+            call(listed_url, pace, probe=True),
+        ])
+
     def test_count_checker_reuses_series_and_sample_supplementary_metadata(self):
         checker = app.supp_file_checker
         gse = 'GSE12345'
@@ -873,8 +905,9 @@ class SearchBuilderTests(unittest.TestCase):
         }
         annotation = Mock()
         annotation.classify_study.return_value = {
-            'same_condition': False, 'comparisons': 'Tumor vs normal', 'sample_types': 'tissue',
+            'same_condition': False, 'conditions': '["Tumor", "Normal"]', 'n_of_conditions': 2, 'sample_types': 'biospecimen',
             'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'none_reported',
+            'technical_replicates': 'F', 'biological_replicates': 'T', 'study_category': 'Molecular Genetics; Treatments',
         }
 
         existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, '')
@@ -904,7 +937,14 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
             study_rows = test.dataframe[-2].value
             self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
+            self.assertEqual(study_rows['conditions'].map(json.loads).tolist(), [['Tumor', 'Normal']] * 2)
+            self.assertNotIn('sample_condition', study_rows.columns)
+            self.assertNotIn('comparisons', study_rows.columns)
             self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
+            self.assertNotIn('biological_condition', study_rows.columns)
+            self.assertEqual(study_rows['technical_replicates'].tolist(), ['F', 'F'])
+            self.assertEqual(study_rows['biological_replicates'].tolist(), ['T', 'T'])
+            self.assertEqual(study_rows['study_category'].tolist(), ['Molecular Genetics; Treatments'] * 2)
             self.assertEqual(study_rows['count_evidence'].tolist(), ['NCBI', 'NCBI'])
             self.assertNotIn('count_status', study_rows.columns)
             self.assertNotIn('count_terms', study_rows.columns)

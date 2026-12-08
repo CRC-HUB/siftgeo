@@ -1569,9 +1569,11 @@ DEFAULT_ENRICHMENT_INPUT = Path('pephub_colorectal_extended.csv')
 DEFAULT_ENRICHMENT_OUTPUT = Path('pephub_colorectal_geo_types.csv')
 FIELDS = ['gse', 'title', 'geo_release_status', 'sample_count', 'geo_experiment_type', 'geo_overall_design', 'geo_species',
           'seq_type', 'contain_treatment', 'treatment_type', 'contain_cell_lines', 'sample_types', 'same_condition',
-          'comparisons', 'n_of_conditions']
-LLM_ANNOTATION_FIELDS = ('same_condition', 'comparisons', 'n_of_conditions', 'sample_types', 'seq_type',
-                         'contain_treatment', 'treatment_type')
+          'conditions', 'n_of_conditions', 'technical_replicates', 'biological_replicates', 'study_category']
+RETIRED_STUDY_FIELDS = frozenset({'sample_condition', 'biological_condition', 'subcategories'})
+LLM_ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'sample_types', 'seq_type',
+                         'contain_treatment', 'treatment_type',
+                         'technical_replicates', 'biological_replicates', 'study_category')
 
 
 GEO_LIBRARY_SOURCES = (
@@ -1619,6 +1621,12 @@ GEO_LIBRARY_STRATEGY_GROUPS = {
         'Unclassified strategies': ('OTHER',),
     },
 }
+GEO_REPORTED_STRATEGIES = tuple(
+    strategy
+    for groups in GEO_LIBRARY_STRATEGY_GROUPS.values()
+    for strategies in groups.values()
+    for strategy in strategies
+)
 LIBRARY_FILTER_FIELDS = ('library_source', 'library_strategy')
 
 
@@ -2784,7 +2792,7 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
         row['contain_cell_lines'] = (row['contain_cell_lines'] or study_has_cell_lines(row, summary=summary)
                                      or any(sample_has_cell_line(sample) for sample in condition_rows))
         if condition_classifier is not None:
-            row.update(condition_classifier.classify_study(row, condition_rows))
+            row.update(condition_classifier.classify_study({**row, 'geo_summary': summary}, condition_rows))
         return row, samples
 
     rows, attempted = [], 0
@@ -2930,7 +2938,11 @@ def save_accepted_results(study_path, sample_path, new_rows, accepted_samples, *
     """Merge a batch of fully accepted studies and samples as a paired catalog."""
     fields = [*FIELDS[:7], *COUNT_FIELDS, *FIELDS[7:]]
     previous_fields, existing = read_catalog_rows(study_path) if merge and study_path.is_file() else ([], [])
-    fields = list(dict.fromkeys(previous_fields + fields))
+    retired = RETIRED_STUDY_FIELDS.intersection(previous_fields)
+    for row in existing:
+        for field in retired:
+            row.pop(field, None)
+    fields = list(dict.fromkeys(field for field in previous_fields + fields if field not in retired))
     existing_gse = [row['gse'].strip().upper() for row in existing]
     new_gse = [row['gse'] for row in new_rows]
     if len(set(existing_gse + new_gse)) != len(existing_gse) + len(new_gse):
@@ -3090,16 +3102,25 @@ def backfill_conditions(source, output, *, sample_csv, classifier, limit=5, only
     accessions = {row['gse'].strip().upper() for row in rows}
     if len(accessions) != len(rows) or any(not GSE.fullmatch(gse) for gse in accessions):
         raise ValueError(f'{source} must contain unique GSE accessions.')
-    selection = [row for row in rows if not only_unresolved or 'Unresolved comparison groups' in (row.get('comparisons') or '')][:limit]
+    def unresolved(row):
+        if 'conditions' in row:
+            return not row['conditions'].strip()
+        return 'Unresolved comparison groups' in (row.get('comparisons') or '')
+
+    selection = [row for row in rows if not only_unresolved or unresolved(row)][:limit]
     by_study = saved_samples_by_study(sample_csv, {row['gse'].strip().upper() for row in selection})
     for index, row in enumerate(selection, 1):
         gse = row['gse'].strip().upper()
         records = by_study[gse]
         row.update(classifier.classify_study(row, records))
+        row.pop('comparisons', None)
+        for field in RETIRED_STUDY_FIELDS:
+            row.pop(field, None)
         print(f'Classified {index}/{len(selection)}: {gse}', flush=True)
     # The review file contains only selected records, so it cannot be
     # mistaken for a complete, fully LLM-classified catalog.
     output.parent.mkdir(parents=True, exist_ok=True)
+    fields = ['conditions' if field == 'comparisons' else field for field in fields if field not in RETIRED_STUDY_FIELDS]
     return int(not write_catalog(output, list(dict.fromkeys([*fields, *LLM_ANNOTATION_FIELDS])), selection))
 
 
@@ -4020,7 +4041,7 @@ def main():
     modes.add_argument('--cell-lines-only', action='store_true',
                        help='Backfill contain_cell_lines from Series and sample metadata, in place by default')
     modes.add_argument('--classify-conditions', action='store_true',
-                       help='Classify six study annotations for existing studies into a new review CSV (OpenAI LLM, default: 5 studies)')
+                       help='Classify study annotations for existing studies into a new review CSV (OpenAI LLM, default: 5 studies)')
     modes.add_argument('--experiment-types', action='store_true',
                        help='Add GEO experiment types for PEPHub rows with missing genome builds')
     search_parser.add_argument('--audit', action='store_true',

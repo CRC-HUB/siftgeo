@@ -1,0 +1,34 @@
+{
+  "categories": [
+    {
+      "id": "genes",
+      "name": "Molecular Genetics",
+      "description": "Find studies of gene changes, gene regulation, molecular subtypes and DNA repair."
+    },
+    {
+      "id": "cells",
+      "name": "Cell Biology",
+      "description": "Find cell states, marker-defined populations, cell stress, invasion and interactions with other cells."
+    },
+    {
+      "id": "treatment",
+      "name": "Treatments",
+      "description": "Find drug, molecular and radiation exposures as well as sensitivity, resistance and clinical response."
+    },
+    {
+      "id": "clinical",
+      "name": "Clinical Features",
+      "description": "Find profiled patient cohorts, tumor and normal specimens, metastatic origins, inherited risk and disease course."
+    },
+    {
+      "id": "environment",
+      "name": "Environmental Exposures",
+      "description": "Find dietary changes, exercise, microbial exposures, oxygen availability and physical or chemical stressors."
+    },
+    {
+      "id": "models",
+      "name": "Experimental Models",
+      "description": "Find model comparisons, culture conditions, implanted models and reference profiles of experimental systems."
+    }
+  ]
+}
