@@ -12,7 +12,7 @@
 
 SiftGeo uses a large language model (LLM) to screen GEO Series (GSE) records from the NCBI Gene Expression Omnibus for relevance to the disease under study. The current workflow focuses on colorectal cancer.
 
-For selected studies, SiftGeo helps build a standardized database of the biological metadata reported for each study and its samples. The review records capture sample types, biological material, cohort groups, treatments, and experimental comparisons. SiftGeo also checks whether raw or RSEM counts are available.
+For selected studies, SiftGeo helps build a standardized database of the biological metadata reported for each study and its samples. The review records capture sample types, biological material, cohort groups, treatments, and experimental comparisons. Studies advance to review only after passing CRC screening and verification of raw integer counts or RSEM expected counts.
 
 SiftGeo reads the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_atlas) study and sample catalog in Supabase to show catalog totals, skip saved studies, and prepare review tables.
 

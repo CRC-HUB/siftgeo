@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from threading import Event
 from time import time
 
+import pandas as pd
 import streamlit as st
 import yaml
 
@@ -100,6 +101,7 @@ DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_WORKERS = 3
+SCREENING_RESULT_VERSION = 1
 RAW_COUNT_RESULT_VERSION = 5
 COUNT_CACHE_MAX_AGE = 24 * 60 * 60
 COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy", "title", "description")
@@ -256,6 +258,10 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
 
         counts = screen_raw_counts(gse, pace, series=series, records=records,
                                    review_preview=classifier.review_count_preview)
+        if counts['raw_counts'] == 'Not available' and decision['decision'] != 'exclude':
+            reason = ('Count verification failed.' if counts['count_status'] == 'lookup_failed'
+                      else 'No raw integer counts or RSEM expected counts were verified.')
+            decision = {**decision, 'decision': 'exclude', 'reason': f"{reason} {decision['reason']}"}
         metadata = None
         if decision['decision'] == 'include':
             study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
@@ -309,9 +315,11 @@ def render_relevance_screen(discovery, *, library_strategies=()):
     state = st.session_state.get(RELEVANCE_RESULT_KEY)
     if (state is None or state.get('prompt_version') != prompt_version
             or state.get('library_strategies', ()) != library_strategies
+            or state.get('screening_result_version') != SCREENING_RESULT_VERSION
             or state.get('raw_count_result_version') != RAW_COUNT_RESULT_VERSION):
         state = {'prompt_version': prompt_version, 'library_strategies': library_strategies,
-                 'raw_count_result_version': RAW_COUNT_RESULT_VERSION, 'rows': {}, 'metadata': {}}
+                 'screening_result_version': SCREENING_RESULT_VERSION, 'raw_count_result_version': RAW_COUNT_RESULT_VERSION,
+                 'rows': {}, 'metadata': {}}
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
     with st.container(border=True, key="crc_relevance_panel"):
@@ -336,7 +344,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             for column, label, value in zip(counts, ("Included", "Excluded", "Uncertain", "Unverified"),
                                            ('include', 'exclude', 'uncertain', 'unverified')):
                 column.metric(label, sum(row['decision'] == value for row in decisions))
-            st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Only validated 'include' decisions can advance to the next stage.")
+            st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Studies need an include decision and verified counts to advance.")
             fields = ['gse', 'decision']
             if library_strategies:
                 fields.extend(('library_strategy_match', 'matching_gsm'))
@@ -348,10 +356,20 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                     check = row.get('strategy_check', {})
                     values.update(library_strategy_match=check.get('status', 'unverified'),
                                   matching_gsm=check.get('gsm', ''))
-                values.update(raw_counts=row.get('raw_counts', 'Not available'),
+                values.update(raw_counts=row.get('raw_counts', 'Not checked'),
                               count_evidence=row.get('count_evidence', ''))
                 table.append({key: values[key] for key in fields})
-            st.dataframe(table, hide_index=True, width="stretch", height=350, column_config={
+            visible_rows = table[:10]
+            if len(visible_rows) < len(table):
+                st.caption(f"Showing the first {len(visible_rows)} of {len(table):,} screened studies.")
+            row_styles = {
+                'include': 'background-color: #e1f2e7; color: #216547',
+                'exclude': 'background-color: #fbe8e9; color: #8b2835',
+            }
+            styled_table = pd.DataFrame(visible_rows, columns=fields).style.apply(
+                lambda row: [row_styles.get(row['decision'], '')] * len(row), axis=1,
+            )
+            st.dataframe(styled_table, hide_index=True, width="stretch", height="auto", column_config={
                 'library_strategy_match': 'Library strategy match', 'matching_gsm': 'Matching GSM',
                 'raw_counts': st.column_config.TextColumn(
                     'Counts', help='Available includes verified raw integer counts and RSEM expected counts.',
@@ -439,7 +457,11 @@ def render_catalog_preview(candidates, state):
             st.caption("Review the proposed study and sample rows below.")
             studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
             with studies_tab:
-                st.dataframe(preview['studies'], hide_index=True, width="stretch")
+                study_rows = [
+                    {field: value for field, value in row.items() if field not in ('count_status', 'count_terms')}
+                    for row in preview['studies']
+                ]
+                st.dataframe(study_rows, hide_index=True, width="stretch")
             with samples_tab:
                 st.dataframe(preview['samples'], hide_index=True, width="stretch")
         elif preview:

@@ -28,7 +28,7 @@ PROMPT_VERSION = 'geo-study-annotations-v3'
 SAMPLE_FIELDS = ('title', 'characteristics')
 CONDITION_STUDY_FIELDS = ('title', 'overall_design')
 STUDY_FIELDS = (*CONDITION_STUDY_FIELDS, 'experiment_type', 'library_profiles')
-ANNOTATION_FIELDS = ('same_condition', 'comparisons', 'sample_types', 'seq_type',
+ANNOTATION_FIELDS = ('same_condition', 'comparisons', 'n_of_conditions', 'sample_types', 'seq_type',
                      'contain_treatment', 'treatment_type')
 # Reuse the catalog's canonical labels, rather than allowing an LLM to invent
 # synonymous spellings that fragment filters and downstream assay mapping.
@@ -322,8 +322,28 @@ def format_classification(result, payload):
     return same, '; '.join(parts)
 
 
+def count_conditions(result, payload):
+    """Count resolved condition combinations in the complete GEO sample roster."""
+    roster = {sample['gsm'] for sample in payload['samples']}
+    if not roster or len(roster) != payload['expected_sample_count']:
+        return None
+    if result['same_condition'] == 'same':
+        return 1
+    if result['same_condition'] != 'mixed' or not result['axes']:
+        return None
+
+    assignments = [
+        {gsm: group['label'] for group in axis['groups'] for gsm in group['gsms']}
+        for axis in result['axes']
+    ]
+    if any(axis.keys() != roster for axis in assignments):
+        return None
+
+    return len({tuple(axis[gsm] for axis in assignments) for gsm in roster})
+
+
 def format_study_classification(result, payload):
-    """Flatten validated LLM annotations into the existing study CSV schema."""
+    """Flatten validated LLM annotations into the study CSV schema."""
     same, comparisons = format_classification(result, payload)
 
     def labels(field, vocabulary):
@@ -331,6 +351,7 @@ def format_study_classification(result, payload):
         return '; '.join(label for label in vocabulary if label in reported)
 
     return {'same_condition': same, 'comparisons': comparisons,
+            'n_of_conditions': count_conditions(result, payload),
             'sample_types': labels('sample_types', SAMPLE_TYPE_LABELS),
             'seq_type': labels('seq_type', SEQ_TYPE_LABELS),
             'contain_treatment': result['contain_treatment'] == 'present',
@@ -380,7 +401,7 @@ class OpenAIConditionClassifier:
         return annotations['same_condition'], annotations['comparisons']
 
     def classify_study(self, study, samples):
-        """Return all six study annotations from one evidence-validated response."""
+        """Return study annotations from one evidence-validated response."""
         payload = prepare_payload(study, samples)
         serialized = json_text(payload)
         if len(serialized) > self.max_input_chars:

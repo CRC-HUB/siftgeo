@@ -5,6 +5,7 @@ from io import BufferedReader, BytesIO
 from pathlib import Path
 import json
 import os
+import re
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import unittest
@@ -29,7 +30,7 @@ class SearchBuilderTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         checker = patch.object(app.supp_file_checker, 'check_rna_seq',
-                               return_value={'has_rna_seq_counts': False, 'has_rsem_expected_counts': False})
+                               return_value={'has_rna_seq_counts': True, 'source': 'ncbi_generated'})
         self.count_checker = checker.start()
         self.addCleanup(checker.stop)
         counts = patch.object(app.landing, 'hosted_counts', return_value={'studies': 768, 'samples': 13631})
@@ -483,8 +484,12 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(transport.call_count, len(candidates))
                 self.assertCountEqual([call.args[0] for call in self.count_checker.call_args_list], candidates)
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
-                self.assertTrue(all(row['decision'] == 'include' for row in state['rows'].values()))
                 table = test.dataframe[1].value.set_index('gse')
+                self.assertEqual(table['decision'].to_dict(), {
+                    'GSE2000': 'exclude', 'GSE2001': 'include', 'GSE2002': 'include',
+                    'GSE2003': 'exclude', 'GSE2004': 'exclude', 'GSE2005': 'include',
+                    'GSE2006': 'include',
+                })
                 self.assertEqual(table['raw_counts'].to_dict(), {
                     'GSE2000': 'Not available', 'GSE2001': 'Available', 'GSE2002': 'Available',
                     'GSE2003': 'Not available', 'GSE2004': 'Not available', 'GSE2005': 'Available',
@@ -494,12 +499,62 @@ class SearchBuilderTests(unittest.TestCase):
                     'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': 'RSEM supplementary file',
                     'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI', 'GSE2006': 'NCBI',
                 })
+                self.assertIn('No raw integer counts or RSEM expected counts were verified.', table.loc['GSE2000', 'reason'])
+                self.assertIn('Count verification failed.', table.loc['GSE2004', 'reason'])
+                self.assertEqual(set(state['metadata']), {'GSE2001', 'GSE2002', 'GSE2005', 'GSE2006'})
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
 
                 self.assertEqual(state['rows']['GSE2004']['count_status'], 'lookup_failed')
                 test.run()
                 self.assertTrue(test.button(key='check_crc_relevance').disabled)
+
+                # Results generated before counts became mandatory must be screened again.
+                state.pop('screening_result_version')
+                test.session_state[app.RELEVANCE_RESULT_KEY] = state
+                test.run()
+                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
+                self.assertFalse(test.button(key='check_crc_relevance').disabled)
+
+    def test_screening_table_colors_the_first_ten_rows_and_exports_all(self):
+        candidates = [f'GSE{2100 + index}' for index in range(12)]
+        outcomes = dict(zip(candidates, ['include', 'exclude', 'uncertain', *(['include'] * 9)]))
+        classifier = Mock()
+        classifier.classify_relevance.side_effect = lambda study, samples, **kwargs: {
+            'decision': outcomes[study['gse']], 'reason': 'Screened',
+        }
+
+        def metadata(gse, pace):
+            return {'gse': gse}, [], '', {}
+
+        with (
+            patch.object(geo, 'search_accessions', return_value=iter(candidates)),
+            patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
+            patch.object(app.st, 'download_button', wraps=app.st.download_button) as downloads,
+        ):
+            test = self.make_app()
+            test.number_input(key='search_limit').set_value(len(candidates)).run()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+
+        self.assertFalse(test.exception)
+        table = test.dataframe[1]
+        self.assertEqual(table.value['gse'].tolist(), candidates[:10])
+        self.assertIn('Showing the first 10 of 12 screened studies.', [caption.value for caption in test.caption])
+        self.assertIn(('Included', '10'), [(metric.label, metric.value) for metric in test.metric])
+        styles = table.proto.arrow_data.styler.styles
+        selectors = {color: selector for selector, color in re.findall(r'([^{}]+)\{\s*background-color:\s*(#[a-f0-9]+)', styles)}
+        for column in range(len(table.value.columns)):
+            self.assertIn(f'_row0_col{column}', selectors['#e1f2e7'])
+            self.assertIn(f'_row1_col{column}', selectors['#fbe8e9'])
+        self.assertNotIn('_row2_', styles)
+
+        csv_downloads = {call.kwargs['file_name']: call.kwargs['data'] for call in downloads.call_args_list}
+        reviewed = csv_downloads['geo_crc_relevance_review.csv'].splitlines()[1:]
+        self.assertEqual([line.split(',', 1)[0] for line in reviewed], candidates)
+        included = csv_downloads['geo_crc_relevant_candidates.csv'].splitlines()[1:]
+        self.assertEqual(included, [gse for gse in candidates if outcomes[gse] == 'include'])
 
     def test_count_checker_reuses_series_and_sample_supplementary_metadata(self):
         checker = app.supp_file_checker
@@ -794,6 +849,8 @@ class SearchBuilderTests(unittest.TestCase):
             rows = test.session_state[app.RELEVANCE_RESULT_KEY]['rows']
             self.assertEqual(rows['GSE1000']['decision'], 'unverified')
             self.assertEqual(rows['GSE1001']['decision'], 'include')
+            table = test.dataframe[1].value.set_index('gse')
+            self.assertEqual(table.loc['GSE1000', 'raw_counts'], 'Not checked')
             test.run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
             self.assertNotIn('Retry previously unverified studies', [checkbox.label for checkbox in test.checkbox])
@@ -835,6 +892,7 @@ class SearchBuilderTests(unittest.TestCase):
             test.button(key='check_crc_relevance').click().run()
             create_classifier.assert_not_called()
             inputs.assert_not_called()
+            count_checks = self.count_checker.call_count
             test.button(key='prepare_catalog_preview').click().run()
             self.assertFalse(test.exception)
             self.assertFalse(test.error)
@@ -847,7 +905,10 @@ class SearchBuilderTests(unittest.TestCase):
             study_rows = test.dataframe[-2].value
             self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
             self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
-            self.assertEqual(study_rows['count_status'].tolist(), ['needs_review', 'needs_review'])
+            self.assertEqual(study_rows['count_evidence'].tolist(), ['NCBI', 'NCBI'])
+            self.assertNotIn('count_status', study_rows.columns)
+            self.assertNotIn('count_terms', study_rows.columns)
+            self.assertEqual(self.count_checker.call_count, count_checks)
             sample_rows = test.dataframe[-1].value.set_index('gsm')
             self.assertEqual(set(sample_rows.index), {'GSM20', 'GSM21'})
             self.assertEqual(json.loads(sample_rows.loc['GSM20', 'gse_ids']), ['GSE10', 'GSE11', 'GSE9'])

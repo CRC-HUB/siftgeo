@@ -1568,8 +1568,10 @@ DEFAULT_CATALOG = Path('crc_geo_search_results.csv')
 DEFAULT_ENRICHMENT_INPUT = Path('pephub_colorectal_extended.csv')
 DEFAULT_ENRICHMENT_OUTPUT = Path('pephub_colorectal_geo_types.csv')
 FIELDS = ['gse', 'title', 'geo_release_status', 'sample_count', 'geo_experiment_type', 'geo_overall_design', 'geo_species',
-          'seq_type', 'contain_treatment', 'treatment_type', 'contain_cell_lines', 'sample_types', 'same_condition', 'comparisons']
-LLM_ANNOTATION_FIELDS = ('same_condition', 'comparisons', 'sample_types', 'seq_type', 'contain_treatment', 'treatment_type')
+          'seq_type', 'contain_treatment', 'treatment_type', 'contain_cell_lines', 'sample_types', 'same_condition',
+          'comparisons', 'n_of_conditions']
+LLM_ANNOTATION_FIELDS = ('same_condition', 'comparisons', 'n_of_conditions', 'sample_types', 'seq_type',
+                         'contain_treatment', 'treatment_type')
 
 
 GEO_LIBRARY_SOURCES = (
