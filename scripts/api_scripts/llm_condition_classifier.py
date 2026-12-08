@@ -24,7 +24,7 @@ CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6.1-terra'
 DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
-PROMPT_VERSION = 'geo-study-annotations-v3'
+PROMPT_VERSION = 'geo-study-annotations-v4'
 SAMPLE_FIELDS = ('title', 'characteristics')
 CONDITION_STUDY_FIELDS = ('title', 'overall_design')
 STUDY_FIELDS = (*CONDITION_STUDY_FIELDS, 'experiment_type', 'library_profiles')
@@ -95,6 +95,7 @@ RESULT_SCHEMA = object_schema({
     'same_condition': {'type': 'string', 'enum': ['same', 'mixed', 'unclear']},
     'condition_evidence': {'type': 'array', 'items': EVIDENCE_SCHEMA},
     'axes': {'type': 'array', 'items': AXIS_SCHEMA},
+    'condition_axes': {'type': 'array', 'items': STRING},
     'sample_types': annotated_labels(SAMPLE_TYPE_LABELS),
     'seq_type': annotated_labels(SEQ_TYPE_LABELS),
     'contain_treatment': {'type': 'string', 'enum': ['present', 'none_reported', 'unclear']},
@@ -107,8 +108,10 @@ Use the Series title and overall design together with the title and characterist
 Ignore sample/patient identifiers, replicate numbers and technical sequencing identifiers. Do not treat arbitrary patient covariates or unique IDs as designed comparisons. Controls are not necessarily healthy tissue. Preserve explicit treatment, time, dose and genotype distinctions. Group names must be human-readable, not nucleotide sequences.
 Only assign an actual supplied GSM accession to a group, and at most one group per axis. A GSM may belong to several different axes. Do not fabricate accessions or expand an incomplete sample roster. An observed or inferred axis must have at least two nonempty groups; leave uncertain samples unassigned. For design-only groups, use empty GSM lists and explicit overall-design evidence for each group. Do not confuse study background or external comparison cohorts with samples in this GSE.
 Use basis observed for directly labeled groups, inferred for semantic mappings from GSM labels plus overall design, and design_only when explicit groups are not mapped to GSMs. Use contrasts only for documented or reasonably inferred specific group pairings, not every possible pair. Each contrast names its group labels from the same axis and marks explicit versus inferred. No contrasts means the groups are present, not that all pairs were tested.
-For every group and contrast, provide short exact source quotes; evidence.gsm is an actual GSM accession or the empty string for the GSE. field is a field name in the input. Quotes must match the supplied text. Inferred axes require both overall-design evidence and GSM evidence. Every mapped group requires a quote from one of its own GSMs. Design-only groups require an overall_design quote. Explicit contrasts require overall-design evidence.
+For every group and contrast, copy a short, contiguous substring from the source text; preserve its spelling, capitalization, and punctuation. evidence.gsm is an actual GSM accession or the empty string for the GSE. field is a field name in the input. Inferred axes require both overall-design evidence and GSM evidence. Every mapped group requires a quote from one of its own GSMs. Design-only groups require an overall_design quote. Explicit contrasts require overall-design evidence.
 Set same_condition to same only if the complete expected roster is present, meaningful conditions are consistent across all supplied samples, and there is no contrast axis. Use mixed if different conditions are supported; unclear if metadata are insufficient. Never turn uncertainty into same. Cite condition evidence for same or mixed. If no meaningful groups can be inferred, return an empty axes list.
+
+condition_axes: for a mixed study, list the exact names of the axes that define the experimental condition of each sample. Every selected axis must assign every supplied GSM, and all expected GSMs must be present. If the overall design explicitly enumerates the study's groups, use a single axis with those groups and respect its pooled categories, even if finer subdivisions appear in other axes. When grouping factors apply only to different subsets (such as biopsy status and organoid source), use a single axis listing the applicable groups across the entire study. For crossed factors that apply to every sample, list the separate condition-defining axes. Include designed factors that distinguish conditions and omit secondary stratifications from this list. Other supported axes can still appear in axes for comparison reporting. Use an empty condition_axes list for same, unclear, incomplete rosters, or when the full condition grouping cannot be resolved.
 
 Also classify the following study-level metadata, independently of the existence of contrasts. Each label must use the exact enum spelling and have short exact evidence from the supplied metadata. Report every supported distinct category, once each, not one category per replicate. Use unknown alone with optional evidence if a field cannot be resolved. Do not copy unsupported labels from background studies, companion assays, or related models.
 sample_types: describe the material actually profiled, not its tissue of origin if the actual model is a cell line, organoid, xenograft or spheroid. Use biospecimen for primary tumor or direct patient specimens not represented by a more specific label. Distinguish adjacent_normal from healthy_normal and normal_tissue only when supported; use specific metastasis sites when reported. Include biospecimen alongside normal, adenoma or metastasis labels if distinct primary tumor or other patient specimens are present. Do not label an organoid or cell line as a biospecimen simply because it came from a colorectal tumor.
@@ -277,6 +280,10 @@ def validate_result(result, payload):
                 raise LLMClassificationError('An explicit contrast requires overall-design evidence.')
         if axis['basis'] == 'inferred' and not design_support:
             raise LLMClassificationError('An inferred group mapping requires overall-design evidence.')
+    condition_axes = result['condition_axes']
+    if (len(condition_axes) != len(set(condition_axes))
+            or not set(condition_axes) <= {axis['axis'] for axis in result['axes']}):
+        raise LLMClassificationError('LLM condition axes reference undefined or duplicate axes.')
     return result
 
 
@@ -329,12 +336,14 @@ def count_conditions(result, payload):
         return None
     if result['same_condition'] == 'same':
         return 1
-    if result['same_condition'] != 'mixed' or not result['axes']:
+    if result['same_condition'] != 'mixed' or not result['condition_axes']:
         return None
 
+    condition_axes = set(result['condition_axes'])
     assignments = [
         {gsm: group['label'] for group in axis['groups'] for gsm in group['gsms']}
         for axis in result['axes']
+        if axis['axis'] in condition_axes
     ]
     if any(axis.keys() != roster for axis in assignments):
         return None
