@@ -143,6 +143,40 @@ class ConditionCountTests(unittest.TestCase):
         with self.assertRaisesRegex(LLMClassificationError, 'invalid group label'):
             validate_result({**result, 'uniform_condition': ''}, payload)
 
+    def test_cell_line_identity_does_not_create_a_condition_by_itself(self):
+        samples = [
+            {'gsm': f'GSM{index + 1}', 'title': f'{line} {treatment}',
+             'characteristics': f'cell line: {line},treatment: {treatment}'}
+            for index, (line, treatment) in enumerate([
+                ('HCT116', 'Vehicle'), ('HCT116', 'Drug'), ('SW480', 'Vehicle'), ('SW480', 'Drug'),
+            ])
+        ]
+        self.samples = samples
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Drug exposure in a panel of CRC cell lines.'}
+        payload = prepare_payload(study, samples)
+        cell_line = self.axis('Model', {'HCT116': (0, 1), 'SW480': (2, 3)})
+        for group in cell_line['groups']:
+            group['evidence'][0].update(field='characteristics', quote=f"cell line: {group['label']}")
+        treatment = self.axis('Treatment', {'Vehicle': (0, 2), 'Drug': (1, 3)})
+
+        for selected in ([], ['Model']):
+            result = self.result([cell_line], selected)
+            columns = format_study_classification(validate_result(result, payload), payload)
+            self.assertEqual(columns['conditions'], '')
+            self.assertIsNone(columns['n_of_conditions'])
+
+        result = self.result([cell_line, treatment], ['Model', 'Treatment'])
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(json.loads(columns['conditions']), ['Vehicle', 'Drug'])
+
+        design = 'HCT116 and SW480 were directly compared.'
+        payload = prepare_payload({**study, 'geo_overall_design': design}, samples)
+        cell_line['contrasts'] = [{'groups': ['HCT116', 'SW480'], 'basis': 'explicit',
+                                   'evidence': [{'gsm': '', 'field': 'overall_design', 'quote': design}]}]
+        result = self.result([cell_line], ['Model'])
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(json.loads(columns['conditions']), ['HCT116', 'SW480'])
+
     def test_partial_selected_axis_leaves_count_blank(self):
         axis = self.axis('Biopsy status', {'Normal': (0,), 'Tumor': (1,)})
         columns = self.formatted([axis], ['Biopsy status'])

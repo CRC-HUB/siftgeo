@@ -208,7 +208,10 @@ class SearchBuilderTests(unittest.TestCase):
             "records": {"GSM20": {"title": ["GEO title"]}},
         }}
         classifier = Mock()
-        classifier.classify_study.return_value = {"treatment_type": "none_reported"}
+        classifier.classify_study.return_value = {
+            "same_condition": True, "conditions": '["Baseline"]', "n_of_conditions": 1,
+            "treatment_type": "none_reported",
+        }
         with (
             patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {"GSM20": existing_sample})) as inputs,
             patch.object(geo, "read_catalog_rows", side_effect=AssertionError("Attempted a local CSV read")),
@@ -483,6 +486,7 @@ class SearchBuilderTests(unittest.TestCase):
                 transport.assert_called()
                 self.assertEqual(transport.call_count, len(candidates))
                 self.assertCountEqual([call.args[0] for call in self.count_checker.call_args_list], candidates)
+                test.toggle(key='show_crc_screening_rationale').set_value(True).run()
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table['decision'].to_dict(), {
@@ -521,7 +525,8 @@ class SearchBuilderTests(unittest.TestCase):
         outcomes = dict(zip(candidates, ['include', 'exclude', 'uncertain', *(['include'] * 9)]))
         classifier = Mock()
         classifier.classify_relevance.side_effect = lambda study, samples, **kwargs: {
-            'decision': outcomes[study['gse']], 'reason': 'Screened',
+            'decision': outcomes[study['gse']], 'reason': f"Screened {study['gse']}",
+            'evidence': [{'gsm': '', 'field': 'overall_design', 'quote': f"Design for {study['gse']}"}],
         }
 
         def metadata(gse, pace):
@@ -537,9 +542,27 @@ class SearchBuilderTests(unittest.TestCase):
             test.number_input(key='search_limit').set_value(len(candidates)).run()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception)
+            table = test.dataframe[1]
+            self.assertNotIn('reason', table.value.columns)
+            self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
+            test.toggle(key='show_crc_screening_rationale').set_value(True).run()
+            self.assertFalse(test.exception)
+            self.assertEqual(test.dataframe[1].value['reason'].tolist(), [f'Screened {gse}' for gse in candidates[:10]])
+            test.selectbox(key='crc_rationale_study').set_value(candidates[-1]).run()
+            self.assertFalse(test.exception)
+            self.assertIn(f'Screened {candidates[-1]}', [block.value for block in test.text])
+            self.assertEqual(test.dataframe[2].value.iloc[0].to_dict(), {
+                'Accession': candidates[-1], 'GEO field': 'overall design',
+                'Excerpt': f'Design for {candidates[-1]}',
+            })
+            test.toggle(key='show_crc_screening_rationale').set_value(False).run()
+            self.assertFalse(test.exception)
+            self.assertNotIn('reason', test.dataframe[1].value.columns)
+            self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
+            self.assertEqual(classifier.classify_relevance.call_count, len(candidates))
+            self.assertEqual(self.count_checker.call_count, len(candidates))
 
-        self.assertFalse(test.exception)
-        table = test.dataframe[1]
         self.assertEqual(table.value['gse'].tolist(), candidates[:10])
         self.assertIn('Showing the first 10 of 12 screened studies.', [caption.value for caption in test.caption])
         self.assertIn(('Included', '10'), [(metric.label, metric.value) for metric in test.metric])
@@ -551,8 +574,9 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertNotIn('_row2_', styles)
 
         csv_downloads = {call.kwargs['file_name']: call.kwargs['data'] for call in downloads.call_args_list}
-        reviewed = csv_downloads['geo_crc_relevance_review.csv'].splitlines()[1:]
-        self.assertEqual([line.split(',', 1)[0] for line in reviewed], candidates)
+        review_csv = csv_downloads['geo_crc_relevance_review.csv'].splitlines()
+        self.assertIn('reason', review_csv[0].split(','))
+        self.assertEqual([line.split(',', 1)[0] for line in review_csv[1:]], candidates)
         included = csv_downloads['geo_crc_relevant_candidates.csv'].splitlines()[1:]
         self.assertEqual(included, [gse for gse in candidates if outcomes[gse] == 'include'])
 
@@ -771,22 +795,24 @@ class SearchBuilderTests(unittest.TestCase):
             'GSE1001': {'GSM2': 'ATAC-seq'},
             'GSE1002': {'GSM3': 'not reported'},
             'GSE1003': {'GSM4': 'RNA-Seq'},
-            'GSE1004': {'GSM5': 'RNA-Seq'},
+            'GSE1004': {'GSM5': 'RNA-Seq', 'GSM6': 'RNA-Seq'},
+            'GSE1005': {'GSM7': 'RNA-Seq', 'GSM8': 'RNA-Seq'},
         }
+        other_samples = {'GSM6': ('Breast cancer', 'other_cancer'), 'GSM8': ('Colitis', 'other_disease')}
 
         def fetch_series(gse, **kwargs):
             samples = '\n'.join(f'!Series_sample_id = {gsm}' for gsm in strategies[gse])
             return f'^SERIES = {gse}\n!Series_title = Cohort study\n{samples}\n'
 
         def fetch_study(gse, *args, **kwargs):
-            cohort = 'Breast cancer' if gse == 'GSE1004' else 'Colorectal cancer'
-            return ({gsm: {'title': [cohort], 'library_strategy': [strategy]}
+            return ({gsm: {'title': [other_samples.get(gsm, ('Colorectal cancer', 'crc_cohort'))[0]],
+                           'library_strategy': [strategy]}
                      for gsm, strategy in strategies[gse].items()}, ('Cohort study', ''))
 
         def classify(body):
             payload = json.loads(body['input'])
             gse = payload['gse']
-            sample = payload['samples'][0]
+            self.assertIn('if even one profiled sample', body['instructions'])
             self.assertEqual({row['gsm']: row['library_strategy'] for row in payload['samples']}, strategies[gse])
             self.assertIn('strategy_check', body['text']['format']['schema']['properties'])
             if payload['requested_library_strategies'] == ['RNA-Seq', 'ssRNA-Seq']:
@@ -796,24 +822,31 @@ class SearchBuilderTests(unittest.TestCase):
                     'GSE1002': ('uncertain', ''),
                     'GSE1003': ('matched', 'GSM99'),
                     'GSE1004': ('matched', 'GSM5'),
+                    'GSE1005': ('matched', 'GSM7'),
                 }[gse]
             else:
                 self.assertIn('Bisulfite-Seq', payload['requested_library_strategies'])
                 check = ('mismatch', '')
             other_cancer = gse == 'GSE1004'
+            other_disease = gse == 'GSE1005'
             result = {
-                'decision': 'exclude' if other_cancer else 'include',
-                'crc_samples_present': 'absent' if other_cancer else 'present',
+                'decision': 'exclude' if other_cancer or other_disease else 'include',
+                'crc_samples_present': 'present',
                 'healthy_colorectal_samples_present': 'absent',
                 relevance.POLYP_FIELD: 'absent',
-                'other_disease_cohorts_present': 'absent',
+                'other_disease_cohorts_present': 'present' if other_disease else 'absent',
                 'other_cancer_cohorts_present': 'present' if other_cancer else 'absent',
-                'reason': sample['title'],
+                'reason': 'A different disease was profiled.' if other_cancer or other_disease else 'CRC was profiled.',
                 'evidence': [{'gsm': sample['gsm'], 'field': 'title', 'quote': sample['title'],
-                              'role': 'other_cancer' if other_cancer else 'crc_cohort'}],
+                              'role': other_samples.get(sample['gsm'], ('', 'crc_cohort'))[1]}
+                             for sample in payload['samples']],
                 'strategy_check': {'status': check[0], 'gsm': check[1]},
                 'raw_count_file': '',
             }
+            if other_disease:
+                contradicted = {**result, 'decision': 'include', 'other_disease_cohorts_present': 'absent'}
+                with self.assertRaisesRegex(relevance.LLMClassificationError, 'other_disease evidence'):
+                    relevance.validate_result(contradicted, payload)
             return {'id': 'mock', 'status': 'completed', 'output': [
                 {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
 
@@ -835,13 +868,14 @@ class SearchBuilderTests(unittest.TestCase):
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual({gse: row['decision'] for gse, row in state['rows'].items()}, {
                     'GSE1000': 'include', 'GSE1001': 'exclude', 'GSE1002': 'uncertain',
-                    'GSE1003': 'unverified', 'GSE1004': 'exclude',
+                    'GSE1003': 'unverified', 'GSE1004': 'exclude', 'GSE1005': 'exclude',
                 })
                 self.assertEqual(list(state['metadata']), ['GSE1000'])
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table.loc['GSE1000', 'matching_gsm'], 'GSM1')
                 self.assertEqual(table.loc['GSE1004', 'library_strategy_match'], 'matched')
-                self.assertEqual(transport.call_count, 5)
+                self.assertEqual(table.loc['GSE1005', 'library_strategy_match'], 'matched')
+                self.assertEqual(transport.call_count, 6)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['DNA methylation']).run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
@@ -850,12 +884,12 @@ class SearchBuilderTests(unittest.TestCase):
                 test.button(key='check_crc_relevance').click().run()
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual(state['rows']['GSE1000']['decision'], 'exclude')
-                self.assertEqual(transport.call_count, 6)
+                self.assertEqual(transport.call_count, 7)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
-                self.assertEqual(transport.call_count, 6)
+                self.assertEqual(transport.call_count, 7)
                 search.assert_called_once()
 
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
@@ -889,11 +923,12 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(classifier.classify_relevance.call_count, 2)
 
     def test_catalog_preview_annotates_included_studies_and_preserves_sample_memberships(self):
-        candidates = ['GSE10', 'GSE11', 'GSE12']
+        candidates = ['GSE10', 'GSE11', 'GSE12', 'GSE13']
         records = {
             'GSE10': {'GSM20': {'title': ['Public GEO title'], 'library_strategy': ['RNA-Seq']}},
             'GSE11': {'GSM20': {'title': ['Public GEO title']}, 'GSM21': {'title': ['New sample']}},
             'GSE12': {'GSM22': {'title': ['Excluded sample']}},
+            'GSE13': {'GSM20': {'title': ['Public GEO title']}, 'GSM23': {'title': ['Coded sample']}},
         }
 
         def metadata(gse, pace):
@@ -904,11 +939,14 @@ class SearchBuilderTests(unittest.TestCase):
             'decision': 'exclude' if study['gse'] == 'GSE12' else 'include', 'reason': 'Screened',
         }
         annotation = Mock()
-        annotation.classify_study.return_value = {
+        resolved = {
             'same_condition': False, 'conditions': '["Tumor", "Normal"]', 'n_of_conditions': 2, 'sample_types': 'biospecimen',
             'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'none_reported',
             'technical_replicates': 'F', 'biological_replicates': 'T', 'study_category': 'Molecular Genetics; Treatments',
         }
+        annotation.classify_study.side_effect = lambda study, samples: (
+            {**resolved, 'conditions': '', 'n_of_conditions': None} if study['gse'] == 'GSE13' else resolved
+        )
 
         existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, '')
         existing_sample.update(gsm='GSM20', gse_ids='["GSE9"]', title='Curated title',
@@ -930,10 +968,12 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.exception)
             self.assertFalse(test.error)
             create_classifier.assert_called_once_with('llm')
-            inputs.assert_called_once_with(('GSE10', 'GSE11'), {'GSM20', 'GSM21'})
+            inputs.assert_called_once_with(('GSE10', 'GSE11', 'GSE13'), {'GSM20', 'GSM21', 'GSM23'})
             self.assertEqual(fetch.call_count, len(candidates))
             public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_study.call_args_list}
-            self.assertEqual(set(public_metadata), {'GSE10', 'GSE11'})
+            self.assertEqual(set(public_metadata), {'GSE10', 'GSE11', 'GSE13'})
+            self.assertEqual(test.dataframe[-3].value['GEO accession'].tolist(), ['GSE13'])
+            self.assertTrue(any('conditions for all samples' in warning.value for warning in test.warning))
             self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
             study_rows = test.dataframe[-2].value
             self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
@@ -956,7 +996,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
             self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
             test.run()
-            self.assertEqual(annotation.classify_study.call_count, 2)
+            self.assertEqual(annotation.classify_study.call_count, 3)
             test.button(key='run_search').click().run()
             self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
 

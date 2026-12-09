@@ -2793,6 +2793,10 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
                                      or any(sample_has_cell_line(sample) for sample in condition_rows))
         if condition_classifier is not None:
             row.update(condition_classifier.classify_study({**row, 'geo_summary': summary}, condition_rows))
+            if accepted_samples is not None and not row['conditions']:
+                print(f'{accession}: excluded because the profiled sample conditions could not be resolved.',
+                      file=sys.stderr, flush=True)
+                return None
         return row, samples
 
     rows, attempted = [], 0

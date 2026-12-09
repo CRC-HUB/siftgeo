@@ -321,6 +321,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         section_header("Check CRC relevance")
         limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
                                 value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
+        show_rationale = st.toggle("Show screening rationale", key="show_crc_screening_rationale",
+                                   help="Show the decision summary and supporting GEO evidence.")
         pending = [gse for gse in candidates if gse not in rows]
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
         label = ("Check CRC, library strategy, and raw counts (LLM)" if library_strategies
@@ -343,7 +345,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             fields = ['gse', 'decision']
             if library_strategies:
                 fields.extend(('library_strategy_match', 'matching_gsm'))
-            fields.extend(('raw_counts', 'count_evidence', 'reason'))
+            fields.extend(('raw_counts', 'count_evidence'))
+            review_fields = [*fields, 'reason']
             table = []
             for row in decisions:
                 values = {key: row[key] for key in ('gse', 'decision', 'reason')}
@@ -353,7 +356,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                                   matching_gsm=check.get('gsm', ''))
                 values.update(raw_counts=row.get('raw_counts', 'Not checked'),
                               count_evidence=row.get('count_evidence', ''))
-                table.append({key: values[key] for key in fields})
+                table.append(values)
             visible_rows = table[:10]
             if len(visible_rows) < len(table):
                 st.caption(f"Showing the first {len(visible_rows)} of {len(table):,} screened studies.")
@@ -361,7 +364,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 'include': 'background-color: #e1f2e7; color: #216547',
                 'exclude': 'background-color: #fbe8e9; color: #8b2835',
             }
-            styled_table = pd.DataFrame(visible_rows, columns=fields).style.apply(
+            visible_fields = review_fields if show_rationale else fields
+            styled_table = pd.DataFrame(visible_rows, columns=visible_fields).style.apply(
                 lambda row: [row_styles.get(row['decision'], '')] * len(row), axis=1,
             )
             st.dataframe(styled_table, hide_index=True, width="stretch", height="auto", column_config={
@@ -369,15 +373,30 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 'raw_counts': st.column_config.TextColumn(
                     'Counts', help='Available includes verified raw integer counts and RSEM expected counts.',
                 ),
-                'count_evidence': 'Count evidence',
+                'count_evidence': 'Count evidence', 'reason': 'Screening rationale',
             })
+            if show_rationale:
+                with st.expander("Study rationale and GEO evidence"):
+                    gse = st.selectbox("Study", [row['gse'] for row in decisions], key="crc_rationale_study")
+                    row = rows[gse]
+                    st.text(row['reason'])
+                    evidence = row.get('evidence', [])
+                    if evidence:
+                        st.dataframe([
+                            {'Accession': item['gsm'] or gse, 'GEO field': item['field'].replace('_', ' '),
+                             'Excerpt': item['quote']} for item in evidence
+                        ], hide_index=True, width="stretch", column_config={
+                            'Excerpt': st.column_config.TextColumn(width='large'),
+                        })
+                    else:
+                        st.caption("No GEO evidence was recorded for this decision.")
             accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
             if accepted:
                 st.download_button("Download CRC-relevant accessions (CSV)",
                                    data="gse\n" + "\n".join(accepted) + "\n", file_name="geo_crc_relevant_candidates.csv",
                                    mime="text/csv", on_click="ignore")
             audit = StringIO(newline='')
-            writer = csv.DictWriter(audit, fieldnames=fields)
+            writer = csv.DictWriter(audit, fieldnames=review_fields)
             writer.writeheader()
             writer.writerows(table)
             st.download_button("Download screening review (CSV)", data=audit.getvalue(),
@@ -396,13 +415,6 @@ def prepare_catalog_preview(included, retained, classifier):
         raise ValueError(f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again.")
 
     studies = [dict(retained[gse]['study']) for gse in included]
-    sample_fields, merged_samples = geo.merge_accepted_sample_rows(
-        supabase_catalog.SAMPLE_FIELDS, existing_samples, studies, records_by_study,
-        source="Supabase catalog",
-    )
-    samples = [{field: row.get(field, '') for field in sample_fields}
-               for row in merged_samples if row['gsm'] in included_samples]
-
     catalog_fields = [field for field in supabase_catalog.STUDY_FIELDS if field != 'comparisons' and field not in geo.RETIRED_STUDY_FIELDS]
     study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
 
@@ -428,7 +440,17 @@ def prepare_catalog_preview(included, retained, classifier):
     finally:
         progress.empty()
 
-    return {'accessions': included, 'studies': annotated_studies, 'samples': samples}
+    accepted = [study for study in annotated_studies if study['conditions']]
+    unresolved = [study['gse'] for study in annotated_studies if not study['conditions']]
+    accepted_records = {study['gse']: records_by_study[study['gse']] for study in accepted}
+    accepted_samples = {gsm for records in accepted_records.values() for gsm in records}
+    sample_fields, merged_samples = geo.merge_accepted_sample_rows(
+        supabase_catalog.SAMPLE_FIELDS, existing_samples, accepted, accepted_records,
+        source="Supabase catalog",
+    )
+    samples = [{field: row.get(field, '') for field in sample_fields}
+               for row in merged_samples if row['gsm'] in accepted_samples]
+    return {'accessions': included, 'studies': accepted, 'samples': samples, 'unresolved': unresolved}
 
 
 def render_catalog_preview(candidates, state):
@@ -438,7 +460,7 @@ def render_catalog_preview(candidates, state):
 
     with st.container(border=True, key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
-        st.caption("Prepare the study and sample tables for the studies that passed CRC relevance. Each uncached study annotation uses a billable OpenAI request.")
+        st.caption("Prepare the study and sample tables for studies that passed CRC screening and have identifiable sample conditions. Each uncached study annotation uses a billable OpenAI request.")
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             try:
                 classifier = geo.make_condition_classifier('llm')
@@ -449,8 +471,17 @@ def render_catalog_preview(candidates, state):
                 st.session_state[RELEVANCE_RESULT_KEY] = state
 
         preview = state.get('catalog_preview')
-        if (preview and preview['accessions'] == included
+        if (preview and preview['accessions'] == included and 'unresolved' in preview
                 and all(set(geo.LLM_ANNOTATION_FIELDS) <= row.keys() for row in preview['studies'])):
+            if preview['unresolved']:
+                count = len(preview['unresolved'])
+                label = "study was" if count == 1 else "studies were"
+                st.warning(f"{count:,} {label} excluded because GEO metadata could not establish conditions for all samples.")
+                with st.expander("Studies with unresolved conditions"):
+                    st.dataframe({'GEO accession': preview['unresolved']}, hide_index=True, width="stretch")
+            if not preview['studies']:
+                st.info("No studies have resolved sample conditions.")
+                return
             st.caption("Review the proposed study and sample rows below.")
             studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
             with studies_tab:
