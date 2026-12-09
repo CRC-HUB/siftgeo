@@ -8,6 +8,7 @@ import os
 import re
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -239,6 +240,27 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.dataframe)
             test.button(key='run_search').click().run()
             self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], ['GSE701'])
+
+    def test_filtered_screen_resumes_with_previous_metadata_module(self):
+        gse = 'GSE705'
+        records = {'GSM1': {'library_source': ['transcriptomic'], 'library_strategy': ['RNA-Seq']}}
+        samples = [{'gsm': 'GSM1', 'library_strategy': 'RNA-Seq'}]
+        study = {'gse': gse, 'sample_count': 1}
+        older_module = SimpleNamespace(fetch_candidate_metadata=Mock(return_value=(study, samples, '', records)))
+        classifier = Mock()
+        classifier.classify_relevance.return_value = {'decision': 'include', 'reason': 'CRC samples.'}
+        state = {'rows': {}, 'metadata': {}}
+        with patch.object(app, 'relevance', older_module), patch.object(app.st, 'session_state', {}), \
+             patch.object(app.st, 'progress'), patch.object(app, 'discovery_geo_records') as cache:
+            app.screen_relevance_candidates([gse], classifier, state, library_sources=('TRANSCRIPTOMIC',),
+                                            library_strategies=('RNA-Seq',))
+        cache.assert_not_called()
+        older_module.fetch_candidate_metadata.assert_called_once()
+        self.count_checker.assert_called_once()
+        classifier.classify_relevance.assert_called_once_with(study, samples, check_raw_counts=True,
+                                                             library_strategies=('RNA-Seq',))
+        self.assertEqual(state['rows'][gse]['decision'], 'include')
+        self.assertEqual(state['metadata'][gse]['records'], records)
 
     def test_hosted_review_uses_saved_sample_metadata_and_memberships(self):
         existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, "")

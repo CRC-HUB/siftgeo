@@ -317,15 +317,17 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
     criteria = {'check_raw_counts': True}
     if library_strategies:
         criteria['library_strategies'] = library_strategies
+    # A running Streamlit session can retain the previous module during deployment.
+    prepare_cached = getattr(relevance, 'candidate_study_and_samples', None)
 
     def screen_candidate(gse):
         if stop.is_set():
             return None
         try:
             with measure_stage(study_timings[gse], 'metadata'):
-                if library_sources or library_strategies:
+                if (library_sources or library_strategies) and prepare_cached is not None:
                     series, records = discovery_geo_records(gse, pace)
-                    study, samples = relevance.candidate_study_and_samples(gse, series, records)
+                    study, samples = prepare_cached(gse, series, records)
                 else:
                     study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
         except (OSError, HTTPException, ValueError, KeyError) as error:
