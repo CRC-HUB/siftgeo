@@ -324,6 +324,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
     for timings in study_timings.values():
         totals.update(timings)
     state['screen_timing'] = {'elapsed': perf_counter() - started, 'stages': totals, 'completed': completed}
+    st.session_state[RELEVANCE_RESULT_KEY] = state
 
 
 def screening_rationale(row):
@@ -414,12 +415,13 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             except (OSError, ValueError) as error:
                 st.error(f"CRC screening could not start: {error}")
             else:
-                screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies)
+                with st.spinner("Screening studies", show_time=True):
+                    screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies)
         if rows:
             if timing := state.get('screen_timing'):
                 stages = timing['stages']
-                with st.expander("Screening time"):
-                    st.write(f"Last run screened {timing['completed']} studies in {timing['elapsed']:.1f} s.")
+                st.markdown(f"**Screening time** · {timing['elapsed']:.1f} s")
+                with st.expander("Screening time breakdown"):
                     st.caption(f"Time summed across parallel studies · GEO metadata {stages['metadata']:.1f} s · "
                                f"Count verification {stages['counts']:.1f} s · CRC screening {stages['relevance']:.1f} s")
             render_uncertain_review(candidates, state)
@@ -573,7 +575,8 @@ def render_catalog_preview(candidates, state):
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             try:
                 classifier = geo.make_condition_classifier('llm')
-                state['catalog_preview'] = prepare_catalog_preview(included, state['metadata'], classifier)
+                with st.spinner("Preparing review tables", show_time=True):
+                    state['catalog_preview'] = prepare_catalog_preview(included, state['metadata'], classifier)
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
                 st.error(f"Could not prepare the review tables. {error}")
             else:
@@ -583,8 +586,8 @@ def render_catalog_preview(candidates, state):
         if (preview and preview['accessions'] == included and 'unresolved' in preview
                 and all(set(geo.LLM_ANNOTATION_FIELDS) <= row.keys() for row in preview['studies'])):
             if timing := preview.get('timings'):
-                with st.expander("Review preparation time"):
-                    st.write(f"Prepared in {timing['elapsed']:.1f} s.")
+                st.markdown(f"**Review preparation time** · {timing['elapsed']:.1f} s")
+                with st.expander("Review preparation time breakdown"):
                     st.caption(f"Catalog lookup {timing['catalog']:.1f} s · Annotation {timing['annotation']:.1f} s · "
                                f"Table assembly {timing['tables']:.1f} s")
             if preview['unresolved']:

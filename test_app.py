@@ -1092,6 +1092,10 @@ class SearchBuilderTests(unittest.TestCase):
             test.button(key='prepare_catalog_preview').click().run()
             self.assertFalse(test.exception)
             self.assertFalse(test.error)
+            for label in ('Screening time', 'Review preparation time'):
+                self.assertTrue(any(f'**{label}**' in element.value for element in test.markdown))
+                self.assertFalse(any(f'**{label}**' in element.value
+                                     for expander in test.expander for element in expander.markdown))
             create_classifier.assert_called_once_with('llm')
             inputs.assert_called_once_with(('GSE10', 'GSE11', 'GSE13'), {'GSM20', 'GSM21', 'GSM23'})
             self.assertEqual(fetch.call_count, len(candidates))
