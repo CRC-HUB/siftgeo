@@ -446,14 +446,14 @@ def render_uncertain_review(candidates, state):
         st.caption(f'Current decision: {current}.')
         st.link_button('Open GEO record', f'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={gse}')
         can_include = original.get('raw_counts') == 'Available' and gse in state['metadata']
-        include, exclude, reset = st.columns(3)
         chosen = None
-        if include.button('Include study', key='crc_manual_include', disabled=not can_include or current == 'include'):
-            chosen = 'include'
-        if exclude.button('Exclude study', key='crc_manual_exclude', disabled=current == 'exclude'):
-            chosen = 'exclude'
-        if reset.button('Reset to uncertain', key='crc_manual_reset', disabled=current == 'uncertain'):
-            chosen = 'uncertain'
+        with st.container(horizontal=True, gap="small"):
+            if st.button('Include study', key='crc_manual_include', disabled=not can_include or current == 'include'):
+                chosen = 'include'
+            if st.button('Exclude study', key='crc_manual_exclude', disabled=current == 'exclude'):
+                chosen = 'exclude'
+            if st.button('Reset to uncertain', key='crc_manual_reset', disabled=current == 'uncertain'):
+                chosen = 'uncertain'
         if chosen is not None:
             decisions = state.setdefault('manual_decisions', {})
             if chosen == 'uncertain':

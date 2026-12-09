@@ -82,9 +82,12 @@
   row-gap: 1rem;
   padding-block-start: clamp(1.5rem, 2.8vw, 3rem);
 }
-.st-key-sift_query { grid-area: query; min-width: 0; gap: .75rem; }
-.st-key-sift_guide { grid-area: guide; min-width: 0; gap: 1.5rem; }
-.st-key-sift_results { grid-area: results; min-width: 0; }
+/* Streamlit may wrap each keyed block. Place the actual grid child in its area. */
+.st-key-sift_workspace > :is(.st-key-sift_query, :has(> .st-key-sift_query)) { grid-area: query; min-width: 0; }
+.st-key-sift_workspace > :is(.st-key-sift_guide, :has(> .st-key-sift_guide)) { grid-area: guide; min-width: 0; }
+.st-key-sift_workspace > :is(.st-key-sift_results, :has(> .st-key-sift_results)) { grid-area: results; min-width: 0; }
+.st-key-sift_query { gap: .75rem; }
+.st-key-sift_guide { gap: 1.5rem; }
 
 .sift-intro { margin-bottom: .75rem; }
 .sift-intro h1 {
