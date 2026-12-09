@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 
 from llm_condition_classifier import (
     CACHE_ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
-    json_text, normalize_quote, object_schema,
+    json_text, normalize_quote, object_schema, serialize_study_input,
 )
 
 
@@ -299,7 +299,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
             if library_strategies:
                 result['strategy_check'] = {'status': 'uncertain', 'gsm': ''}
             return result
-        serialized = json_text(payload)
+        serialized, input_hint = serialize_study_input(payload)
         if len(serialized) > self.max_input_chars:
             raise LLMClassificationError('CRC relevance metadata exceeds the configured input limit; no GSMs were truncated.')
         fingerprint = payload_fingerprint(payload, self.model)
@@ -313,7 +313,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise LLMClassificationError('Cached CRC relevance result failed validation.') from exc
         version, instructions, schema = prompt_configuration(payload)
-        body = {'model': self.model, 'instructions': instructions, 'input': serialized, 'store': False,
+        body = {'model': self.model, 'instructions': instructions + input_hint, 'input': serialized, 'store': False,
                 'max_output_tokens': min(self.max_output_tokens, 4000),
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_crc_relevance',
                                     'strict': True, 'schema': schema}}}
@@ -325,7 +325,8 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
                  'prompt_version': version, 'response_id': response.get('id'),
-                 'usage': response.get('usage'), 'classification': result}
+                 'usage': response.get('usage'), 'classification': result,
+                 'sample_input_format': 'field_defaults_v1' if input_hint else 'records'}
         with NamedTemporaryFile('w', encoding='utf-8', dir=self.cache_dir, suffix='.tmp', delete=False) as stream:
             staged = Path(stream.name)
             json.dump(saved, stream, ensure_ascii=False, indent=2)
@@ -341,9 +342,12 @@ def fetch_candidate_metadata(gse, pace):
     import fetch_geo_data as geo
     from supp_file_checker import reported_raw_count_files
 
-    series = geo.fetch_geo_series(gse, before_request=pace)
-    records, _ = geo.fetch_study(gse, pace, series=series)
+    series, records = geo.fetch_series_and_samples(gse, pace)
     study = geo.study_row(gse, series, use_summary=False)
+    if not study['geo_species']:
+        species = (organism for record in records.values() for organism in
+                   geo.field_values(record, geo.EXPORT_FIELDS['organism']).splitlines())
+        study['geo_species'] = '; '.join(dict.fromkeys(species))
     study['geo_summary'] = '\n'.join(geo.series_values(series, 'summary'))
     study['raw_count_reports'] = reported_raw_count_files(gse, series, records)
     fields = (*SAMPLE_FIELDS, 'library_strategy')

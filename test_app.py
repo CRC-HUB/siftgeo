@@ -424,13 +424,16 @@ class SearchBuilderTests(unittest.TestCase):
             return (f'^SERIES = {gse}\n!Series_title = Colorectal cancer study\n'
                     f'!Series_type = Expression profiling by high throughput sequencing\n!Series_sample_id = {gsm}\n')
 
-        def sample_text(gse, target, *args, **kwargs):
+        def family_file(request, **kwargs):
+            gse = re.search(r'/(GSE\d+)_family.soft.gz$', request.full_url)[1]
             gsm = f'GSM{candidates.index(gse) + 1}'
             record = f'^SAMPLE = {gsm}\n!Sample_title = Colorectal cancer\n!Sample_library_strategy = RNA-Seq\n'
             if gse == 'GSE2000':
                 record += (f'!Sample_supplementary_file_1 = ftp://ftp.ncbi.nlm.nih.gov/geo/samples/GSMnnn/GSM1/suppl/{filename}\n'
                            f'!Sample_data_processing = {reported}\n')
-            return record
+            response = BytesIO(compress((fetch_series(gse) + record).encode()))
+            response.headers = {}
+            return response
 
         def classify(body):
             payload = json.loads(body['input'])
@@ -473,8 +476,9 @@ class SearchBuilderTests(unittest.TestCase):
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
             with (
                 patch.object(geo, 'search_accessions', return_value=iter(candidates)),
-                patch.object(geo, 'fetch_geo_series', side_effect=fetch_series),
-                patch.object(geo, 'request_geo_text', side_effect=sample_text),
+                patch.object(geo, 'open_geo_metadata', side_effect=family_file) as fetch_family,
+                patch.object(geo, 'request_geo_text', side_effect=AssertionError('Unexpected second GEO request')),
+                patch.object(geo, 'sample_request_pacer', return_value=Mock()),
                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
             ):
                 test = self.make_app()
@@ -484,7 +488,9 @@ class SearchBuilderTests(unittest.TestCase):
                 test.button(key='check_crc_relevance').click().run()
                 self.assertFalse(test.exception)
                 transport.assert_called()
-                self.assertEqual(transport.call_count, len(candidates))
+                self.assertEqual(fetch_family.call_count, len(candidates))
+                self.assertCountEqual([json.loads(call.args[0]['input'])['gse'] for call in transport.call_args_list],
+                                      ['GSE2001', 'GSE2002', 'GSE2005', 'GSE2006'])
                 self.assertCountEqual([call.args[0] for call in self.count_checker.call_args_list], candidates)
                 test.toggle(key='show_crc_screening_rationale').set_value(True).run()
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
@@ -649,7 +655,8 @@ class SearchBuilderTests(unittest.TestCase):
             test.button(key='crc_manual_reset').click().run()
             self.assertFalse(test.exception)
             self.assertEqual(test.dataframe[1].value['decision'].tolist(), ['uncertain', 'exclude', 'exclude'])
-            self.assertEqual(classifier.classify_relevance.call_count, 3)
+            self.assertCountEqual([call.args[0]['gse'] for call in classifier.classify_relevance.call_args_list],
+                                  ['GSE2100', 'GSE2101'])
 
     def test_ncbi_raw_count_check_uses_documented_direct_download(self):
         checker = app.supp_file_checker
@@ -875,10 +882,10 @@ class SearchBuilderTests(unittest.TestCase):
             samples = '\n'.join(f'!Series_sample_id = {gsm}' for gsm in strategies[gse])
             return f'^SERIES = {gse}\n!Series_title = Cohort study\n{samples}\n'
 
-        def fetch_study(gse, *args, **kwargs):
-            return ({gsm: {'title': [other_samples.get(gsm, ('Colorectal cancer', 'crc_cohort'))[0]],
-                           'library_strategy': [strategy]}
-                     for gsm, strategy in strategies[gse].items()}, ('Cohort study', ''))
+        def fetch_series_and_samples(gse, pace):
+            return (fetch_series(gse), {gsm: {'title': [other_samples.get(gsm, ('Colorectal cancer', 'crc_cohort'))[0]],
+                                              'library_strategy': [strategy]}
+                                        for gsm, strategy in strategies[gse].items()})
 
         def classify(body):
             payload = json.loads(body['input'])
@@ -926,8 +933,7 @@ class SearchBuilderTests(unittest.TestCase):
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
             with (
                 patch.object(geo, 'search_accessions', return_value=iter(strategies)) as search,
-                patch.object(geo, 'fetch_geo_series', side_effect=fetch_series),
-                patch.object(geo, 'fetch_study', side_effect=fetch_study),
+                patch.object(geo, 'fetch_series_and_samples', side_effect=fetch_series_and_samples),
                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
             ):
                 test = self.make_app()
@@ -990,11 +996,53 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(rows['GSE1000']['decision'], 'unverified')
             self.assertEqual(rows['GSE1001']['decision'], 'include')
             table = test.dataframe[1].value.set_index('gse')
-            self.assertEqual(table.loc['GSE1000', 'raw_counts'], 'Not checked')
+            self.assertEqual(table.loc['GSE1000', 'raw_counts'], 'Available')
             test.run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
             self.assertNotIn('Retry previously unverified studies', [checkbox.label for checkbox in test.checkbox])
             self.assertEqual(classifier.classify_relevance.call_count, 2)
+
+    def test_invalid_family_archives_fall_back_to_validated_brief_records(self):
+        series = '^SERIES = GSE7\n!Series_sample_id = GSM8\n!Series_sample_id = GSM9\n'
+        sample = '^SAMPLE = GSM8\n!Sample_title = Paired sample\n'
+        complete = sample + sample.replace('GSM8', 'GSM9')
+        for body, headers in ((compress((series + sample).encode()), {}),
+                              (compress((series.replace('GSE7', 'GSE77') + complete).encode()), {}),
+                              (b'corrupt', {}), (b'', {'Content-Length': str(geo.FAMILY_GZIP_LIMIT + 1)})):
+            with self.subTest(headers=headers, size=len(body)):
+                response = BytesIO(body)
+                response.headers = headers
+                pace = Mock()
+                def brief(gse, target, timeout, before_request, **kwargs):
+                    self.assertIs(before_request, pace)
+                    return {'self': series, 'gsm': complete}[target]
+                with patch.object(geo, 'open_geo_metadata', return_value=response), \
+                     patch.object(geo, 'request_geo_text', side_effect=brief) as requests:
+                    actual_series, records = geo.fetch_series_and_samples('GSE7', pace)
+                self.assertEqual(actual_series, series)
+                self.assertEqual(set(records), {'GSM8', 'GSM9'})
+                self.assertEqual([c.args[1] for c in requests.call_args_list], ['self', 'gsm'])
+                pace.assert_called_once()
+
+    def test_review_refills_workers_and_returns_rows_in_selection_order(self):
+        included = ('GSE7', 'GSE8', 'GSE9')
+        retained = {gse: {'study': {'gse': gse, 'sample_count': 1, 'contain_cell_lines': False},
+                          'records': {gse.replace('GSE', 'GSM'): {'title': ['Colorectal biopsy']}}}
+                    for gse in included}
+        third_started = Event()
+        def annotate(study, samples):
+            if study['gse'] == 'GSE7':
+                self.assertTrue(third_started.wait(3), 'Free worker did not start the third study')
+            if study['gse'] == 'GSE9':
+                third_started.set()
+            return {'conditions': '["Baseline"]', 'n_of_conditions': 1}
+        classifier = Mock()
+        classifier.classify_study.side_effect = annotate
+        with patch.object(app, 'RELEVANCE_WORKERS', 2), patch.object(app.st, 'progress'), \
+             patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})):
+            preview = app.prepare_catalog_preview(included, retained, classifier)
+        self.assertEqual([row['gse'] for row in preview['studies']], list(included))
+        self.assertGreaterEqual(preview['timings']['elapsed'], preview['timings']['annotation'])
 
     def test_catalog_preview_annotates_included_studies_and_preserves_sample_memberships(self):
         candidates = ['GSE10', 'GSE11', 'GSE12', 'GSE13']

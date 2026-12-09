@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts' / 'api_script
 
 from llm_condition_classifier import (  # noqa: E402
     CATEGORY_FILE, LLMClassificationError, OpenAIConditionClassifier, format_study_classification,
-    prepare_payload, validate_result,
+    json_text, prepare_payload, serialize_study_input, validate_result,
 )
 
 
@@ -33,6 +33,25 @@ class ConditionCountTests(unittest.TestCase):
             ],
             'contrasts': [],
         }
+
+    def test_compact_inputs_round_trip_all_samples_and_evidence_for_both_classifiers(self):
+        import llm_crc_relevance as relevance
+        study = {'gse': 'GSE1', 'sample_count': 24}
+        samples = [{'gsm': f'GSM{i}', 'title': f'Sample {i}', 'source_name': 'Colorectal biopsy',
+                    'characteristics': ('Primary lesion' if i % 2 else 'Adjacent tissue') if i != 24 else '',
+                    'description': 'Paired “biopsy”\ncollected at surgery', 'library_strategy': 'RNA-Seq'}
+                   for i in range(1, 25)]
+        for payload in (prepare_payload(study, samples),
+                        relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])):
+            serialized, hint = serialize_study_input(payload)
+            self.assertTrue(hint)
+            wire = json.loads(serialized)
+            shared = wire.pop('sample_field_defaults')
+            self.assertIn('source_name', shared)
+            self.assertEqual(wire['samples'][-1]['characteristics'], '')
+            wire['samples'] = [{**shared, **row} for row in wire['samples']]
+            self.assertEqual(wire, payload)
+            self.assertLess(len(serialized) + len(hint), len(json_text(payload)))
 
     def title_evidence(self, index):
         sample = self.samples[index]

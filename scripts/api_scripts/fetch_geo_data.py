@@ -104,6 +104,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext
 from html.parser import HTMLParser
 from http.client import HTTPException
+from io import BytesIO
 from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -112,6 +113,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import xml.etree.ElementTree as ET
+import zlib
 
 APP_ROOT = Path(__file__).resolve().parents[2]
 GEO_URL = 'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi'
@@ -152,6 +154,8 @@ DEFAULT_COUNT_FILES = APP_ROOT / "input_data" / "GEO_count_files"
 DEFAULT_SAMPLE_OUTPUT = APP_ROOT / "geo_sample_metadata_by_gse.csv"
 ENTREZ_URL = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils'
 GSE = re.compile(r"GSE\d+")
+FAMILY_GZIP_LIMIT = 2 * 1024 * 1024
+FAMILY_TEXT_LIMIT = 12 * 1024 * 1024
 SERIES_SAMPLE = re.compile(r"^!Series_sample_id\s*=\s*(GSM\d+)\s*$", re.I | re.M)
 REANALYSIS = re.compile(r"^!Series_relation[ \t]*=[ \t]*Reanalysis of:", re.I | re.M)
 SAMPLE = re.compile(r"\^SAMPLE\s*=\s*(GSM\d+)", re.I)
@@ -830,6 +834,48 @@ def fetch_study(gse, pace, *, series=None):
     if usable.keys() != expected:
         raise ValueError(f"GEO returned metadata for {len(usable)} of {len(expected)} listed samples.")
     return usable, (title, design)
+
+
+def read_family_metadata(gse, pace):
+    """Read a bounded SOFT family and verify its samples against the Series list."""
+    prefix = gse[:-3] + 'nnn' if len(gse) > 6 else 'GSEnnn'
+    url = f'https://ftp.ncbi.nlm.nih.gov/geo/series/{prefix}/{gse}/soft/{gse}_family.soft.gz'
+    pace()
+    with open_geo_metadata(Request(url, headers={'User-Agent': USER_AGENT}), timeout=15) as response:
+        if int(response.headers.get('Content-Length') or 0) > FAMILY_GZIP_LIMIT:
+            raise ValueError('Large family archive')
+        compressed = response.read(FAMILY_GZIP_LIMIT + 1)
+    if len(compressed) > FAMILY_GZIP_LIMIT:
+        raise ValueError('Large family archive')
+    with gzip.GzipFile(fileobj=BytesIO(compressed)) as stream:
+        body = stream.read(FAMILY_TEXT_LIMIT + 1)
+    if len(body) > FAMILY_TEXT_LIMIT:
+        raise ValueError('Large family record')
+
+    text = body.decode('utf-8')
+    section = re.search(rf'^\^SERIES[ \t]*=[ \t]*{gse}[ \t]*\r?\n.*?(?=^\^|\Z)',
+                        text, re.M | re.S | re.I)
+    if not section:
+        raise ValueError('Missing requested Series')
+    series = section[0]
+    expected = {gsm.upper() for gsm in SERIES_SAMPLE.findall(series)}
+    records = parse_samples(text, expected)
+    if not expected or records.keys() != expected:
+        raise ValueError('Incomplete family sample metadata')
+    return series, records
+
+
+def fetch_series_and_samples(gse, pace):
+    """Prefer a small GEO family archive, falling back to the brief records."""
+    if not GSE.fullmatch(gse):
+        raise ValueError(f'Invalid GSE accession: {gse!r}')
+    try:
+        return read_family_metadata(gse, pace)
+    except (OSError, EOFError, HTTPException, ValueError, zlib.error):
+        pass  # The accession viewer also serves studies with no usable family archive.
+    series = fetch_geo_series(gse, before_request=pace)
+    records, _ = fetch_study(gse, pace, series=series)
+    return series, records
 
 
 def field_values(record, keys):

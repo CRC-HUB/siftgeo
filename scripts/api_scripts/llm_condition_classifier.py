@@ -157,6 +157,31 @@ def json_text(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+SAMPLE_DEFAULTS_HINT = ('\nFor each GSM, start with sample_field_defaults, then override with every field on its row, '
+                        'including empty strings. The resulting values are its exact GEO evidence.')
+
+
+def serialize_study_input(payload):
+    """Factor out identical GSM fields on the wire, keeping canonical evidence for validation and caching."""
+    full = json_text(payload)
+    samples = payload['samples']
+    if len(samples) < 2:
+        return full, ''
+    defaults = {}
+    for field in samples[0]:
+        if field != 'gsm':
+            value, count = Counter(row[field] for row in samples).most_common(1)[0]
+            if count > 1:
+                defaults[field] = value
+    if not defaults:
+        return full, ''
+    rows = [{key: value for key, value in row.items() if value != defaults.get(key)} for row in samples]
+    compact = json_text({**payload, 'sample_field_defaults': defaults, 'samples': rows})
+    if len(compact) + len(SAMPLE_DEFAULTS_HINT) >= len(full):
+        return full, ''
+    return compact, SAMPLE_DEFAULTS_HINT
+
+
 def payload_fingerprint(payload, model):
     return hashlib.sha256(json_text({'version': PROMPT_VERSION, 'instructions': INSTRUCTIONS,
                                      'schema': RESULT_SCHEMA, 'model': model, 'payload': payload}).encode('utf-8')).hexdigest()
@@ -508,7 +533,7 @@ class OpenAIConditionClassifier:
 
     def _classify_result(self, study, samples):
         payload = prepare_payload(study, samples)
-        serialized = json_text(payload)
+        serialized, input_hint = serialize_study_input(payload)
         if len(serialized) > self.max_input_chars:
             raise LLMClassificationError(f'{payload["gse"]}: full GSM metadata exceeds the configured LLM input limit; no records were truncated.')
         fingerprint = payload_fingerprint(payload, self.model)
@@ -521,7 +546,7 @@ class OpenAIConditionClassifier:
                 return validate_result(saved['classification'], payload), payload
             except (ValueError, KeyError, OSError) as exc:
                 raise LLMClassificationError(f'{payload["gse"]}: cached LLM classification failed validation.') from exc
-        body = {'model': self.model, 'instructions': INSTRUCTIONS, 'input': serialized,
+        body = {'model': self.model, 'instructions': INSTRUCTIONS + input_hint, 'input': serialized,
                 'store': False, 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_study_annotations', 'strict': True,
                                     'schema': RESULT_SCHEMA}}}
@@ -554,7 +579,8 @@ class OpenAIConditionClassifier:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
                  'response_id': response.get('id'), 'response_model': response.get('model'),
-                 'prompt_version': PROMPT_VERSION, 'usage': response.get('usage'), 'classification': result}
+                 'prompt_version': PROMPT_VERSION, 'usage': response.get('usage'), 'classification': result,
+                 'sample_input_format': 'field_defaults_v1' if input_hint else 'records'}
         with NamedTemporaryFile('w', encoding='utf-8', dir=self.cache_dir, suffix='.tmp', delete=False) as stream:
             staged = Path(stream.name)
             json.dump(saved, stream, ensure_ascii=False, indent=2)

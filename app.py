@@ -1,8 +1,9 @@
 """GEOsift: accession discovery with optional LLM-based CRC relevance screening."""
 
 import csv
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from http.client import HTTPException
 from io import StringIO
@@ -12,7 +13,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Event
-from time import time
+from time import perf_counter, time
 
 import pandas as pd
 import streamlit as st
@@ -95,8 +96,8 @@ DISCOVERY_RESULT_KEY = "discovery_result"
 DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
-RELEVANCE_WORKERS = 3
-SCREENING_RESULT_VERSION = 2
+RELEVANCE_WORKERS = 6
+SCREENING_RESULT_VERSION = 3
 RAW_COUNT_RESULT_VERSION = 5
 COUNT_CACHE_MAX_AGE = 24 * 60 * 60
 COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy", "title", "description")
@@ -222,9 +223,39 @@ def screen_raw_counts(gse, pace, *, series=None, records=None, review_preview=No
     return counts
 
 
+@contextmanager
+def measure_stage(timings, stage):
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        timings[stage] = perf_counter() - started
+
+
+def completed_studies(items, process, stop):
+    """Refill available worker slots without queuing the whole run."""
+    pending = iter(items)
+    active = {}
+    with ThreadPoolExecutor(max_workers=RELEVANCE_WORKERS) as pool:
+        try:
+            while True:
+                if not stop.is_set():
+                    for item in islice(pending, RELEVANCE_WORKERS - len(active)):
+                        active[pool.submit(process, item)] = item
+                if not active:
+                    break
+                finished, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    yield active.pop(future), future.result()
+        finally:
+            stop.set()
+
+
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=()):
     pace = geo.sample_request_pacer()
     stop = Event()
+    started = perf_counter()
+    study_timings = {gse: {} for gse in selected}
     criteria = {'check_raw_counts': True}
     if library_strategies:
         criteria['library_strategies'] = library_strategies
@@ -233,7 +264,8 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
         if stop.is_set():
             return None
         try:
-            study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
+            with measure_stage(study_timings[gse], 'metadata'):
+                study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
         except (OSError, HTTPException, ValueError, KeyError) as error:
             warning = None
             if isinstance(error, (OSError, HTTPException)):
@@ -243,20 +275,24 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
 
         if stop.is_set():
             return None
-        try:
-            decision = classifier.classify_relevance(study, samples, **criteria)
-        except relevance.CRCRelevanceValidationError as error:
-            return {'decision': 'unverified', 'reason': str(error)}, None, "Invalid study response. Marked unverified."
-        except (OSError, ValueError) as error:
-            stop.set()
-            return {'decision': 'unverified', 'reason': str(error)}, None, "CRC classification failed. Stopped starting new studies."
-
-        counts = screen_raw_counts(gse, pace, series=series, records=records,
-                                   review_preview=classifier.review_count_preview)
-        if counts['raw_counts'] == 'Not available' and decision['decision'] != 'exclude':
+        with measure_stage(study_timings[gse], 'counts'):
+            counts = screen_raw_counts(gse, pace, series=series, records=records,
+                                       review_preview=classifier.review_count_preview)
+        if counts['raw_counts'] != 'Available':
             reason = ('Count verification failed.' if counts['count_status'] == 'lookup_failed'
                       else 'No raw integer counts or RSEM expected counts were verified.')
-            decision = {**decision, 'decision': 'exclude', 'reason': reason}
+            return {'decision': 'exclude', 'reason': reason, **counts}, None, None
+        if stop.is_set():
+            return None
+        try:
+            with measure_stage(study_timings[gse], 'relevance'):
+                decision = classifier.classify_relevance(study, samples, **criteria)
+        except relevance.CRCRelevanceValidationError as error:
+            return {'decision': 'unverified', 'reason': str(error), **counts}, None, "Invalid study response. Marked unverified."
+        except (OSError, ValueError) as error:
+            stop.set()
+            return {'decision': 'unverified', 'reason': str(error), **counts}, None, "CRC classification failed. Stopped starting new studies."
+
         metadata = None
         if decision['decision'] in ('include', 'uncertain'):
             study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
@@ -264,40 +300,30 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
         return {**decision, **counts}, metadata, None
 
     progress = st.progress(0, text="Checking CRC relevance and count availability…")
-    pending = iter(selected)
-    active = {}
     completed = 0
-    with ThreadPoolExecutor(max_workers=RELEVANCE_WORKERS) as pool:
-        try:
-            while True:
-                if not stop.is_set():
-                    for gse in islice(pending, RELEVANCE_WORKERS - len(active)):
-                        active[pool.submit(screen_candidate, gse)] = gse
-                if not active:
-                    break
-
-                finished, _ = wait(active, return_when=FIRST_COMPLETED)
-                for future in finished:
-                    gse = active.pop(future)
-                    result = future.result()
-                    if result is None:
-                        continue
-                    decision, metadata, warning = result
-                    state['rows'][gse] = {'gse': gse, **decision}
-                    state.setdefault('manual_decisions', {}).pop(gse, None)
-                    previous = state['metadata'].pop(gse, None)
-                    if metadata is not None:
-                        state['metadata'][gse] = metadata
-                    if metadata != previous:
-                        state.pop('catalog_preview', None)
-                    st.session_state[RELEVANCE_RESULT_KEY] = state
-                    if warning:
-                        st.warning(f"{gse} · {warning}")
-                    completed += 1
-                    progress.progress(completed / len(selected), text=f"Screened {completed:,} of {len(selected):,} selected studies")
-        finally:
-            stop.set()
-    progress.empty()
+    try:
+        for gse, result in completed_studies(selected, screen_candidate, stop):
+            if result is None:
+                continue
+            decision, metadata, warning = result
+            state['rows'][gse] = {'gse': gse, **decision}
+            state.setdefault('manual_decisions', {}).pop(gse, None)
+            previous = state['metadata'].pop(gse, None)
+            if metadata is not None:
+                state['metadata'][gse] = metadata
+            if metadata != previous:
+                state.pop('catalog_preview', None)
+            st.session_state[RELEVANCE_RESULT_KEY] = state
+            if warning:
+                st.warning(f"{gse} · {warning}")
+            completed += 1
+            progress.progress(completed / len(selected), text=f"Screened {completed:,} of {len(selected):,} selected studies")
+    finally:
+        progress.empty()
+    totals = Counter()
+    for timings in study_timings.values():
+        totals.update(timings)
+    state['screen_timing'] = {'elapsed': perf_counter() - started, 'stages': totals, 'completed': completed}
 
 
 def screening_rationale(row):
@@ -390,6 +416,12 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             else:
                 screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies)
         if rows:
+            if timing := state.get('screen_timing'):
+                stages = timing['stages']
+                with st.expander("Screening time"):
+                    st.write(f"Last run screened {timing['completed']} studies in {timing['elapsed']:.1f} s.")
+                    st.caption(f"Time summed across parallel studies · GEO metadata {stages['metadata']:.1f} s · "
+                               f"Count verification {stages['counts']:.1f} s · CRC screening {stages['relevance']:.1f} s")
             render_uncertain_review(candidates, state)
             decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
             counts = st.columns(4)
@@ -408,7 +440,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 values['reason'] = screening_rationale(row)
                 if library_strategies:
                     check = row.get('strategy_check', {})
-                    values.update(library_strategy_match=check.get('status', 'unverified'),
+                    default_status = 'Not checked' if row.get('raw_counts') == 'Not available' else 'unverified'
+                    values.update(library_strategy_match=check.get('status', default_status),
                                   matching_gsm=check.get('gsm', ''))
                 values.update(raw_counts=row.get('raw_counts', 'Not checked'),
                               count_evidence=row.get('count_evidence', ''))
@@ -470,42 +503,45 @@ def render_relevance_screen(discovery, *, library_strategies=()):
 
 def prepare_catalog_preview(included, retained, classifier):
     """Build the proposed study and sample rows from the retained GEO records."""
+    started = perf_counter()
+    timings = {}
     records_by_study = {gse: retained[gse]['records'] for gse in included}
     included_samples = {gsm for records in records_by_study.values() for gsm in records}
-    saved, existing_samples = supabase_catalog.preview_inputs(included, included_samples)
+    with measure_stage(timings, 'catalog'):
+        saved, existing_samples = supabase_catalog.preview_inputs(included, included_samples)
     already_saved = saved.intersection(included)
     if already_saved:
         raise ValueError(f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again.")
 
-    studies = [dict(retained[gse]['study']) for gse in included]
     catalog_fields = [field for field in supabase_catalog.STUDY_FIELDS if field != 'comparisons' and field not in geo.RETIRED_STUDY_FIELDS]
     study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
 
-    def annotate(study):
+    def annotate(gse):
+        study = dict(retained[gse]['study'])
         sample_metadata = [
             {'gsm': gsm, **{field: geo.field_values(record, keys) for field, keys in geo.EXPORT_FIELDS.items()}}
-            for gsm, record in records_by_study[study['gse']].items()
+            for gsm, record in records_by_study[gse].items()
         ]
         study['contain_cell_lines'] = study['contain_cell_lines'] or any(map(geo.sample_has_cell_line, sample_metadata))
         study.update(classifier.classify_study(study, sample_metadata))
         return {field: study.get(field, '') for field in study_fields}
 
-    annotated_studies = []
+    by_gse = {}
     progress = st.progress(0, text="Preparing study annotations and sample rows…")
     try:
-        pending = iter(studies)
-        with ThreadPoolExecutor(max_workers=RELEVANCE_WORKERS) as pool:
-            while batch := list(islice(pending, RELEVANCE_WORKERS)):
-                for study in pool.map(annotate, batch):
-                    annotated_studies.append(study)
-                    completed = len(annotated_studies)
-                    progress.progress(completed / len(studies), text=f"Annotated {completed:,} of {len(studies):,} studies")
+        with measure_stage(timings, 'annotation'):
+            for gse, study in completed_studies(included, annotate, Event()):
+                by_gse[gse] = study
+                completed = len(by_gse)
+                progress.progress(completed / len(included), text=f"Annotated {completed:,} of {len(included):,} studies")
     finally:
         progress.empty()
 
     def requires_review(study):
         return study.get('condition_status') == 'review' or not study['conditions']
 
+    merge_started = perf_counter()
+    annotated_studies = [by_gse[gse] for gse in included]
     accepted = [study for study in annotated_studies if not requires_review(study)]
     reviews = [{'GEO accession': study['gse'], 'Status': 'review',
                 'Reason': study.get('condition_review_reason') or 'Experimental conditions could not be established for all samples.'}
@@ -519,8 +555,10 @@ def prepare_catalog_preview(included, retained, classifier):
     )
     samples = [{field: row.get(field, '') for field in sample_fields}
                for row in merged_samples if row['gsm'] in accepted_samples]
+    timings['tables'] = perf_counter() - merge_started
+    timings['elapsed'] = perf_counter() - started
     return {'accessions': included, 'studies': accepted, 'samples': samples, 'unresolved': unresolved,
-            'condition_reviews': reviews}
+            'condition_reviews': reviews, 'timings': timings}
 
 
 def render_catalog_preview(candidates, state):
@@ -544,6 +582,11 @@ def render_catalog_preview(candidates, state):
         preview = state.get('catalog_preview')
         if (preview and preview['accessions'] == included and 'unresolved' in preview
                 and all(set(geo.LLM_ANNOTATION_FIELDS) <= row.keys() for row in preview['studies'])):
+            if timing := preview.get('timings'):
+                with st.expander("Review preparation time"):
+                    st.write(f"Prepared in {timing['elapsed']:.1f} s.")
+                    st.caption(f"Catalog lookup {timing['catalog']:.1f} s · Annotation {timing['annotation']:.1f} s · "
+                               f"Table assembly {timing['tables']:.1f} s")
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"
