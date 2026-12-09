@@ -503,8 +503,9 @@ class SearchBuilderTests(unittest.TestCase):
                     'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': 'RSEM supplementary file',
                     'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI', 'GSE2006': 'NCBI',
                 })
-                self.assertIn('No raw integer counts or RSEM expected counts were verified.', table.loc['GSE2000', 'reason'])
-                self.assertIn('Count verification failed.', table.loc['GSE2004', 'reason'])
+                self.assertEqual(table.loc['GSE2000', 'reason'],
+                                 'Reason for exclusion: No raw integer counts or RSEM expected counts were verified.')
+                self.assertEqual(table.loc['GSE2004', 'reason'], 'Reason for exclusion: Count verification failed.')
                 self.assertEqual(set(state['metadata']), {'GSE2001', 'GSE2002', 'GSE2005', 'GSE2006'})
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
@@ -548,10 +549,12 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
             test.toggle(key='show_crc_screening_rationale').set_value(True).run()
             self.assertFalse(test.exception)
-            self.assertEqual(test.dataframe[1].value['reason'].tolist(), [f'Screened {gse}' for gse in candidates[:10]])
+            prefixes = {'include': 'Reason for inclusion', 'exclude': 'Reason for exclusion', 'uncertain': 'Reason for review'}
+            self.assertEqual(test.dataframe[1].value['reason'].tolist(),
+                             [f'{prefixes[outcomes[gse]]}: Screened {gse}' for gse in candidates[:10]])
             test.selectbox(key='crc_rationale_study').set_value(candidates[-1]).run()
             self.assertFalse(test.exception)
-            self.assertIn(f'Screened {candidates[-1]}', [block.value for block in test.text])
+            self.assertIn(f'Reason for inclusion: Screened {candidates[-1]}', [block.value for block in test.text])
             self.assertEqual(test.dataframe[2].value.iloc[0].to_dict(), {
                 'Accession': candidates[-1], 'GEO field': 'overall design',
                 'Excerpt': f'Design for {candidates[-1]}',
@@ -871,6 +874,9 @@ class SearchBuilderTests(unittest.TestCase):
                     'GSE1003': 'unverified', 'GSE1004': 'exclude', 'GSE1005': 'exclude',
                 })
                 self.assertEqual(list(state['metadata']), ['GSE1000'])
+                self.assertEqual(state['rows']['GSE1001']['reason'], 'No sample reports a selected library strategy.')
+                self.assertEqual(state['rows']['GSE1002']['reason'], 'Selected library strategy could not be confirmed.')
+                self.assertEqual(state['rows']['GSE1004']['reason'], 'A different disease was profiled.')
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table.loc['GSE1000', 'matching_gsm'], 'GSM1')
                 self.assertEqual(table.loc['GSE1004', 'library_strategy_match'], 'matched')

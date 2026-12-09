@@ -256,7 +256,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
         if counts['raw_counts'] == 'Not available' and decision['decision'] != 'exclude':
             reason = ('Count verification failed.' if counts['count_status'] == 'lookup_failed'
                       else 'No raw integer counts or RSEM expected counts were verified.')
-            decision = {**decision, 'decision': 'exclude', 'reason': f"{reason} {decision['reason']}"}
+            decision = {**decision, 'decision': 'exclude', 'reason': reason}
         metadata = None
         if decision['decision'] == 'include':
             study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
@@ -299,6 +299,14 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
     progress.empty()
 
 
+def screening_rationale(row):
+    """Show the decisive reason, with supporting GEO evidence kept separate."""
+    prefix = {'include': 'Reason for inclusion', 'exclude': 'Reason for exclusion',
+              'uncertain': 'Reason for review', 'unverified': 'Reason unverified'}[row['decision']]
+    reason = row['reason'].strip()
+    return f'{prefix}: {reason}'
+
+
 def render_relevance_screen(discovery, *, library_strategies=()):
     """An explicit, separately billable step; never publish to curated CSVs."""
     candidates = discovery['candidates']
@@ -322,7 +330,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
                                 value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
         show_rationale = st.toggle("Show screening rationale", key="show_crc_screening_rationale",
-                                   help="Show the decision summary and supporting GEO evidence.")
+                                   help="Show the short reason for each decision and supporting GEO evidence.")
         pending = [gse for gse in candidates if gse not in rows]
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
         label = ("Check CRC, library strategy, and raw counts (LLM)" if library_strategies
@@ -349,7 +357,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             review_fields = [*fields, 'reason']
             table = []
             for row in decisions:
-                values = {key: row[key] for key in ('gse', 'decision', 'reason')}
+                values = {key: row[key] for key in ('gse', 'decision')}
+                values['reason'] = screening_rationale(row)
                 if library_strategies:
                     check = row.get('strategy_check', {})
                     values.update(library_strategy_match=check.get('status', 'unverified'),
@@ -379,7 +388,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 with st.expander("Study rationale and GEO evidence"):
                     gse = st.selectbox("Study", [row['gse'] for row in decisions], key="crc_rationale_study")
                     row = rows[gse]
-                    st.text(row['reason'])
+                    st.text(screening_rationale(row))
                     evidence = row.get('evidence', [])
                     if evidence:
                         st.dataframe([

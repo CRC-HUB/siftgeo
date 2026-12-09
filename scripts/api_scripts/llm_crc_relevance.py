@@ -29,7 +29,7 @@ whole numbers supports raw counts if the headers and any GEO notes give no indic
 estimation. GEO does not have to label those counts as raw. Use the supplied sample labels when present.
 Exclude normalized values, annotation columns, and differential statistics.
 When the evidence is insufficient or the table lacks the requested count units, return an empty count_columns list."""
-PROMPT_VERSION = 'geo-crc-relevance-v5'
+PROMPT_VERSION = 'geo-crc-relevance-v6'
 STUDY_FIELDS = ('title', 'summary', 'overall_design')
 SAMPLE_FIELDS = ('title', 'characteristics', 'source_name')
 STATUS = {'type': 'string', 'enum': ['present', 'absent', 'unclear']}
@@ -64,7 +64,7 @@ Evaluate every profiled sample using the supplied Series and GSM metadata. Ignor
 Include actual colorectal, colon or rectal cancer samples, CRC-derived metastases, CRC-derived cell models and organoids, and appropriate controls. Include healthy or normal colorectal tissue, epithelial cells and nonmalignant colorectal organoids, including standalone healthy/reference studies without a tumor cohort.
 Include colorectal polyps, colorectal adenomas (including tubular adenomas), and FAP-associated colorectal tissues, epithelial cells and organoids, whether or not invasive CRC is present. FAP is a CRC-relevant inherited predisposition. A standalone colorectal polyp, adenoma or FAP study is eligible; comparison of healthy and FAP-derived colon organoids is eligible. Do not exclude these studies solely because polyps, adenomas or FAP are described as nonmalignant or as disease states. Use colorectal_polyp_or_fap_samples_present to identify these eligible samples and do not count these conditions as separate disqualifying non-CRC diseases. Do not infer eligibility for specimens of unrelated anatomical origin merely from a CRC-associated diagnosis.
 Exclude the entire GSE if even one profiled sample represents a non-CRC cancer or any other disease outside the eligible colorectal categories, even when the other samples are eligible. A single sample is sufficient to set other_cancer_cohorts_present or other_disease_cohorts_present to present. The study need not define a separate group. This includes a colitis-only sample in a CRC progression study or a sample from a different primary cancer. Colitis-associated CRC and CRC-derived metastases are CRC. A comorbidity listed in a patient's history does not disqualify a sample collected to profile CRC. If the actual disease represented by a profiled sample is unclear, use uncertain.
-Use present, absent or unclear for all five status fields. Include requires a complete sample roster, at least one eligible sample category present (CRC, healthy colorectal, or colorectal polyp/adenoma/FAP), and both other-disease fields absent. Exclude when evidence confirms at least one disqualifying sample or establishes that all three eligible sample categories are absent. Otherwise use uncertain. Give a concise reason. Cite actual supplied GSM accessions and metadata fields, or use an empty gsm for a Series field. Use crc_cohort, healthy_colorectal_cohort, colorectal_polyp_or_fap_cohort, other_cancer, other_disease, no_crc_cohort (no eligible colorectal cohort), or uncertainty as applicable. Do not invent references. Python retains original metadata for cited fields. Return only the structured result.'''
+Use present, absent or unclear for all five status fields. Include requires a complete sample list, at least one eligible sample category present (CRC, healthy colorectal, or colorectal polyp/adenoma/FAP), and both other-disease fields absent. Exclude when evidence confirms at least one disqualifying sample or establishes that all three eligible sample categories are absent. Otherwise use uncertain. The reason must be a short, decision-specific sentence (aim for no more than 20 words), not a study description. For exclude, state only the failed eligibility criterion, naming the disqualifying cancer or disease when known. For uncertain, identify only the unresolved or conflicting evidence. For include, briefly identify the eligible sample category. Do not list sample totals, summarize the experiment, repeat evidence that supports a different decision, or describe criteria that passed. Use plain language such as sample list, not roster. Do not add a Reason for... prefix; the interface supplies it. Cite actual supplied GSM accessions and metadata fields, or use an empty gsm for a Series field. Use crc_cohort, healthy_colorectal_cohort, colorectal_polyp_or_fap_cohort, other_cancer, other_disease, no_crc_cohort (no eligible colorectal cohort), or uncertainty as applicable. Do not invent references. Python retains original metadata for cited fields. Return only the structured result.'''
 
 
 STRATEGY_PROMPT_VERSION = f'{PROMPT_VERSION}-strategy-v1'
@@ -174,12 +174,15 @@ def apply_strategy_check(result):
     check = result.get('strategy_check')
     if check is None or check['status'] == 'matched':
         return result
+    if result['decision'] == 'exclude':
+        return result  # The existing CRC exclusion is already sufficient.
     if check['status'] == 'mismatch':
-        decision, reason = 'exclude', 'No GSM reports a selected library strategy.'
+        decision, reason = 'exclude', 'No sample reports a selected library strategy.'
     else:
-        decision = 'exclude' if result['decision'] == 'exclude' else 'uncertain'
-        reason = 'The selected library strategy could not be confirmed from GSM metadata.'
-    return {**result, 'decision': decision, 'reason': f"{reason} {result['reason']}"}
+        if result['decision'] == 'uncertain':
+            return result
+        decision, reason = 'uncertain', 'Selected library strategy could not be confirmed.'
+    return {**result, 'decision': decision, 'reason': reason}
 
 
 def validate_result(result, payload):
@@ -291,7 +294,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                       'healthy_colorectal_samples_present': 'unclear',
                       POLYP_FIELD: 'unclear',
                       'other_disease_cohorts_present': 'unclear', 'other_cancer_cohorts_present': 'unclear',
-                      'reason': f"Incomplete GSM roster ({len(payload['samples'])}/{payload['expected_sample_count'] or 'unknown'}); manual review required.",
+                      'reason': f"Incomplete sample list ({len(payload['samples'])}/{payload['expected_sample_count'] or 'unknown'}).",
                       'evidence': []}
             if library_strategies:
                 result['strategy_check'] = {'status': 'uncertain', 'gsm': ''}
