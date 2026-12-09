@@ -34,6 +34,8 @@ import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
 import supp_file_checker  # noqa: E402
 import landing  # noqa: E402
+from search_progress import SearchProgress  # noqa: E402
+import how_it_works  # noqa: E402
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
     GEO_LIBRARY_SOURCES,
@@ -134,13 +136,21 @@ def study_library_match(records, filters):
     return 'unverified' if missing else 'matched'
 
 
-def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), library_strategies=()):
+def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), library_strategies=(), on_progress=None):
     """Collect unique, unsaved GEO studies that satisfy the active sample filters."""
+    seen = set()
+    excluded = []
+    candidates = []
+    checked = 0
+
+    def report(stage):
+        if on_progress is not None:
+            on_progress(stage, seen=len(seen), saved=len(excluded), checked=checked, matched=len(candidates))
+
+    report('catalog')
     saved = supabase_catalog.saved_studies()
     if any(not geo.GSE.fullmatch(value) for value in saved):
         raise ValueError("The existing catalog contains an invalid GSE accession.")
-    seen = set()
-    excluded = []
 
     def unsaved_accessions():
         for accession in geo.search_accessions(query):
@@ -149,6 +159,7 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
             seen.add(accession)
             if accession in saved:
                 excluded.append(accession)
+                report('geo')
             else:
                 yield accession
 
@@ -156,6 +167,7 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
     filters = {field: {library_value(value) for value in values} for field, values in
                (('library_source', library_sources), ('library_strategy', library_strategies)) if values}
     skipped = Counter()
+    report('geo')
     if filters:
         pace = geo.sample_request_pacer()
 
@@ -170,16 +182,25 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
                 return 'unverified'  # GEO could not provide the complete sample list.
             return study_library_match(records, filters)
 
-        candidates = []
         with ThreadPoolExecutor(max_workers=RELEVANCE_WORKERS) as pool:
-            while batch := list(islice(pending, min(RELEVANCE_WORKERS, limit - len(candidates)))):
+            while len(candidates) < limit:
+                report('geo')
+                batch = list(islice(pending, min(RELEVANCE_WORKERS, limit - len(candidates))))
+                if not batch:
+                    break
+                report('libraries')
                 for gse, status in zip(batch, pool.map(check, batch)):
+                    checked += 1
                     if status == 'matched':
                         candidates.append(gse)
                     else:
                         skipped[status] += 1
+                    report('libraries')
     else:
-        candidates = list(islice(pending, limit))
+        for accession in islice(pending, limit):
+            candidates.append(accession)
+            report('geo')
+    report('results')
     return {"query": query, "limit": limit, "excluded": excluded, "candidates": candidates,
             "library_sources": library_sources, "library_strategies": library_strategies, "library_skipped": skipped}
 
@@ -808,17 +829,44 @@ def render():
     )
     st.html(APP_ROOT / "app.css")
 
+    search_page = st.Page(render_workspace, title="Search", default=True)
+    guide_page = st.Page(lambda: how_it_works.render(search_page), title="How it works", url_path="how-it-works")
+    page = st.navigation([search_page, guide_page], position="hidden")
     with st.container(key="sift_discovery"):
-        st.html(landing.MASTHEAD)
-        with st.container(key="sift_workspace"):
-            with st.container(key="sift_query"):
-                st.html(landing.SEARCH_INTRO)
-                search = render_search_form()
-            if search is not None:
-                with st.container(key="sift_results"):
-                    render_search_results(*search)
-            with st.container(key="sift_guide"):
-                landing.render_guide()
+        with st.container(horizontal=True, vertical_alignment="center",
+                          horizontal_alignment="distribute", key="sift_header"):
+            st.html(landing.WORDMARK, width="content")
+            with st.container(horizontal=True, width="content", vertical_alignment="center", key="sift_links"):
+                st.page_link(search_page)
+                st.page_link(guide_page)
+                st.html(landing.ATLAS_LINK, width="content")
+        if page.url_path == guide_page.url_path:
+            st.session_state["visited_workflow_guide"] = True
+        page.run()
+
+
+def render_workspace():
+    # Streamlit removes page-specific widgets when navigating. Keep the editable
+    # settings so opening the guide mid-review preserves the researcher's work.
+    if st.session_state.pop("visited_workflow_guide", False):
+        for key, value in st.session_state.get("saved_workspace_inputs", {}).items():
+            if key not in st.session_state:
+                st.session_state[key] = value
+    with st.container(key="sift_workspace"):
+        with st.container(key="sift_query"):
+            st.html(landing.SEARCH_INTRO)
+            search = render_search_form()
+        if search is not None:
+            with st.container(key="sift_results"):
+                render_search_results(*search)
+        with st.container(key="sift_guide"):
+            landing.render_guide()
+    review_controls = {RELEVANCE_LIMIT_KEY, "show_crc_screening_rationale", "crc_manual_review_study",
+                       "crc_rationale_study"}
+    st.session_state["saved_workspace_inputs"] = {
+        key: value for key, value in st.session_state.items()
+        if key.startswith("search_") or key in review_controls
+    }
 
 
 def render_search_form():
@@ -955,22 +1003,23 @@ def render_search_form():
         return
     library_sources = tuple(sorted(sources))
     library_strategies = tuple(sorted(strategies))
-    return query, limit, library_sources, library_strategies, run_search
+    progress = SearchProgress(with_library_filters=bool(library_sources or library_strategies)) if run_search else None
+    return query, limit, library_sources, library_strategies, progress
 
 
-def render_search_results(query, limit, library_sources, library_strategies, run_search):
+def render_search_results(query, limit, library_sources, library_strategies, progress):
     search_parameters = (query, limit, library_sources, library_strategies)
-    if run_search:
+    if progress is not None:
         st.session_state.pop(DISCOVERY_RESULT_KEY, None)
         st.session_state.pop(DISCOVERY_ERROR_KEY, None)
         clear_relevance_state()
-        with st.spinner("Searching GEO and checking sample metadata" if library_sources or library_strategies
-                        else "Searching GEO for new accessions", show_time=True):
-            try:
-                st.session_state[DISCOVERY_RESULT_KEY] = discover_candidates(
-                    query, limit=limit, library_sources=library_sources, library_strategies=library_strategies)
-            except (OSError, HTTPException, ValueError, KeyError, TypeError, csv.Error) as error:
-                st.session_state[DISCOVERY_ERROR_KEY] = (search_parameters, str(error))
+        try:
+            st.session_state[DISCOVERY_RESULT_KEY] = discover_candidates(
+                query, limit=limit, library_sources=library_sources, library_strategies=library_strategies,
+                on_progress=progress.update)
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, csv.Error) as error:
+            progress.stop()
+            st.session_state[DISCOVERY_ERROR_KEY] = (search_parameters, str(error))
 
     error = st.session_state.get(DISCOVERY_ERROR_KEY)
     if error and error[0] == search_parameters:

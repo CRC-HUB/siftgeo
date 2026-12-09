@@ -5,15 +5,16 @@ import streamlit as st
 import supabase_catalog
 
 
-MASTHEAD = """
-<header class="sift-masthead">
+WORDMARK = """
   <div class="sift-brand"><span class="sift-mark" aria-hidden="true"></span>
     <strong>SiftGeo</strong><span class="sift-affiliation">Part of CRC-HUB</span>
   </div>
-  <a href="https://crc-study-atlas.onrender.com/" target="_blank" rel="noopener noreferrer">
+"""
+
+ATLAS_LINK = """
+  <a class="sift-atlas-link" href="https://crc-study-atlas.onrender.com/" target="_blank" rel="noopener noreferrer">
     Open CRC Atlas <span aria-hidden="true">↗</span>
   </a>
-</header>
 """
 
 SEARCH_INTRO = """
