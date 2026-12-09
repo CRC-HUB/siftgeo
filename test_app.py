@@ -102,7 +102,7 @@ class SearchBuilderTests(unittest.TestCase):
             test.number_input(key="search_limit").set_value(25).run()
             self.assertFalse(test.exception)
             self.assertEqual({metric.label: metric.value for metric in test.metric}, {
-                "Phrases": "2", "Sources": "2", "Strategies": "5",
+                "Phrases": "2", "Sources": "2", "Strategies": "4",
             })
             query, export = [block.value for block in test.get("code")]
             self.assertIn('"colorectal cancer" OR "tumor transcriptome"', query)
@@ -110,9 +110,9 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertNotIn("[Library Source]", query)
             draft = yaml.safe_load(export)
             self.assertEqual(query, geo.build_search_query(geo.validate_search_config(draft)))
-            self.assertEqual(draft["library_strategy"], ["Conventional RNA-seq", "Single-cell and single-nucleus",
+            self.assertEqual(draft["library_strategy"], ["Single-cell and single-nucleus",
                                                         "RNA-Seq", "Spatial Transcriptomics"])
-            self.assertEqual(len(geo.validate_search_config(draft)["library_strategy"]), 5)
+            self.assertEqual(len(geo.validate_search_config(draft)["library_strategy"]), 4)
             self.assertIn("# GEOsift maximum new studies: 25", export)
             self.assertFalse(test.button(key="run_search").disabled)
             test.button(key="reset_search").click().run()
@@ -199,6 +199,46 @@ class SearchBuilderTests(unittest.TestCase):
             result = app.discover_candidates("query", limit=1)
         self.assertEqual(result["candidates"], ["GSE10"])
         self.assertEqual(result["excluded"], ["GSE9"])
+
+    def test_run_search_enforces_sample_fields_before_returning_any_accessions(self):
+        sources = {
+            'GSE701': [('transcriptomic single cell', 'RNA-Seq')],
+            'GSE702': [('Transcriptomic', 'RNA-Seq'), ('Transcriptomic single cell', 'RNA-Seq')],
+            'GSE703': [('Transcriptomic', 'scRNA-seq')],
+            'GSE704': [('', 'RNA-Seq')],
+            'GSE705': [('TRANSCRIPTOMIC', 'RNA-Seq'), ('transcriptomic', 'RNA-Seq')],
+            'GSE706': [('Transcriptomic', 'RNA-Seq')],
+        }
+        def family(gse, pace):
+            return '', {f'GSM{i}': {'library_source': [source], 'library_strategy': [strategy]}
+                        for i, (source, strategy) in enumerate(sources[gse], 1)}
+
+        with (
+            patch.object(geo, 'fetch_series_and_samples', side_effect=family) as read,
+            patch.object(geo, 'search_accessions', side_effect=lambda query: iter(['GSE700', 'GSE701', *sources])),
+            patch.object(app.supabase_catalog, 'saved_studies', return_value={'GSE700'}),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', side_effect=AssertionError('Unexpected LLM')),
+            patch.object(geo, 'make_condition_classifier', side_effect=AssertionError('Unexpected annotation')),
+        ):
+            test = self.make_app()
+            test.multiselect(key='search_library_source').set_value(['TRANSCRIPTOMIC']).run()
+            test.multiselect(key=app.STRATEGY_KEYS[0]).set_value(['Transcriptomics']).run()
+            test.multiselect(key=app.STRATEGY_KEYS[1]).set_value(['Conventional RNA-seq']).run()
+            test.multiselect(key=app.STRATEGY_KEYS[2]).set_value(['RNA-Seq']).run()
+            test.number_input(key='search_limit').set_value(2).run()
+            test.button(key='run_search').click().run()
+            self.assertFalse(test.error)
+            self.assertFalse(test.exception)
+            result = test.session_state[app.DISCOVERY_RESULT_KEY]
+            self.assertEqual(result['candidates'], ['GSE705', 'GSE706'])
+            self.assertEqual(result['excluded'], ['GSE700'])
+            self.assertEqual(result['library_skipped'], {'mismatch': 3, 'unverified': 1})
+            self.assertCountEqual([c.args[0] for c in read.call_args_list], sources)
+            self.count_checker.assert_not_called()
+            test.multiselect(key='search_library_source').set_value(['TRANSCRIPTOMIC SINGLE CELL']).run()
+            self.assertFalse(test.dataframe)
+            test.button(key='run_search').click().run()
+            self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], ['GSE701'])
 
     def test_hosted_review_uses_saved_sample_metadata_and_memberships(self):
         existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, "")
@@ -869,7 +909,7 @@ class SearchBuilderTests(unittest.TestCase):
 
     def test_crc_screening_requires_the_selected_library_strategy(self):
         strategies = {
-            'GSE1000': {'GSM1': 'rna seq', 'GSM9': 'ATAC-seq'},
+            'GSE1000': {'GSM1': 'rna seq', 'GSM9': 'RNA-Seq'},
             'GSE1001': {'GSM2': 'ATAC-seq'},
             'GSE1002': {'GSM3': 'not reported'},
             'GSE1003': {'GSM4': 'RNA-Seq'},
@@ -932,45 +972,47 @@ class SearchBuilderTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
             with (
-                patch.object(geo, 'search_accessions', return_value=iter(strategies)) as search,
-                patch.object(geo, 'fetch_series_and_samples', side_effect=fetch_series_and_samples),
+                patch.object(geo, 'search_accessions', side_effect=lambda query: iter(strategies)) as search,
+                patch.object(geo, 'fetch_series_and_samples', side_effect=fetch_series_and_samples) as fetch,
                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
             ):
                 test = self.make_app()
                 test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
                 test.button(key='run_search').click().run()
                 transport.assert_not_called()
+                self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'],
+                                 ['GSE1000', 'GSE1003', 'GSE1004', 'GSE1005'])
+                self.assertEqual(fetch.call_count, 6)
                 test.button(key='check_crc_relevance').click().run()
                 self.assertFalse(test.exception)
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual({gse: row['decision'] for gse, row in state['rows'].items()}, {
-                    'GSE1000': 'include', 'GSE1001': 'exclude', 'GSE1002': 'uncertain',
+                    'GSE1000': 'include',
                     'GSE1003': 'unverified', 'GSE1004': 'exclude', 'GSE1005': 'exclude',
                 })
-                self.assertEqual(set(state['metadata']), {'GSE1000', 'GSE1002'})
-                self.assertEqual(state['rows']['GSE1001']['reason'], 'No sample reports a selected library strategy.')
-                self.assertEqual(state['rows']['GSE1002']['reason'], 'Selected library strategy could not be confirmed.')
+                self.assertEqual(set(state['metadata']), {'GSE1000'})
+                self.assertEqual(fetch.call_count, 6)
                 self.assertEqual(state['rows']['GSE1004']['reason'], 'A different disease was profiled.')
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table.loc['GSE1000', 'matching_gsm'], 'GSM1')
                 self.assertEqual(table.loc['GSE1004', 'library_strategy_match'], 'matched')
                 self.assertEqual(table.loc['GSE1005', 'library_strategy_match'], 'matched')
-                self.assertEqual(transport.call_count, 6)
+                self.assertEqual(transport.call_count, 4)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['DNA methylation']).run()
-                self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
                 self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
-                test.number_input(key=app.RELEVANCE_LIMIT_KEY).set_value(1).run()
-                test.button(key='check_crc_relevance').click().run()
-                state = test.session_state[app.RELEVANCE_RESULT_KEY]
-                self.assertEqual(state['rows']['GSE1000']['decision'], 'exclude')
-                self.assertEqual(transport.call_count, 7)
+                self.assertFalse(test.dataframe)
+                test.button(key='run_search').click().run()
+                self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], [])
+                self.assertEqual(transport.call_count, 4)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+                test.button(key='run_search').click().run()
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
-                self.assertEqual(transport.call_count, 7)
-                search.assert_called_once()
+                # The invalid response for GSE1003 was never cached.
+                self.assertEqual(transport.call_count, 5)
+                self.assertEqual(search.call_count, 3)
 
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
         classifier = Mock()
@@ -1170,14 +1212,13 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertFalse(test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).value)
         self.assertEqual(test.multiselect(key="search_library_source").value, app.widget_defaults()["search_library_source"])
 
-    def test_recommendations_preserve_existing_selections_and_full_group_meaning(self):
+    def test_exact_strategy_narrows_its_parent_and_is_retained_across_source_changes(self):
         test = self.make_app()
         test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC SINGLE CELL"]).run()
         test.multiselect(key=app.STRATEGY_KEYS[0]).set_value(["Transcriptomics"]).run()
         test.multiselect(key=app.STRATEGY_KEYS[2]).set_value(["scRNA-seq"]).run()
         initial = yaml.safe_load(test.get("code")[1].value)
-        self.assertEqual(initial["library_strategy"], ["Transcriptomics", "scRNA-seq"])
-        self.assertEqual(len(geo.validate_search_config(initial)["library_strategy"]), 13)
+        self.assertEqual(initial["library_strategy"], ["scRNA-seq"])
         test.multiselect(key="search_library_source").set_value(["GENOMIC"]).run()
         self.assertFalse(test.exception)
         self.assertEqual(test.multiselect(key=app.STRATEGY_KEYS[2]).value, ["scRNA-seq"])

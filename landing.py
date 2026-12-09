@@ -20,8 +20,8 @@ DISCOVERY_OVERVIEW = """
       <p class="sift-feature-label">NCBI Entrez API</p>
       <h2 id="sift-geo-heading">Find new studies in GEO</h2>
       <p>SiftGeo uses the NCBI Entrez API to search GEO by term, organism, and experiment
-        type. Results list matching GEO Series accessions (GSE IDs) after SiftGeo removes
-        entries already in CRC Atlas.</p>
+        type. When library filters are selected, SiftGeo checks each sample’s reported source
+        and strategy before listing matching studies that are new to CRC Atlas.</p>
       <a class="sift-feature-link" href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html"
         target="_blank" rel="noopener noreferrer">NCBI GEO API documentation <span aria-hidden="true">↗</span></a>
     </div>

@@ -340,9 +340,15 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
 def fetch_candidate_metadata(gse, pace):
     """Fetch the Series and its entire GSM roster; retain records for later stages."""
     import fetch_geo_data as geo
+    series, records = geo.fetch_series_and_samples(gse, pace)
+    study, samples = candidate_study_and_samples(gse, series, records)
+    return study, samples, series, records
+
+
+def candidate_study_and_samples(gse, series, records):
+    import fetch_geo_data as geo
     from supp_file_checker import reported_raw_count_files
 
-    series, records = geo.fetch_series_and_samples(gse, pace)
     study = geo.study_row(gse, series, use_summary=False)
     if not study['geo_species']:
         species = (organism for record in records.values() for organism in
@@ -353,4 +359,4 @@ def fetch_candidate_metadata(gse, pace):
     fields = (*SAMPLE_FIELDS, 'library_strategy')
     samples = [{'gsm': gsm, **{field: geo.field_values(record, geo.EXPORT_FIELDS[field])
                               for field in fields}} for gsm, record in records.items()]
-    return study, samples, series, records
+    return study, samples

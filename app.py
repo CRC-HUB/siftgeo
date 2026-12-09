@@ -10,10 +10,12 @@ from io import StringIO
 from itertools import islice
 import json
 from pathlib import Path
+import re
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Event
 from time import perf_counter, time
+from urllib.error import HTTPError
 
 import pandas as pd
 import streamlit as st
@@ -108,25 +110,78 @@ RAW_COUNT_SOURCES = {
 }
 
 
-def discover_candidates(query, *, limit=DEFAULT_LIMIT):
-    """Collect up to the requested number of unique, unsaved GSE accessions."""
+@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
+def discovery_geo_records(gse, _pace):
+    """Reuse recent public GEO metadata between discovery and CRC screening."""
+    return geo.fetch_series_and_samples(gse, _pace)
+
+
+def library_value(value):
+    return re.sub(r'[\s_-]+', ' ', value.casefold()).strip()
+
+
+def study_library_match(records, filters):
+    """Every GSM must report an allowed value for every selected field."""
+    missing = not records
+    for record in records.values():
+        for field, allowed in filters.items():
+            values = {library_value(value) for value in geo.field_values(record, geo.EXPORT_FIELDS[field]).splitlines()}
+            reported = values - geo.MISSING_MATERIAL - {'not reported'}
+            if reported - allowed:
+                return 'mismatch'
+            if not reported or reported != values:
+                missing = True
+    return 'unverified' if missing else 'matched'
+
+
+def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), library_strategies=()):
+    """Collect unique, unsaved GEO studies that satisfy the active sample filters."""
     saved = supabase_catalog.saved_studies()
     if any(not geo.GSE.fullmatch(value) for value in saved):
         raise ValueError("The existing catalog contains an invalid GSE accession.")
     seen = set()
     excluded = []
-    candidates = []
-    for accession in geo.search_accessions(query):
-        if accession in seen:
-            continue
-        seen.add(accession)
-        if accession in saved:
-            excluded.append(accession)
-            continue
-        candidates.append(accession)
-        if len(candidates) == limit:
-            break
-    return {"query": query, "limit": limit, "excluded": excluded, "candidates": candidates}
+
+    def unsaved_accessions():
+        for accession in geo.search_accessions(query):
+            if accession in seen:
+                continue
+            seen.add(accession)
+            if accession in saved:
+                excluded.append(accession)
+            else:
+                yield accession
+
+    pending = unsaved_accessions()
+    filters = {field: {library_value(value) for value in values} for field, values in
+               (('library_source', library_sources), ('library_strategy', library_strategies)) if values}
+    skipped = Counter()
+    if filters:
+        pace = geo.sample_request_pacer()
+
+        def check(gse):
+            try:
+                _, records = discovery_geo_records(gse, pace)
+            except HTTPError as error:
+                if error.code in (404, 410):
+                    return 'unverified'
+                raise
+            except ValueError:
+                return 'unverified'  # GEO could not provide the complete sample list.
+            return study_library_match(records, filters)
+
+        candidates = []
+        with ThreadPoolExecutor(max_workers=RELEVANCE_WORKERS) as pool:
+            while batch := list(islice(pending, min(RELEVANCE_WORKERS, limit - len(candidates)))):
+                for gse, status in zip(batch, pool.map(check, batch)):
+                    if status == 'matched':
+                        candidates.append(gse)
+                    else:
+                        skipped[status] += 1
+    else:
+        candidates = list(islice(pending, limit))
+    return {"query": query, "limit": limit, "excluded": excluded, "candidates": candidates,
+            "library_sources": library_sources, "library_strategies": library_strategies, "library_skipped": skipped}
 
 
 def render_discovery_results(result):
@@ -135,6 +190,9 @@ def render_discovery_results(result):
         found, skipped = st.columns(2)
         found.metric("New studies found", f"{len(result['candidates']):,}")
         skipped.metric("Saved studies skipped", f"{len(result['excluded']):,}")
+        if filtered := result.get('library_skipped'):
+            st.caption(f"Library filters skipped {filtered['mismatch']:,} studies with nonmatching values "
+                       f"and {filtered['unverified']:,} with incomplete sample metadata.")
         if result["candidates"]:
             st.caption(f"{len(result['candidates']):,} of {result['limit']:,} requested")
             st.dataframe({"gse": result["candidates"]}, hide_index=True, width="stretch", height="auto")
@@ -251,7 +309,7 @@ def completed_studies(items, process, stop):
             stop.set()
 
 
-def screen_relevance_candidates(selected, classifier, state, *, library_strategies=()):
+def screen_relevance_candidates(selected, classifier, state, *, library_strategies=(), library_sources=()):
     pace = geo.sample_request_pacer()
     stop = Event()
     started = perf_counter()
@@ -265,7 +323,11 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             return None
         try:
             with measure_stage(study_timings[gse], 'metadata'):
-                study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
+                if library_sources or library_strategies:
+                    series, records = discovery_geo_records(gse, pace)
+                    study, samples = relevance.candidate_study_and_samples(gse, series, records)
+                else:
+                    study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
         except (OSError, HTTPException, ValueError, KeyError) as error:
             warning = None
             if isinstance(error, (OSError, HTTPException)):
@@ -416,7 +478,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 st.error(f"CRC screening could not start: {error}")
             else:
                 with st.spinner("Screening studies", show_time=True):
-                    screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies)
+                    screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies,
+                                                library_sources=discovery.get('library_sources', ()))
         if rows:
             if timing := state.get('screen_timing'):
                 stages = timing['stages']
@@ -694,7 +757,13 @@ def widget_defaults(config_path=DEFAULT_SEARCH_CONFIG):
 def draft_configuration(values):
     """Build a YAML-compatible draft and validate it with the discovery script."""
     terms = list(dict.fromkeys(term.strip() for term in values["search_terms"] if term.strip()))
-    selectors = list(dict.fromkeys(value for key in STRATEGY_KEYS for value in values[key]))
+    categories, groups, exact = (values[key] for key in STRATEGY_KEYS)
+    selected_exact = set(exact)
+    narrowed_groups = {group for group_map in GEO_LIBRARY_STRATEGY_GROUPS.values()
+                       for group, strategies in group_map.items() if selected_exact.intersection(strategies)}
+    narrowed_categories = {SUBCATEGORY_PARENTS[group] for group in set(groups) | narrowed_groups}
+    selectors = [*(category for category in categories if category not in narrowed_categories),
+                 *(group for group in groups if group not in narrowed_groups), *exact]
     draft = {
         "species": values["search_species"].strip(),
         "assay": values["search_experiment_type"],
@@ -796,7 +865,8 @@ def render_discovery():
             )
 
     with st.expander("Library filters", expanded=False, key="gsm_panel"):
-        st.caption("Selected library strategies are checked during CRC screening. Library source is saved in the YAML.")
+        st.caption("Run GEO search checks the reported library source and strategy for every sample. "
+                   "Only studies matching all selected fields appear in discovery results.")
         sources = st.multiselect(
             "Library source", GEO_LIBRARY_SOURCES, key="search_library_source",
             format_func=source_label, placeholder="Any library source",
@@ -820,9 +890,8 @@ def render_discovery():
             st.caption(f"Choose a library source to narrow recommendations. All {len(NATIVE_STRATEGIES)} strategies are available.")
         if retained:
             st.warning("Existing selections outside the recommendations have been retained: " + ", ".join(retained) + ".")
-        st.caption("Select at any level. All selections are combined with OR and overlapping strategies are deduplicated.")
-        if narrowed:
-            st.caption("A category or subcategory still selects its full group. Choose exact values to select only individual recommended strategies.")
+        st.caption("An exact strategy narrows its subcategory, and a subcategory narrows its major category. "
+                   "Selections in separate branches are alternatives.")
         categories, groups = st.columns(2)
         with categories:
             st.multiselect("Major category", options[STRATEGY_KEYS[0]], key=STRATEGY_KEYS[0],
@@ -890,14 +959,18 @@ def render_discovery():
         st.button("Reset defaults", key="reset_search", type="tertiary", on_click=reset_defaults)
     if query is None:
         return
-    search_parameters = (query, limit)
+    library_sources = tuple(sorted(sources))
+    library_strategies = tuple(sorted(strategies))
+    search_parameters = (query, limit, library_sources, library_strategies)
     if run_search:
         st.session_state.pop(DISCOVERY_RESULT_KEY, None)
         st.session_state.pop(DISCOVERY_ERROR_KEY, None)
         clear_relevance_state()
-        with st.spinner("Searching GEO for new accessions..."):
+        with st.spinner("Searching GEO and checking sample metadata" if library_sources or library_strategies
+                        else "Searching GEO for new accessions", show_time=True):
             try:
-                st.session_state[DISCOVERY_RESULT_KEY] = discover_candidates(query, limit=limit)
+                st.session_state[DISCOVERY_RESULT_KEY] = discover_candidates(
+                    query, limit=limit, library_sources=library_sources, library_strategies=library_strategies)
             except (OSError, HTTPException, ValueError, KeyError, TypeError, csv.Error) as error:
                 st.session_state[DISCOVERY_ERROR_KEY] = (search_parameters, str(error))
 
@@ -906,9 +979,9 @@ def render_discovery():
         st.error(f"GEO discovery failed. {error[1]}")
     result = st.session_state.get(DISCOVERY_RESULT_KEY)
     if result:
-        if (result["query"], result.get("limit")) == search_parameters:
+        if (result["query"], result.get("limit"), result.get("library_sources"),
+                result.get("library_strategies")) == search_parameters:
             render_discovery_results(result)
-            library_strategies = tuple(sorted(resolved.get("library_strategy", ())))
             render_relevance_screen(result, library_strategies=library_strategies)
         else:
             st.info("Your search parameters have changed. Run GEO search again to refresh the results.")
