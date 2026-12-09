@@ -941,11 +941,14 @@ class SearchBuilderTests(unittest.TestCase):
         annotation = Mock()
         resolved = {
             'same_condition': False, 'conditions': '["Tumor", "Normal"]', 'n_of_conditions': 2, 'sample_types': 'biospecimen',
+            'condition_status': 'resolved', 'condition_review_reason': '',
             'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'none_reported',
             'technical_replicates': 'F', 'biological_replicates': 'T', 'study_category': 'Molecular Genetics; Treatments',
         }
         annotation.classify_study.side_effect = lambda study, samples: (
-            {**resolved, 'conditions': '', 'n_of_conditions': None} if study['gse'] == 'GSE13' else resolved
+            {**resolved, 'conditions': '', 'n_of_conditions': None, 'condition_status': 'review',
+             'condition_review_reason': 'Study-design groups could not be matched to GSM metadata: Treatment'}
+            if study['gse'] == 'GSE13' else resolved
         )
 
         existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, '')
@@ -973,6 +976,8 @@ class SearchBuilderTests(unittest.TestCase):
             public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_study.call_args_list}
             self.assertEqual(set(public_metadata), {'GSE10', 'GSE11', 'GSE13'})
             self.assertEqual(test.dataframe[-3].value['GEO accession'].tolist(), ['GSE13'])
+            self.assertEqual(test.dataframe[-3].value['Status'].tolist(), ['review'])
+            self.assertIn('could not be matched', test.dataframe[-3].value['Reason'].iloc[0])
             self.assertTrue(any('conditions for all samples' in warning.value for warning in test.warning))
             self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
             study_rows = test.dataframe[-2].value

@@ -26,7 +26,7 @@ CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6.1-terra'
 DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
-PROMPT_VERSION = 'geo-study-conditions-v9'
+PROMPT_VERSION = 'geo-study-conditions-v10'
 CATEGORY_FILE = APP_ROOT / 'knowledge_base' / 'study_categories.json'
 STUDY_CATEGORIES = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
 CATEGORY_NAMES = {category['id']: category['name'] for category in STUDY_CATEGORIES}
@@ -34,7 +34,7 @@ SAMPLE_FIELDS = ('title', 'characteristics', 'source_name', 'description')
 CONDITION_STUDY_FIELDS = ('title', 'overall_design')
 SUMMARY_STUDY_FIELDS = (*CONDITION_STUDY_FIELDS, 'series_summary')
 STUDY_FIELDS = (*SUMMARY_STUDY_FIELDS, 'experiment_type', 'library_profiles', 'assay_methods')
-ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'sample_types', 'seq_type',
+ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'condition_status', 'condition_review_reason', 'sample_types', 'seq_type',
                      'contain_treatment', 'treatment_type',
                      'technical_replicates', 'biological_replicates', 'study_category')
 REPLICATE_FIELDS = ('technical_replicates', 'biological_replicates')
@@ -115,7 +115,7 @@ Compare the GEO characteristics of every supplied GSM to find which biological s
 A cell-line name identifies the model. Profiling a panel of different cell lines under a shared baseline does not make each line a separate condition. Use one shared baseline condition if the metadata establish baseline profiling with no other condition-defining differences. If the study names cell lines to describe the backgrounds used to compare a treatment or perturbation, group by the treatment or perturbation. Include cell-line identity as a condition axis only for a specific between-line comparison documented in the overall design, and cite that explicit contrast. A general statement that expression was profiled across several lines is not a specific contrast.
 Ignore sample and patient identifiers, replicate numbers and technical sequencing identifiers. Preserve documented tissue, disease, treatment, time, dose and genotype distinctions used to define groups. Controls are not necessarily healthy tissue. Group names must be human-readable.
 Only assign an actual supplied GSM accession to a group, and at most one group per axis. A GSM may belong to several different axes. Do not fabricate accessions or expand an incomplete sample roster. An observed or inferred axis must have at least two nonempty groups; leave uncertain samples unassigned. For design-only groups, use empty GSM lists and explicit overall-design evidence for each group. Do not confuse study background or external comparison cohorts with samples in this GSE.
-Use basis observed for directly labeled groups, inferred for semantic mappings from GSM labels plus overall design, and design_only when explicit groups are not mapped to GSMs. Use contrasts only for documented or reasonably inferred specific group pairings, not every possible pair. Each contrast names its group labels from the same axis and marks explicit versus inferred. No contrasts means the groups are present, not that all pairs were tested.
+Use basis observed for directly labeled groups, inferred for semantic mappings from GSM labels plus overall design, and design_only when explicit groups are not mapped to GSMs. Never assign groups using patient identifiers, sample numbering, roster order, accession order, or reported group sizes alone. An inferred mapping must have actual sample metadata that connects each assigned GSM to its group, for example a sample code whose meaning is explicitly explained by the design. Study-level group names alone do not establish which samples belong to those groups. If the genuine study-group distinctions cannot be matched to the profiled GSMs, retain them as design_only with empty GSM lists and leave condition_axes empty; they require manual review. Do not invent a uniform condition or substitute a different, identifiable grouping to bypass those unresolved study groups. Use contrasts only for documented or reasonably inferred specific group pairings, not every possible pair. Each contrast names its group labels from the same axis and marks explicit versus inferred. No contrasts means the groups are present, not that all pairs were tested.
 For every group and contrast, copy a short, contiguous substring from the source text; preserve its spelling, capitalization, and punctuation. evidence.gsm is an actual GSM accession or the empty string for the GSE. field is a field name in the input. Inferred axes require both overall-design evidence and GSM evidence. Every mapped group requires a quote from one of its own GSMs. Design-only groups require an overall_design quote. Explicit contrasts require overall-design evidence.
 Set same_condition to same only if the complete expected roster is present, meaningful conditions are consistent across all supplied samples, and there is no contrast axis. Use mixed if different conditions are supported; unclear if metadata are insufficient. Never turn uncertainty into same. Cite condition evidence for same or mixed. If no meaningful groups can be inferred, return an empty axes list.
 uniform_condition: for same, return one short descriptive label for the shared material, state, or documented intervention and support it with condition_evidence. Avoid generic labels such as "all samples". For mixed or unclear, return an empty string.
@@ -372,6 +372,10 @@ def study_conditions(result, payload):
     roster = {sample['gsm'] for sample in payload['samples']}
     if not roster or len(roster) != payload['expected_sample_count']:
         return None
+    # A design-only comparison describes study groups but cannot identify which
+    # GSMs belong to them. Do not conceal it by counting a different mapped axis.
+    if any(axis['basis'] == 'design_only' for axis in result['axes']):
+        return None
     if result['same_condition'] == 'same':
         return [result['uniform_condition'].strip()]
     if result['same_condition'] != 'mixed':
@@ -428,6 +432,16 @@ def format_study_classification(result, payload):
     conditions = study_conditions(result, payload)
     category_ids = {item['label'] for item in result['study_category']}
 
+    review_reason = ''
+    if conditions is None:
+        unmapped = [axis['axis'] for axis in result['axes'] if axis['basis'] == 'design_only']
+        if unmapped:
+            review_reason = 'Study-design groups could not be matched to GSM metadata: ' + '; '.join(unmapped)
+        elif not payload['samples'] or len(payload['samples']) != payload['expected_sample_count']:
+            review_reason = 'Incomplete GSM roster.'
+        else:
+            review_reason = 'Experimental conditions could not be established for all samples.'
+
     def labels(field, vocabulary):
         reported = {item['label'] for item in result[field]}
         return '; '.join(label for label in vocabulary if label in reported)
@@ -435,6 +449,8 @@ def format_study_classification(result, payload):
     return {'same_condition': result['same_condition'] == 'same' and conditions is not None,
             'conditions': json.dumps(conditions, ensure_ascii=False) if conditions is not None else '',
             'n_of_conditions': len(conditions) if conditions is not None else None,
+            'condition_status': 'review' if conditions is None else 'resolved',
+            'condition_review_reason': review_reason,
             'sample_types': labels('sample_types', SAMPLE_TYPE_LABELS),
             'seq_type': labels('seq_type', SEQ_TYPE_LABELS),
             'contain_treatment': result['contain_treatment'] == 'present',

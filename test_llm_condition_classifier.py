@@ -140,6 +140,8 @@ class ConditionCountTests(unittest.TestCase):
         self.assertEqual(json.loads(columns['conditions']), ['Adjacent normal biopsy'])
         self.assertEqual(columns['n_of_conditions'], 1)
         self.assertTrue(columns['same_condition'])
+        self.assertEqual(columns['condition_status'], 'resolved')
+        self.assertEqual(columns['condition_review_reason'], '')
         with self.assertRaisesRegex(LLMClassificationError, 'invalid group label'):
             validate_result({**result, 'uniform_condition': ''}, payload)
 
@@ -182,6 +184,58 @@ class ConditionCountTests(unittest.TestCase):
         columns = self.formatted([axis], ['Biopsy status'])
         self.assertIsNone(columns['n_of_conditions'])
         self.assertEqual(columns['conditions'], '')
+        self.assertEqual(columns['condition_status'], 'review')
+
+    def test_design_only_study_groups_are_flagged_for_manual_review(self):
+        cases = (
+            ('GSE280384', 'CMS2 and CMS4 subtyped CRC patients.', 'CMS subtype', ['CMS2', 'CMS4'], 'CRC'),
+            ('GSE275628', 'Roswell Park treated cohort and TAS-102 monotherapy controls.',
+             'Clinical cohort', ['Roswell Park cohort', 'TAS-102 monotherapy controls'], 'patient '),
+        )
+        for gse, design, name, labels, prefix in cases:
+            with self.subTest(gse=gse):
+                self.samples = [{'gsm': f'GSM{i}', 'title': f'{prefix}{i}', 'characteristics': 'tissue: colorectal'}
+                                for i in range(1, 5)]
+                payload = prepare_payload({'gse': gse, 'sample_count': 4, 'geo_overall_design': design}, self.samples)
+                evidence = [{'gsm': '', 'field': 'overall_design', 'quote': design}]
+                axis = {'axis': name, 'basis': 'design_only', 'groups': [
+                    {'label': label, 'gsms': [], 'evidence': evidence} for label in labels], 'contrasts': []}
+                result = {**self.result([axis], []), 'same_condition': 'unclear'}
+                columns = format_study_classification(validate_result(result, payload), payload)
+                self.assertEqual(columns['condition_status'], 'review')
+                self.assertIn(name, columns['condition_review_reason'])
+                self.assertEqual(columns['conditions'], '')
+                self.assertIsNone(columns['n_of_conditions'])
+                self.assertFalse(columns['same_condition'])
+
+    def test_design_only_axis_cannot_be_hidden_by_another_mapped_axis(self):
+        design = 'Samples were compared across two treatment groups.'
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': design}, self.samples)
+        evidence = [{'gsm': '', 'field': 'overall_design', 'quote': design}]
+        unresolved = {'axis': 'Treatment', 'basis': 'design_only', 'groups': [
+            {'label': label, 'gsms': [], 'evidence': evidence} for label in ('A', 'B')], 'contrasts': []}
+        observed = self.axis('Material', {'Biopsy': (0, 1), 'Organoid': (2, 3)})
+        result = self.result([unresolved, observed], ['Material'])
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['condition_status'], 'review')
+        self.assertIn('Treatment', columns['condition_review_reason'])
+        self.assertEqual(columns['conditions'], '')
+        self.assertIsNone(columns['n_of_conditions'])
+
+    def test_inferred_groups_with_documented_sample_code_mapping_are_resolved(self):
+        self.samples = [{'gsm': f'GSM{i}', 'title': title} for i, title in enumerate(
+            ('A replicate 1', 'A replicate 2', 'B replicate 1', 'B replicate 2'), 1)]
+        design = 'Group A is untreated; group B is treated.'
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': design}, self.samples)
+        axis = self.axis('Treatment', {'Untreated': (0, 1), 'Treated': (2, 3)})
+        axis['basis'] = 'inferred'
+        for group in axis['groups']:
+            group['evidence'].append({'gsm': '', 'field': 'overall_design', 'quote': design})
+        result = self.result([axis], ['Treatment'])
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['condition_status'], 'resolved')
+        self.assertEqual(json.loads(columns['conditions']), ['Untreated', 'Treated'])
+        self.assertEqual(columns['n_of_conditions'], 2)
 
     def test_recovers_one_unselected_grouping_supported_by_sample_metadata(self):
         samples = [{**sample, 'source_name': sample['title']} for sample in self.samples]

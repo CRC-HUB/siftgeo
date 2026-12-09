@@ -440,8 +440,14 @@ def prepare_catalog_preview(included, retained, classifier):
     finally:
         progress.empty()
 
-    accepted = [study for study in annotated_studies if study['conditions']]
-    unresolved = [study['gse'] for study in annotated_studies if not study['conditions']]
+    def requires_review(study):
+        return study.get('condition_status') == 'review' or not study['conditions']
+
+    accepted = [study for study in annotated_studies if not requires_review(study)]
+    reviews = [{'GEO accession': study['gse'], 'Status': 'review',
+                'Reason': study.get('condition_review_reason') or 'Experimental conditions could not be established for all samples.'}
+               for study in annotated_studies if requires_review(study)]
+    unresolved = [review['GEO accession'] for review in reviews]
     accepted_records = {study['gse']: records_by_study[study['gse']] for study in accepted}
     accepted_samples = {gsm for records in accepted_records.values() for gsm in records}
     sample_fields, merged_samples = geo.merge_accepted_sample_rows(
@@ -450,7 +456,8 @@ def prepare_catalog_preview(included, retained, classifier):
     )
     samples = [{field: row.get(field, '') for field in sample_fields}
                for row in merged_samples if row['gsm'] in accepted_samples]
-    return {'accessions': included, 'studies': accepted, 'samples': samples, 'unresolved': unresolved}
+    return {'accessions': included, 'studies': accepted, 'samples': samples, 'unresolved': unresolved,
+            'condition_reviews': reviews}
 
 
 def render_catalog_preview(candidates, state):
@@ -476,9 +483,11 @@ def render_catalog_preview(candidates, state):
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"
-                st.warning(f"{count:,} {label} excluded because GEO metadata could not establish conditions for all samples.")
-                with st.expander("Studies with unresolved conditions"):
-                    st.dataframe({'GEO accession': preview['unresolved']}, hide_index=True, width="stretch")
+                st.warning(f"{count:,} {label} flagged for manual review because GEO metadata could not establish conditions for all samples. These studies are not added to the proposed catalog.")
+                with st.expander("Studies requiring condition review"):
+                    st.dataframe(preview.get('condition_reviews') or [
+                        {'GEO accession': gse, 'Status': 'review'} for gse in preview['unresolved']
+                    ], hide_index=True, width="stretch")
             if not preview['studies']:
                 st.info("No studies have resolved sample conditions.")
                 return

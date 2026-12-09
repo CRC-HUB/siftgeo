@@ -1569,9 +1569,10 @@ DEFAULT_ENRICHMENT_INPUT = Path('pephub_colorectal_extended.csv')
 DEFAULT_ENRICHMENT_OUTPUT = Path('pephub_colorectal_geo_types.csv')
 FIELDS = ['gse', 'title', 'geo_release_status', 'sample_count', 'geo_experiment_type', 'geo_overall_design', 'geo_species',
           'seq_type', 'contain_treatment', 'treatment_type', 'contain_cell_lines', 'sample_types', 'same_condition',
-          'conditions', 'n_of_conditions', 'technical_replicates', 'biological_replicates', 'study_category']
+          'conditions', 'n_of_conditions', 'condition_status', 'condition_review_reason',
+          'technical_replicates', 'biological_replicates', 'study_category']
 RETIRED_STUDY_FIELDS = frozenset({'sample_condition', 'biological_condition', 'subcategories'})
-LLM_ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'sample_types', 'seq_type',
+LLM_ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'condition_status', 'condition_review_reason', 'sample_types', 'seq_type',
                          'contain_treatment', 'treatment_type',
                          'technical_replicates', 'biological_replicates', 'study_category')
 
@@ -2793,8 +2794,9 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
                                      or any(sample_has_cell_line(sample) for sample in condition_rows))
         if condition_classifier is not None:
             row.update(condition_classifier.classify_study({**row, 'geo_summary': summary}, condition_rows))
-            if accepted_samples is not None and not row['conditions']:
-                print(f'{accession}: excluded because the profiled sample conditions could not be resolved.',
+            if accepted_samples is not None and (row.get('condition_status') == 'review' or not row['conditions']):
+                reason = row.get('condition_review_reason') or 'The profiled sample conditions could not be resolved.'
+                print(f'{accession}: review required; not added to the catalog. {reason}',
                       file=sys.stderr, flush=True)
                 return None
         return row, samples
@@ -3107,9 +3109,12 @@ def backfill_conditions(source, output, *, sample_csv, classifier, limit=5, only
     if len(accessions) != len(rows) or any(not GSE.fullmatch(gse) for gse in accessions):
         raise ValueError(f'{source} must contain unique GSE accessions.')
     def unresolved(row):
+        if row.get('condition_status') == 'review':
+            return True
         if 'conditions' in row:
             return not row['conditions'].strip()
-        return 'Unresolved comparison groups' in (row.get('comparisons') or '')
+        comparisons = (row.get('comparisons') or '').casefold()
+        return 'unresolved comparison groups' in comparisons or 'gsm groups unresolved' in comparisons
 
     selection = [row for row in rows if not only_unresolved or unresolved(row)][:limit]
     by_study = saved_samples_by_study(sample_csv, {row['gse'].strip().upper() for row in selection})
