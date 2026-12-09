@@ -43,33 +43,22 @@ class SearchBuilderTests(unittest.TestCase):
 
     def make_app(self):
         test = AppTest.from_file(str(APP), default_timeout=25).run()
-        test.button(key="open_discovery").click().run()
         self.assertFalse(test.exception)
         return test
 
-    def test_welcome_shows_supabase_counts_and_links_to_discovery(self):
-        with patch.object(geo, "read_catalog_rows", side_effect=AssertionError("Unexpected local catalog read")):
-            test = AppTest.from_file(str(APP), default_timeout=25).run()
-            self.assertFalse(test.exception)
+    def test_search_is_ready_on_entry_and_shows_catalog_context(self):
+        with patch.object(geo, "search_accessions") as search:
+            test = self.make_app()
             markup = "".join(block.proto.body for block in test.get("html"))
-            self.assertIn("Connected to Supabase", markup)
-            self.assertIn("Part of CRC-HUB", markup)
-            self.assertNotRegex(markup.lower(), r"\b(?:you|your)\b")
+            self.assertIn("CRC Atlas catalog", markup)
             self.assertIn("768", markup)
             self.assertIn("13,631", markup)
-            self.assertIn("sift-connection-visual--connected", markup)
-            self.assertIn('href="#ncbi-discovery"', markup)
-            self.assertLess(markup.index("NCBI Entrez API"), markup.index("LLM screening"))
-            self.assertFalse(any(button.key == "run_search" for button in test.button))
-            self.assertFalse(test.dataframe)
-            test.button(key="open_discovery").click().run()
-            self.assertFalse(test.exception)
+            self.assertIn("https://crc-study-atlas.onrender.com/", markup)
             self.assertFalse(test.button(key="run_search").disabled)
+            self.assertNotIn(app.DISCOVERY_RESULT_KEY, test.session_state)
             test.number_input(key="search_limit").set_value(3).run()
-            test.button(key="open_home").click().run()
-            self.assertFalse(test.exception)
-            test.button(key="open_discovery").click().run()
             self.assertEqual(test.number_input(key="search_limit").value, 3)
+            search.assert_not_called()
 
     def test_defaults_use_the_existing_configuration_and_complete_vocabularies(self):
         test = self.make_app()
@@ -305,10 +294,10 @@ class SearchBuilderTests(unittest.TestCase):
             test = AppTest.from_file(str(APP), default_timeout=25).run()
             self.assertFalse(test.exception)
             self.assertIn("Set SUPABASE_DATABASE_URL", test.error[0].value)
-            test.button(key="open_discovery").click().run()
             test.button(key="run_search").click().run()
             self.assertFalse(test.exception)
-            self.assertIn("Set SUPABASE_DATABASE_URL", test.error[0].value)
+            self.assertTrue(any("GEO discovery failed" in msg.value and "Set SUPABASE_DATABASE_URL" in msg.value
+                                for msg in test.error))
             self.assertNotIn(app.DISCOVERY_RESULT_KEY, test.session_state)
             search.assert_not_called()
 

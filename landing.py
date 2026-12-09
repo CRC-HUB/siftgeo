@@ -1,62 +1,43 @@
-"""SiftGeo welcome page and live catalog totals."""
+"""Brand, catalog totals, and search guidance for the SiftGeo workspace."""
 
 import streamlit as st
 
 import supabase_catalog
 
 
-WORDMARK = """
-<div class="sift-brand">
-  <span class="sift-mark" aria-hidden="true"></span>
-  <div>SiftGeo <small>Part of CRC-HUB</small></div>
+MASTHEAD = """
+<header class="sift-masthead">
+  <div class="sift-brand"><span class="sift-mark" aria-hidden="true"></span>
+    <strong>SiftGeo</strong><span class="sift-affiliation">Part of CRC-HUB</span>
+  </div>
+  <a href="https://crc-study-atlas.onrender.com/" target="_blank" rel="noopener noreferrer">
+    Open CRC Atlas <span aria-hidden="true">↗</span>
+  </a>
+</header>
+"""
+
+SEARCH_INTRO = """
+<div class="sift-intro">
+  <h1>Find studies in <em>GEO.</em></h1>
+  <p>Find public datasets for colorectal cancer research. SiftGeo skips studies already in CRC Atlas.</p>
 </div>
 """
 
-
-DISCOVERY_OVERVIEW = """
-<div class="sift-overview">
-  <section id="ncbi-discovery" class="sift-feature sift-feature--geo" aria-labelledby="sift-geo-heading">
-    <div class="sift-feature-copy">
-      <p class="sift-feature-label">NCBI Entrez API</p>
-      <h2 id="sift-geo-heading">Find new studies in GEO</h2>
-      <p>SiftGeo uses the NCBI Entrez API to search GEO by term, organism, and experiment
-        type. When library filters are selected, SiftGeo checks each sample’s reported source
-        and strategy before listing matching studies that are new to CRC Atlas.</p>
-      <a class="sift-feature-link" href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html"
-        target="_blank" rel="noopener noreferrer">NCBI GEO API documentation <span aria-hidden="true">↗</span></a>
-    </div>
-    <div class="sift-geo-illustration" aria-hidden="true">
-      <div class="sift-geo-filters">
-        <span>Search terms</span><span>Organism</span><span>Experiment type</span>
-      </div>
-      <div class="sift-geo-step">
-        <i class="sift-search-icon"></i>
-        <div><strong>NCBI GEO</strong><small>Entrez search</small></div>
-      </div>
-      <div class="sift-geo-result"><strong>GSE</strong><span>Matching study accessions</span></div>
-    </div>
-  </section>
-  <section class="sift-feature sift-feature--screen" aria-labelledby="sift-screen-heading">
-    <div class="sift-feature-copy">
-      <p class="sift-feature-label">LLM screening</p>
-      <h2 id="sift-screen-heading">Screening for CRC relevance</h2>
-      <p>Optional CRC screening uses a large language model (LLM) to review study and
-        sample metadata. The screening filters out studies without eligible colorectal samples and
-        studies that profile a separate non-CRC cancer or disease cohort.</p>
-    </div>
-    <div class="sift-screen-illustration">
-      <div class="sift-screen-input" aria-hidden="true">
-        <span>Study and sample metadata</span>
-        <span class="sift-screen-model">LLM review</span>
-      </div>
-      <dl class="sift-screen-decisions">
-        <div class="sift-decision--include"><dt><span aria-hidden="true">✓</span> Include</dt><dd>Eligible colorectal samples</dd></div>
-        <div class="sift-decision--exclude"><dt><span aria-hidden="true">×</span> Exclude</dt><dd>Unrelated studies or separate disease cohorts</dd></div>
-        <div class="sift-decision--uncertain"><dt><span aria-hidden="true">?</span> Uncertain</dt><dd>Too little evidence to decide</dd></div>
-      </dl>
-    </div>
-  </section>
-</div>
+REVIEW_GUIDE = """
+<section class="sift-guide" aria-labelledby="sift-guide-title">
+  <h2 id="sift-guide-title">After the search</h2>
+  <dl>
+    <dt>Review matching studies</dt>
+    <dd>Download the new GEO accessions or select studies for colorectal cancer screening.</dd>
+    <dt>Screen for CRC relevance</dt>
+    <dd>Optional LLM screening checks study and sample descriptions. Review uncertain matches before including them.</dd>
+    <dt>Prepare study and sample tables</dt>
+    <dd>Review sample types, treatments, and experimental groups for eligible studies with verified counts.</dd>
+  </dl>
+  <a href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html" target="_blank" rel="noopener noreferrer">
+    GEO search documentation <span aria-hidden="true">↗</span>
+  </a>
+</section>
 """
 
 
@@ -65,85 +46,20 @@ def hosted_counts():
     return supabase_catalog.counts()
 
 
-def render(on_open):
+def render_guide():
     try:
         counts = hosted_counts()
     except OSError as error:
-        counts = None
-        message = str(error)
-
-    if counts is None:
-        status, tone = "Catalog unavailable", "offline"
-        study_count = "—"
-        samples = ""
+        st.html('<h2 class="sift-catalog-title">CRC Atlas catalog</h2>')
+        st.error(str(error))
     else:
-        status, tone = "Connected to Supabase", "connected"
-        study_count = f"{counts['studies']:,}"
-        samples = f"<p class='sift-sample-total'><strong>{counts['samples']:,}</strong> saved samples</p>"
-
-    with st.container(key="sift_welcome"):
         st.html(f"""
-            <div class="sift-masthead">
-              {WORDMARK}
-              <div class="sift-masthead-controls">
-                <label class="sift-motion">
-                  <input type="checkbox" id="sift-motion-toggle">
-                  <span class="sift-motion-default">Pause animations</span>
-                  <span class="sift-motion-reduced">Play animations</span>
-                </label>
-                <span class="sift-connection sift-connection--{tone}">{status}</span>
-              </div>
-            </div>
+            <section class="sift-catalog" aria-labelledby="sift-catalog-title">
+              <h2 id="sift-catalog-title" class="sift-catalog-title">CRC Atlas catalog</h2>
+              <dl class="sift-totals">
+                <div><dt>Saved studies</dt><dd>{counts['studies']:,}</dd></div>
+                <div><dt>Saved samples</dt><dd>{counts['samples']:,}</dd></div>
+              </dl>
+            </section>
         """)
-        with st.container(key="sift_database_section"):
-            copy, visual = st.columns([1, 1], gap="large", vertical_alignment="center")
-            with copy, st.container(key="sift_welcome_copy"):
-                st.html(f"""
-                    <div class="sift-welcome-intro">
-                      <h1 class="sift-welcome-title">
-                        <span class="sift-study-total">{study_count}</span>
-                        studies in CRC Atlas
-                      </h1>
-                      {samples}
-                      <p class="sift-welcome-description">
-                        SiftGeo uses the CRC Atlas database in Supabase to count saved
-                        studies and skip duplicate GEO results.
-                      </p>
-                    </div>
-                """)
-                if counts is None:
-                    st.error(message)
-                with st.container(horizontal=True, vertical_alignment="center", key="sift_welcome_actions"):
-                    st.button(
-                        "Open GEO discovery", key="open_discovery", icon=":material/arrow_forward:", type="primary",
-                        on_click=on_open,
-                    )
-                    st.link_button(
-                        "Open CRC Atlas", "https://crc-study-atlas.onrender.com/", key="open_crc_atlas",
-                        type="tertiary", icon=":material/north_east:", icon_position="right",
-                    )
-                st.html("""
-                    <a class="sift-overview-link" href="#ncbi-discovery">
-                      <span aria-hidden="true">↓</span> How discovery works
-                    </a>
-                """)
-            with visual:
-                st.html(f"""
-                    <div class="sift-connection-visual sift-connection-visual--{tone}" aria-hidden="true">
-                      <div class="sift-connection-node">
-                        <div class="sift-node-icon"><span class="sift-mark"></span></div>
-                        <strong>SiftGeo</strong><small>Discovery app</small>
-                      </div>
-                      <div class="sift-connection-track">
-                        <span class="sift-packet sift-packet--request"></span>
-                        <span class="sift-packet sift-packet--reply"></span>
-                      </div>
-                      <div class="sift-connection-node">
-                        <div class="sift-node-icon sift-node-icon--catalog">
-                          <span class="sift-database"></span>
-                        </div>
-                        <strong>CRC Atlas</strong><small>Supabase database</small>
-                      </div>
-                    </div>
-                """)
-        st.html(DISCOVERY_OVERVIEW)
+    st.html(REVIEW_GUIDE)

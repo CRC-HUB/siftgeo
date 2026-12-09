@@ -185,7 +185,7 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
 
 
 def render_discovery_results(result):
-    with st.container(border=True, key="discovery_results_panel"):
+    with st.container(key="discovery_results_panel"):
         section_header("Discovery results")
         found, skipped = st.columns(2)
         found.metric("New studies found", f"{len(result['candidates']):,}")
@@ -462,7 +462,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                  'rows': {}, 'metadata': {}, 'manual_decisions': {}}
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
-    with st.container(border=True, key="crc_relevance_panel"):
+    with st.container(key="crc_relevance_panel"):
         section_header("Check CRC relevance")
         limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
                                 value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
@@ -634,7 +634,7 @@ def render_catalog_preview(candidates, state):
     if not included:
         return
 
-    with st.container(border=True, key="catalog_preview_panel"):
+    with st.container(key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
         st.caption("Prepare the study and sample tables for studies that passed CRC screening and have identifiable sample conditions. Each uncached study annotation uses a billable OpenAI request.")
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
@@ -794,7 +794,7 @@ def section_header(title, scope=None):
     badge = f'<span class="scope-tag">{scope}</span>' if scope else ''
     st.markdown(
         '<div class="section-heading">'
-        f'<span class="section-title">{title}</span>{badge}</div>',
+        f'<h2>{title}</h2>{badge}</div>',
         unsafe_allow_html=True,
     )
 
@@ -808,25 +808,20 @@ def render():
     )
     st.html(APP_ROOT / "app.css")
 
-    if st.session_state.get("show_discovery", False):
-        with st.container(key="sift_discovery"):
-            with st.container(horizontal=True, horizontal_alignment="distribute",
-                              vertical_alignment="center", key="sift_discovery_nav"):
-                st.html(landing.WORDMARK, width="content")
-                st.button(
-                    "Home", key="open_home", icon=":material/arrow_back:", type="tertiary",
-                    on_click=lambda: st.session_state.update(show_discovery=False),
-                )
-            render_discovery()
-    else:
-        # Keep discovery widgets while the user is on the welcome page.
-        for key in st.session_state:
-            if key.startswith("search_") or key == RELEVANCE_LIMIT_KEY:
-                st.session_state[key] = st.session_state[key]
-        landing.render(on_open=lambda: st.session_state.update(show_discovery=True))
+    with st.container(key="sift_discovery"):
+        st.html(landing.MASTHEAD)
+        with st.container(key="sift_workspace"):
+            with st.container(key="sift_query"):
+                st.html(landing.SEARCH_INTRO)
+                search = render_search_form()
+            if search is not None:
+                with st.container(key="sift_results"):
+                    render_search_results(*search)
+            with st.container(key="sift_guide"):
+                landing.render_guide()
 
 
-def render_discovery():
+def render_search_form():
     try:
         defaults = widget_defaults()
         recommendations = load_strategy_recommendations()
@@ -845,10 +840,7 @@ def render_discovery():
         if key not in st.session_state:
             st.session_state[key] = list(value) if isinstance(value, list) else value
 
-    st.title("Find new GEO studies", anchor=False)
-
-    with st.container(border=True, key="gse_panel"):
-        section_header("Study search")
+    with st.container(key="gse_panel"):
         st.multiselect(
             "Search terms", options=defaults["search_terms"], key="search_terms",
             accept_new_options=True, placeholder="Add a search term and press Enter",
@@ -963,6 +955,10 @@ def render_discovery():
         return
     library_sources = tuple(sorted(sources))
     library_strategies = tuple(sorted(strategies))
+    return query, limit, library_sources, library_strategies, run_search
+
+
+def render_search_results(query, limit, library_sources, library_strategies, run_search):
     search_parameters = (query, limit, library_sources, library_strategies)
     if run_search:
         st.session_state.pop(DISCOVERY_RESULT_KEY, None)
