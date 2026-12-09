@@ -574,7 +574,7 @@ class SearchBuilderTests(unittest.TestCase):
         for column in range(len(table.value.columns)):
             self.assertIn(f'_row0_col{column}', selectors['#e1f2e7'])
             self.assertIn(f'_row1_col{column}', selectors['#fbe8e9'])
-        self.assertNotIn('_row2_', styles)
+            self.assertIn(f'_row2_col{column}', selectors['#fff3cd'])
 
         csv_downloads = {call.kwargs['file_name']: call.kwargs['data'] for call in downloads.call_args_list}
         review_csv = csv_downloads['geo_crc_relevance_review.csv'].splitlines()
@@ -582,6 +582,74 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertEqual([line.split(',', 1)[0] for line in review_csv[1:]], candidates)
         included = csv_downloads['geo_crc_relevant_candidates.csv'].splitlines()[1:]
         self.assertEqual(included, [gse for gse in candidates if outcomes[gse] == 'include'])
+
+    def test_manual_review_of_uncertain_studies_updates_decisions_and_preserves_evidence(self):
+        candidates = ['GSE2100', 'GSE2101', 'GSE2102']
+        classifier = Mock()
+        classifier.classify_relevance.side_effect = lambda study, samples, **kwargs: {
+            'decision': 'uncertain', 'reason': 'Conflicting cancer annotations.',
+            'evidence': [{'gsm': '', 'field': 'overall_design', 'quote': 'Reported design'}],
+        }
+
+        def metadata(gse, pace):
+            gsm = f'GSM{candidates.index(gse) + 1}'
+            return {'gse': gse, 'title': gse, 'sample_count': 1, 'contain_cell_lines': False}, [], '', {gsm: {'title': ['A sample']}}
+
+        def checker(gse, *args, **kwargs):
+            return {'has_rna_seq_counts': gse != 'GSE2102', 'source': 'ncbi_generated'}
+
+        self.count_checker.side_effect = checker
+        annotation = Mock()
+        annotation.classify_study.return_value = {
+            'same_condition': True, 'conditions': '["Baseline"]', 'n_of_conditions': 1,
+            'condition_status': 'resolved', 'condition_review_reason': '', 'sample_types': 'biospecimen',
+            'seq_type': 'RNA-Seq', 'contain_treatment': False, 'treatment_type': 'not_reported',
+            'technical_replicates': 'F', 'biological_replicates': 'F', 'study_category': 'Clinical Features',
+        }
+        with (
+            patch.object(geo, 'search_accessions', return_value=iter(candidates)),
+            patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
+            patch.object(app.st, 'download_button', wraps=app.st.download_button) as downloads,
+            patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})) as preview_inputs,
+            patch.object(geo, 'make_condition_classifier', return_value=annotation),
+        ):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception)
+            self.assertEqual(test.selectbox(key='crc_manual_review_study').options, ['GSE2100', 'GSE2101'])
+            test.selectbox(key='crc_manual_review_study').set_value('GSE2100').run()
+            test.button(key='crc_manual_include').click().run()
+            self.assertFalse(test.exception)
+            state = test.session_state[app.RELEVANCE_RESULT_KEY]
+            self.assertEqual(state['rows']['GSE2100']['decision'], 'uncertain')
+            self.assertEqual(state['rows']['GSE2100']['reason'], 'Conflicting cancer annotations.')
+            self.assertEqual(state['manual_decisions'], {'GSE2100': 'include'})
+            self.assertEqual(test.dataframe[1].value.set_index('gse').loc['GSE2100', 'decision'], 'include')
+            self.assertIn(('Included', '1'), [(metric.label, metric.value) for metric in test.metric])
+            self.assertFalse(test.button(key='prepare_catalog_preview').disabled)
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception)
+            self.assertFalse(test.error)
+            preview_inputs.assert_called_once_with(('GSE2100',), {'GSM1'})
+            self.assertEqual(annotation.classify_study.call_args.args[0]['gse'], 'GSE2100')
+            self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']['accessions'], ('GSE2100',))
+            test.selectbox(key='crc_manual_review_study').set_value('GSE2101').run()
+            test.button(key='crc_manual_exclude').click().run()
+            self.assertFalse(test.exception)
+            state = test.session_state[app.RELEVANCE_RESULT_KEY]
+            self.assertEqual(state['manual_decisions'], {'GSE2100': 'include', 'GSE2101': 'exclude'})
+            self.assertNotIn('catalog_preview', state)
+            self.assertEqual(test.dataframe[1].value['decision'].tolist(), ['include', 'exclude', 'exclude'])
+            audit = next(call.kwargs['data'] for call in reversed(downloads.call_args_list)
+                         if call.kwargs['file_name'] == 'geo_crc_relevance_review.csv')
+            self.assertIn('manual,uncertain,Conflicting cancer annotations.', audit)
+            test.selectbox(key='crc_manual_review_study').set_value('GSE2100').run()
+            test.button(key='crc_manual_reset').click().run()
+            self.assertFalse(test.exception)
+            self.assertEqual(test.dataframe[1].value['decision'].tolist(), ['uncertain', 'exclude', 'exclude'])
+            self.assertEqual(classifier.classify_relevance.call_count, 3)
 
     def test_ncbi_raw_count_check_uses_documented_direct_download(self):
         checker = app.supp_file_checker
@@ -873,7 +941,7 @@ class SearchBuilderTests(unittest.TestCase):
                     'GSE1000': 'include', 'GSE1001': 'exclude', 'GSE1002': 'uncertain',
                     'GSE1003': 'unverified', 'GSE1004': 'exclude', 'GSE1005': 'exclude',
                 })
-                self.assertEqual(list(state['metadata']), ['GSE1000'])
+                self.assertEqual(set(state['metadata']), {'GSE1000', 'GSE1002'})
                 self.assertEqual(state['rows']['GSE1001']['reason'], 'No sample reports a selected library strategy.')
                 self.assertEqual(state['rows']['GSE1002']['reason'], 'Selected library strategy could not be confirmed.')
                 self.assertEqual(state['rows']['GSE1004']['reason'], 'A different disease was profiled.')

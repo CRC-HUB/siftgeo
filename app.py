@@ -96,7 +96,7 @@ DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_WORKERS = 3
-SCREENING_RESULT_VERSION = 1
+SCREENING_RESULT_VERSION = 2
 RAW_COUNT_RESULT_VERSION = 5
 COUNT_CACHE_MAX_AGE = 24 * 60 * 60
 COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy", "title", "description")
@@ -258,7 +258,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
                       else 'No raw integer counts or RSEM expected counts were verified.')
             decision = {**decision, 'decision': 'exclude', 'reason': reason}
         metadata = None
-        if decision['decision'] == 'include':
+        if decision['decision'] in ('include', 'uncertain'):
             study = {**study, **{field: counts[field] for field in geo.COUNT_FIELDS}}
             metadata = {'study': study, 'samples': samples, 'series': series, 'records': records}
         return {**decision, **counts}, metadata, None
@@ -284,6 +284,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
                         continue
                     decision, metadata, warning = result
                     state['rows'][gse] = {'gse': gse, **decision}
+                    state.setdefault('manual_decisions', {}).pop(gse, None)
                     previous = state['metadata'].pop(gse, None)
                     if metadata is not None:
                         state['metadata'][gse] = metadata
@@ -307,6 +308,51 @@ def screening_rationale(row):
     return f'{prefix}: {reason}'
 
 
+def effective_screening_row(state, gse):
+    """Apply manual review without replacing the original screening evidence."""
+    row = state['rows'][gse]
+    manual = state.get('manual_decisions', {}).get(gse)
+    if row['decision'] != 'uncertain' or manual not in ('include', 'exclude'):
+        return row
+    if manual == 'include' and (row.get('raw_counts') != 'Available' or gse not in state['metadata']):
+        return row
+    reason = 'Manually included after review.' if manual == 'include' else 'Manually excluded after review.'
+    return {**row, 'decision': manual, 'reason': reason}
+
+
+def render_uncertain_review(candidates, state):
+    uncertain = [gse for gse in candidates if state['rows'].get(gse, {}).get('decision') == 'uncertain']
+    if not uncertain:
+        return
+    with st.expander('Review uncertain studies', expanded=True):
+        st.caption('Review the original reason and choose whether to include or exclude a study. '
+                   'Inclusion still requires verified counts and subsequent condition annotation.')
+        gse = st.selectbox('Study to review', uncertain, key='crc_manual_review_study')
+        original = state['rows'][gse]
+        current = effective_screening_row(state, gse)['decision']
+        st.text(screening_rationale(original))
+        st.caption(f'Current decision: {current}.')
+        st.link_button('Open GEO record', f'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={gse}')
+        can_include = original.get('raw_counts') == 'Available' and gse in state['metadata']
+        include, exclude, reset = st.columns(3)
+        chosen = None
+        if include.button('Include study', key='crc_manual_include', disabled=not can_include or current == 'include'):
+            chosen = 'include'
+        if exclude.button('Exclude study', key='crc_manual_exclude', disabled=current == 'exclude'):
+            chosen = 'exclude'
+        if reset.button('Reset to uncertain', key='crc_manual_reset', disabled=current == 'uncertain'):
+            chosen = 'uncertain'
+        if chosen is not None:
+            decisions = state.setdefault('manual_decisions', {})
+            if chosen == 'uncertain':
+                decisions.pop(gse, None)
+            else:
+                decisions[gse] = chosen
+            state.pop('catalog_preview', None)
+            st.session_state[RELEVANCE_RESULT_KEY] = state
+            st.rerun()
+
+
 def render_relevance_screen(discovery, *, library_strategies=()):
     """An explicit, separately billable step; never publish to curated CSVs."""
     candidates = discovery['candidates']
@@ -322,7 +368,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             or state.get('raw_count_result_version') != RAW_COUNT_RESULT_VERSION):
         state = {'prompt_version': prompt_version, 'library_strategies': library_strategies,
                  'screening_result_version': SCREENING_RESULT_VERSION, 'raw_count_result_version': RAW_COUNT_RESULT_VERSION,
-                 'rows': {}, 'metadata': {}}
+                 'rows': {}, 'metadata': {}, 'manual_decisions': {}}
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
     with st.container(border=True, key="crc_relevance_panel"):
@@ -344,7 +390,8 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             else:
                 screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies)
         if rows:
-            decisions = [rows[gse] for gse in candidates if gse in rows]
+            render_uncertain_review(candidates, state)
+            decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
             counts = st.columns(4)
             for column, label, value in zip(counts, ("Included", "Excluded", "Uncertain", "Unverified"),
                                            ('include', 'exclude', 'uncertain', 'unverified')):
@@ -372,6 +419,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             row_styles = {
                 'include': 'background-color: #e1f2e7; color: #216547',
                 'exclude': 'background-color: #fbe8e9; color: #8b2835',
+                'uncertain': 'background-color: #fff3cd; color: #745800',
             }
             visible_fields = review_fields if show_rationale else fields
             styled_table = pd.DataFrame(visible_rows, columns=visible_fields).style.apply(
@@ -388,7 +436,10 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 with st.expander("Study rationale and GEO evidence"):
                     gse = st.selectbox("Study", [row['gse'] for row in decisions], key="crc_rationale_study")
                     row = rows[gse]
-                    st.text(screening_rationale(row))
+                    effective = effective_screening_row(state, gse)
+                    st.text(screening_rationale(effective))
+                    if effective['decision'] != row['decision']:
+                        st.caption(f'Original screening: {screening_rationale(row)}')
                     evidence = row.get('evidence', [])
                     if evidence:
                         st.dataframe([
@@ -405,9 +456,12 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                                    data="gse\n" + "\n".join(accepted) + "\n", file_name="geo_crc_relevant_candidates.csv",
                                    mime="text/csv", on_click="ignore")
             audit = StringIO(newline='')
-            writer = csv.DictWriter(audit, fieldnames=review_fields)
+            audit_fields = [*review_fields, 'decision_source', 'automated_decision', 'automated_reason']
+            writer = csv.DictWriter(audit, fieldnames=audit_fields)
             writer.writeheader()
-            writer.writerows(table)
+            writer.writerows({**row, 'decision_source': 'manual' if row['decision'] != rows[row['gse']]['decision'] else 'automated',
+                              'automated_decision': rows[row['gse']]['decision'],
+                              'automated_reason': rows[row['gse']]['reason']} for row in table)
             st.download_button("Download screening review (CSV)", data=audit.getvalue(),
                                file_name="geo_crc_relevance_review.csv", mime="text/csv", on_click="ignore")
 
@@ -470,7 +524,8 @@ def prepare_catalog_preview(included, retained, classifier):
 
 
 def render_catalog_preview(candidates, state):
-    included = tuple(gse for gse in candidates if state['rows'].get(gse, {}).get('decision') == 'include')
+    included = tuple(gse for gse in candidates if gse in state['rows']
+                     and effective_screening_row(state, gse)['decision'] == 'include')
     if not included:
         return
 
