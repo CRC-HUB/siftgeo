@@ -210,58 +210,34 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
     return result
 
 
+def read_overlap_counts(result, candidate_count):
+    """Count candidate studies, rather than study pairs or comparison failures."""
+    missing = candidate_count - result['candidate_verified']
+    overlapping = (len({pair['gse'] for pair in result['pairs'] if pair['scope'] == 'CRC Atlas'})
+                   if result['cohort_available'] else None)
+    return missing, overlapping
+
+
 def render_read_overlap(discovery):
     result = discovery.get('read_overlap')
     if result is None:
         return
+    total = len(discovery['candidates'])
+    missing, overlapping = read_overlap_counts(result, total)
     with st.container(key='read_overlap_panel'):
         section_header('Sequencing read overlap')
-        st.caption('Exact, nonempty SRA ReadHash matches between different studies. Coverage is based on '
-                   'distinct run read hashes, not the proportion of individual sequencing reads. Flags are for review.')
-        st.caption(f"Verified candidate metadata: {result['candidate_verified']:,} of {len(discovery['candidates']):,} studies.")
-        if not result['cohort_available']:
-            st.info('CRC Atlas comparison is unverified. The stored SRA metadata index is unavailable.')
+        first, second = st.columns(2)
+        first.metric('New studies with missing ReadHash', f'{missing:,}',
+                     help='Studies with at least one missing or unverifiable sample or run ReadHash.')
+        second.metric('New studies overlapping CRC Atlas', f'{overlapping:,}' if overlapping is not None else 'Unavailable',
+                      help='Distinct new studies sharing at least one exact, nonempty SRA ReadHash with a saved study.')
+        st.caption(f'Among {total:,} new studies. A study can count in both categories. '
+                   'Overlap is based on available exact run hashes, not individual reads.')
+        if overlapping is None:
+            st.info('CRC Atlas comparison is unavailable because the stored SRA metadata index could not be read.')
         else:
-            st.caption(f"Verified Atlas metadata: {result['cohort_verified']:,} of {result['cohort_studies']:,} studies.")
-        summary = pd.DataFrame(result['summaries'])
-        st.dataframe(summary, hide_index=True, width='stretch', column_config={
-            'gse': 'GSE', 'scope': 'Compared against', 'status': 'Overlap status',
-            'matching_studies': 'Matching GSEs', 'known_hashes': 'Distinct known hashes',
-            'coverage_verified': 'Full comparison coverage', 'verified_samples': 'Verified GSMs',
-        })
-        unverified = []
-        for gse, study in discovery['metadata'].items():
-            if study.get('error'):
-                unverified.append({'GSE': gse, 'GSM': '', 'Reason': 'GEO metadata retrieval failed.'})
-            for gsm, record in study.get('records', {}).items():
-                check = record.get('sra', {})
-                if check.get('status') != 'verified':
-                    unverified.append({'GSE': gse, 'GSM': gsm, 'Reason': check.get('reason') or 'SRA verification incomplete.'})
-        if unverified:
-            with st.expander('Unverified candidate metadata'):
-                st.dataframe(unverified, hide_index=True, width='stretch')
-        pairs = result['pairs']
-        if not pairs:
-            st.caption('No identical nonempty read hashes were detected in the available metadata.')
-            return
-        st.warning(f'{len(pairs):,} study pairs share one or more identical read hashes. Review these before combining datasets.')
-        st.dataframe([{
-            'GSE': pair['gse'], 'Matching GSE': pair['matching_gse'], 'Scope': pair['scope'],
-            'Overlap status': pair['status'], 'Shared hashes': pair['shared_hashes'],
-            'GSE hash coverage': f"{pair['shared_hashes']}/{pair['left_hashes']}",
-            'Matching GSE hash coverage': f"{pair['shared_hashes']}/{pair['right_hashes']}",
-            'GSE matching runs': f"{pair['left_matching_runs']}/{pair['left_runs']}",
-            'Matching GSE matching runs': f"{pair['right_matching_runs']}/{pair['right_runs']}",
-        } for pair in pairs], hide_index=True, width='stretch')
-        with st.expander('Matching samples and sequencing runs'):
-            choice = st.selectbox('Study pair', range(len(pairs)), key='read_overlap_pair',
-                                  format_func=lambda i: f"{pairs[i]['gse']} / {pairs[i]['matching_gse']} ({pairs[i]['scope']})")
-            pair = pairs[choice]
-            st.dataframe([{
-                'ReadHash': match['read_hash'],
-                pair['gse']: '; '.join(f'{gsm} / {run}' for gsm, run in match['left']),
-                pair['matching_gse']: '; '.join(f'{gsm} / {run}' for gsm, run in match['right']),
-            } for match in pair['matches']], hide_index=True, width='stretch')
+            st.caption(f"Atlas metadata coverage: {result['cohort_verified']:,}/{result['cohort_studies']:,} studies fully verified. "
+                       'Zero detected matches does not guarantee that missing hashes do not overlap.')
 
 
 def render_discovery_results(result):

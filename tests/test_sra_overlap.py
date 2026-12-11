@@ -157,6 +157,7 @@ class RunInfoTests(unittest.TestCase):
         self.assertNotIn(('GSE1', 'GSE1'), pairs)
         no = study('GSM9', [run('SRR9', 'SRX9', 'different')])
         result = sra.compare_candidates({'GSE1': a, 'GSE9': no}, None)
+        self.assertEqual(app.read_overlap_counts(result, 2), (0, None))
         statuses = {(r['gse'], r['scope']): r['status'] for r in result['summaries']}
         self.assertEqual(statuses[('GSE1', 'New studies')], 'No detected overlap')
         self.assertEqual(statuses[('GSE1', 'CRC Atlas')], 'Unverified')
@@ -236,17 +237,19 @@ class MetadataCacheTests(unittest.TestCase):
         self.assertEqual(cohort['GSE1']['records']['GSM2']['sra']['status'], 'unverified')
         self.assertFalse(sra.study_profiles(cohort)['GSE1']['verified'])
 
-    def test_search_displays_new_and_atlas_matches_without_excluding_candidates(self):
+    def test_search_displays_distinct_study_counts_without_overlap_tables_or_exclusions(self):
         def lookup(links, pace):
-            return {link: {'runs': [run(f'SRR{link[3:]}', link, 'shared')], 'reason': ''}
+            return {link: {'runs': [run(f'SRR{link[3:]}', link, 'shared')] +
+                                    ([run('SRR20', link, '')] if link == 'SRX2' else []), 'reason': ''}
                     for link in links}
 
         classifier = Mock()
         classifier.classify_relevance.return_value = {'decision': 'include', 'reason': 'CRC study'}
-        cohort = {'GSE9': study('GSM9', [run('SRR9', 'SRX9', 'shared')])}
+        cohort = {'GSE9': study('GSM9', [run('SRR9', 'SRX9', 'shared')]),
+                  'GSE10': study('GSM10', [run('SRR10', 'SRX10', 'shared')])}
         with (TemporaryDirectory() as directory,
-              patch.object(app.landing, 'hosted_counts', return_value={'studies': 1, 'samples': 1}),
-              patch.object(app.supabase_catalog, 'saved_studies', return_value={'GSE9'}),
+              patch.object(app.landing, 'hosted_counts', return_value={'studies': 2, 'samples': 2}),
+              patch.object(app.supabase_catalog, 'saved_studies', return_value={'GSE9', 'GSE10'}),
               patch.object(app.supabase_catalog, 'read_overlap_catalog', return_value=cohort),
               patch.object(geo, 'search_accessions', return_value=iter(['GSE1', 'GSE2'])),
               patch.object(geo, 'fetch_series_and_samples', side_effect=lambda gse, pace: geo_metadata(gse)) as fetch,
@@ -262,9 +265,12 @@ class MetadataCacheTests(unittest.TestCase):
             self.assertFalse(test.error)
             result = test.session_state[app.DISCOVERY_RESULT_KEY]
             self.assertEqual(result['candidates'], ['GSE1', 'GSE2'])
-            self.assertEqual(len(result['read_overlap']['pairs']), 3)
-            self.assertTrue(any('study pairs share' in warning.value for warning in test.warning))
-            self.assertTrue(any('Matching GSE' in frame.value.columns for frame in test.dataframe))
+            self.assertEqual(len(result['read_overlap']['pairs']), 5)
+            self.assertEqual(app.read_overlap_counts(result['read_overlap'], 2), (1, 2))
+            metrics = {metric.label: metric.value for metric in test.metric}
+            self.assertEqual(metrics['New studies with missing ReadHash'], '1')
+            self.assertEqual(metrics['New studies overlapping CRC Atlas'], '2')
+            self.assertEqual(len(test.dataframe), 1)  # Discovery table only.
             factory.assert_not_called()
             test.button(key='check_crc_relevance').click().run()
             self.assertFalse(test.exception)
