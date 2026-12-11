@@ -10,12 +10,16 @@ STEPS = {
     "catalog": "Atlas catalog",
     "geo": "GEO search",
     "libraries": "Sample libraries",
+    "metadata": "Study metadata",
+    "sra": "Read overlap",
     "results": "Results",
 }
 HEADINGS = {
     "catalog": "Reading saved Atlas accessions",
     "geo": "Finding new studies in GEO",
     "libraries": "Checking sample libraries",
+    "metadata": "Retrieving study and sample metadata",
+    "sra": "Checking SRA run metadata and read overlap",
     "results": "Search complete",
 }
 
@@ -24,7 +28,8 @@ class SearchProgress:
     def __init__(self, *, with_library_filters):
         st.html(Path(__file__).with_suffix(".css"))
         self.region = st.empty()
-        self.steps = [step for step in STEPS if step != "libraries" or with_library_filters]
+        self.steps = [step for step in STEPS if (step != "libraries" or with_library_filters)
+                      and (step != "metadata" or not with_library_filters)]
         self.visited = set()
         self.stage = "catalog"
         self.counts = (0, 0, 0, 0)

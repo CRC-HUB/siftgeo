@@ -40,6 +40,11 @@ class SearchBuilderTests(unittest.TestCase):
         saved = patch.object(app.supabase_catalog, 'saved_studies', return_value=set())
         self.saved_studies = saved.start()
         self.addCleanup(saved.stop)
+        # These tests isolate the existing discovery and LLM screens. The new
+        # metadata/SRA phase has dedicated end-to-end tests below.
+        overlap = patch.object(app.metadata_cache, 'populate')
+        overlap.start()
+        self.addCleanup(overlap.stop)
 
     def make_app(self):
         test = AppTest.from_file(str(APP), default_timeout=25).run()
@@ -259,10 +264,10 @@ class SearchBuilderTests(unittest.TestCase):
             "records": {"GSM20": {"title": ["GEO title"]}},
         }}
         classifier = Mock()
-        classifier.classify_study.return_value = {
+        classifier.classify_with_samples.return_value = ({
             "same_condition": True, "conditions": '["Baseline"]', "n_of_conditions": 1,
             "treatment_type": "none_reported",
-        }
+        }, {"GSM20": "Baseline"})
         with (
             patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {"GSM20": existing_sample})) as inputs,
             patch.object(geo, "read_catalog_rows", side_effect=AssertionError("Attempted a local CSV read")),
@@ -272,7 +277,22 @@ class SearchBuilderTests(unittest.TestCase):
         inputs.assert_called_once_with(("GSE10",), {"GSM20"})
         self.assertEqual(json.loads(result["samples"][0]["gse_ids"]), ["GSE10", "GSE9"])
         self.assertEqual(result["samples"][0]["title"], "Curated title")
+        self.assertEqual(json.loads(result["samples"][0]["condition"]), {"GSE10": "Baseline"})
         self.assertEqual(result["studies"][0]["treatment_type"], "none_reported")
+
+    def test_paired_csv_persists_assignments_across_studies(self):
+        with TemporaryDirectory() as directory:
+            studies = Path(directory) / 'studies.csv'
+            samples = Path(directory) / 'samples.csv'
+            for gse, label in [('GSE1', 'Vehicle'), ('GSE2', 'Control')]:
+                row = {'gse': gse, 'sample_count': 1, 'conditions': json.dumps([label]),
+                       'conditions_by_gsm': {'GSM1': label}}
+                geo.save_accepted_results(studies, samples, [row], {gse: {'GSM1': {}}}, merge=studies.exists())
+                _, records = geo.read_sample_export(samples)
+                if gse == 'GSE1':
+                    self.assertEqual(records['GSM1']['condition'], 'Vehicle')
+            self.assertEqual(json.loads(records['GSM1']['condition']), {'GSE1': 'Vehicle', 'GSE2': 'Control'})
+            self.assertNotIn('conditions_by_gsm', geo.read_catalog_rows(studies)[0])
 
     def test_discovery_error_is_visible_and_no_result_is_published(self):
         with patch.object(geo, "request_entrez", side_effect=OSError("Network unavailable")):
@@ -657,12 +677,12 @@ class SearchBuilderTests(unittest.TestCase):
 
         self.count_checker.side_effect = checker
         annotation = Mock()
-        annotation.classify_study.return_value = {
+        annotation.classify_with_samples.return_value = ({
             'same_condition': True, 'conditions': '["Baseline"]', 'n_of_conditions': 1,
             'condition_status': 'resolved', 'condition_review_reason': '', 'sample_types': 'biospecimen',
             'seq_type': 'RNA-Seq', 'contain_treatment': False, 'treatment_type': 'not_reported',
             'technical_replicates': 'F', 'biological_replicates': 'F', 'study_category': 'Clinical Features',
-        }
+        }, {'GSM1': 'Baseline'})
         with (
             patch.object(geo, 'search_accessions', return_value=iter(candidates)),
             patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata),
@@ -690,7 +710,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.exception)
             self.assertFalse(test.error)
             preview_inputs.assert_called_once_with(('GSE2100',), {'GSM1'})
-            self.assertEqual(annotation.classify_study.call_args.args[0]['gse'], 'GSE2100')
+            self.assertEqual(annotation.classify_with_samples.call_args.args[0]['gse'], 'GSE2100')
             self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']['accessions'], ('GSE2100',))
             test.selectbox(key='crc_manual_review_study').set_value('GSE2101').run()
             test.button(key='crc_manual_exclude').click().run()
@@ -1088,9 +1108,9 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertTrue(third_started.wait(3), 'Free worker did not start the third study')
             if study['gse'] == 'GSE9':
                 third_started.set()
-            return {'conditions': '["Baseline"]', 'n_of_conditions': 1}
+            return {'conditions': '["Baseline"]', 'n_of_conditions': 1}, {samples[0]['gsm']: 'Baseline'}
         classifier = Mock()
-        classifier.classify_study.side_effect = annotate
+        classifier.classify_with_samples.side_effect = annotate
         with patch.object(app, 'RELEVANCE_WORKERS', 2), patch.object(app.st, 'progress'), \
              patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})):
             preview = app.prepare_catalog_preview(included, retained, classifier)
@@ -1120,11 +1140,14 @@ class SearchBuilderTests(unittest.TestCase):
             'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'none_reported',
             'technical_replicates': 'F', 'biological_replicates': 'T', 'study_category': 'Molecular Genetics; Treatments',
         }
-        annotation.classify_study.side_effect = lambda study, samples: (
-            {**resolved, 'conditions': '', 'n_of_conditions': None, 'condition_status': 'review',
-             'condition_review_reason': 'Study-design groups could not be matched to GSM metadata: Treatment'}
-            if study['gse'] == 'GSE13' else resolved
-        )
+        def annotate(study, samples):
+            if study['gse'] == 'GSE13':
+                return {**resolved, 'conditions': '', 'n_of_conditions': None, 'condition_status': 'review',
+                        'condition_review_reason': 'Study-design groups could not be matched to GSM metadata: Treatment'}, {}
+            if study['gse'] == 'GSE10':
+                return {**resolved, 'conditions': '["Tumor"]', 'n_of_conditions': 1, 'same_condition': True}, {'GSM20': 'Tumor'}
+            return resolved, {'GSM20': 'Normal', 'GSM21': 'Tumor'}
+        annotation.classify_with_samples.side_effect = annotate
 
         existing_sample = dict.fromkeys(app.supabase_catalog.SAMPLE_FIELDS, '')
         existing_sample.update(gsm='GSM20', gse_ids='["GSE9"]', title='Curated title',
@@ -1152,7 +1175,7 @@ class SearchBuilderTests(unittest.TestCase):
             create_classifier.assert_called_once_with('llm')
             inputs.assert_called_once_with(('GSE10', 'GSE11', 'GSE13'), {'GSM20', 'GSM21', 'GSM23'})
             self.assertEqual(fetch.call_count, len(candidates))
-            public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_study.call_args_list}
+            public_metadata = {call.args[0]['gse']: call.args[1] for call in annotation.classify_with_samples.call_args_list}
             self.assertEqual(set(public_metadata), {'GSE10', 'GSE11', 'GSE13'})
             self.assertEqual(test.dataframe[-3].value['GEO accession'].tolist(), ['GSE13'])
             self.assertEqual(test.dataframe[-3].value['Status'].tolist(), ['review'])
@@ -1161,7 +1184,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
             study_rows = test.dataframe[-2].value
             self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
-            self.assertEqual(study_rows['conditions'].map(json.loads).tolist(), [['Tumor', 'Normal']] * 2)
+            self.assertEqual(study_rows['conditions'].map(json.loads).tolist(), [['Tumor'], ['Tumor', 'Normal']])
             self.assertNotIn('sample_condition', study_rows.columns)
             self.assertNotIn('comparisons', study_rows.columns)
             self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])
@@ -1174,13 +1197,46 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertNotIn('count_terms', study_rows.columns)
             self.assertEqual(self.count_checker.call_count, count_checks)
             sample_rows = test.dataframe[-1].value.set_index('gsm')
+            self.assertEqual(sample_rows.loc['GSM21', 'condition'], 'Tumor')
+            self.assertEqual(json.loads(sample_rows.loc['GSM20', 'condition']), {'GSE10': 'Tumor', 'GSE11': 'Normal'})
             self.assertEqual(set(sample_rows.index), {'GSM20', 'GSM21'})
             self.assertEqual(json.loads(sample_rows.loc['GSM20', 'gse_ids']), ['GSE10', 'GSE11', 'GSE9'])
             self.assertEqual(sample_rows.loc['GSM20', 'title'], 'Curated title')
             self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
             self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
-            test.run()
-            self.assertEqual(annotation.classify_study.call_count, 3)
+            test.button(key='exclude_condition_GSE13').click().run()
+            draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
+            self.assertEqual(draft['unresolved'], [])
+            self.assertEqual(draft['condition_reviews'][0]['Status'], 'excluded')
+            self.assertEqual([row['gse'] for row in draft['studies']], ['GSE10', 'GSE11'])
+            test.button(key='reset_condition_GSE13').click().run()
+            test.toggle(key='clarify_conditions_GSE13').set_value(True).run()
+            submit = 'FormSubmitter:condition_form_GSE13_review-Apply clarification'
+            test.button(key=submit).click().run()
+            self.assertTrue(any('Cite the source' in error.value for error in test.error))
+            test.text_area(key='condition_source_GSE13_review').set_value('Supplementary table 1 defines both groups.')
+            test.button(key=submit).click().run()
+            self.assertTrue(any('condition for every sample' in error.value for error in test.error))
+            mapping = [{'GSM': 'GSM20', 'Condition': 'Primary tumor'}, {'GSM': 'GSM23', 'Condition': 'Adjacent tissue'}]
+            with patch.object(app.st, 'data_editor', return_value=mapping):
+                test.button(key=submit).click().run()
+            self.assertFalse(test.exception)
+            draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
+            self.assertEqual(draft['condition_reviews'][0]['Status'], 'clarified')
+            self.assertEqual(draft['annotations']['GSE13']['condition_status'], 'review')
+            self.assertEqual(draft['studies'][-1]['n_of_conditions'], 2)
+            self.assertEqual(json.loads(draft['studies'][-1]['conditions']), ['Primary tumor', 'Adjacent tissue'])
+            samples = {row['gsm']: json.loads(row['gse_ids']) for row in draft['samples']}
+            self.assertIn('GSE13', samples['GSM20'])
+            self.assertEqual(samples['GSM23'], ['GSE13'])
+            self.assertEqual(next(row['condition'] for row in draft['samples'] if row['gsm'] == 'GSM23'), 'Adjacent tissue')
+            test.button(key='reset_condition_GSE13').click().run()
+            draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
+            self.assertEqual(draft['unresolved'], ['GSE13'])
+            samples = {row['gsm']: json.loads(row['gse_ids']) for row in draft['samples']}
+            self.assertEqual(samples['GSM20'], ['GSE10', 'GSE11', 'GSE9'])
+            self.assertNotIn('GSM23', samples)
+            self.assertEqual(annotation.classify_with_samples.call_count, 3)
             test.button(key='run_search').click().run()
             self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
 

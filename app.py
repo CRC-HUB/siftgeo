@@ -33,6 +33,7 @@ import fetch_geo_data as geo  # noqa: E402
 import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
 import supp_file_checker  # noqa: E402
+import metadata_cache  # noqa: E402
 import landing  # noqa: E402
 from search_progress import SearchProgress  # noqa: E402
 import how_it_works  # noqa: E402
@@ -112,10 +113,10 @@ RAW_COUNT_SOURCES = {
 }
 
 
-@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
 def discovery_geo_records(gse, _pace):
-    """Reuse recent public GEO metadata between discovery and CRC screening."""
-    return geo.fetch_series_and_samples(gse, _pace)
+    """Read only the Series and Sample attributes retained for this search session."""
+    series, records = geo.fetch_series_and_samples(gse, _pace)
+    return geo.retain_series_metadata(series), records
 
 
 def library_value(value):
@@ -141,6 +142,7 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
     seen = set()
     excluded = []
     candidates = []
+    metadata = {}
     checked = 0
 
     def report(stage):
@@ -168,19 +170,19 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
                (('library_source', library_sources), ('library_strategy', library_strategies)) if values}
     skipped = Counter()
     report('geo')
+    pace = geo.sample_request_pacer()
     if filters:
-        pace = geo.sample_request_pacer()
 
         def check(gse):
             try:
-                _, records = discovery_geo_records(gse, pace)
+                series, records = discovery_geo_records(gse, pace)
             except HTTPError as error:
                 if error.code in (404, 410):
-                    return 'unverified'
+                    return 'unverified', None
                 raise
             except ValueError:
-                return 'unverified'  # GEO could not provide the complete sample list.
-            return study_library_match(records, filters)
+                return 'unverified', None  # GEO could not provide the complete sample list.
+            return study_library_match(records, filters), {'series': series, 'records': records}
 
         with ThreadPoolExecutor(max_workers=RELEVANCE_WORKERS) as pool:
             while len(candidates) < limit:
@@ -189,10 +191,11 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
                 if not batch:
                     break
                 report('libraries')
-                for gse, status in zip(batch, pool.map(check, batch)):
+                for gse, (status, retained) in zip(batch, pool.map(check, batch)):
                     checked += 1
                     if status == 'matched':
                         candidates.append(gse)
+                        metadata[gse] = retained
                     else:
                         skipped[status] += 1
                     report('libraries')
@@ -200,9 +203,67 @@ def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), libra
         for accession in islice(pending, limit):
             candidates.append(accession)
             report('geo')
+    result = {"query": query, "limit": limit, "excluded": excluded, "candidates": candidates,
+              "library_sources": library_sources, "library_strategies": library_strategies,
+              "library_skipped": skipped, "metadata": metadata, "sra_lookup": {}}
+    if candidates:
+        metadata_cache.populate(result, pace, report, discovery_geo_records, completed_studies)
     report('results')
-    return {"query": query, "limit": limit, "excluded": excluded, "candidates": candidates,
-            "library_sources": library_sources, "library_strategies": library_strategies, "library_skipped": skipped}
+    return result
+
+
+def render_read_overlap(discovery):
+    result = discovery.get('read_overlap')
+    if result is None:
+        return
+    with st.container(key='read_overlap_panel'):
+        section_header('Sequencing read overlap')
+        st.caption('Exact, nonempty SRA ReadHash matches between different studies. Coverage is based on '
+                   'distinct run read hashes, not the proportion of individual sequencing reads. Flags are for review.')
+        st.caption(f"Verified candidate metadata: {result['candidate_verified']:,} of {len(discovery['candidates']):,} studies.")
+        if not result['cohort_available']:
+            st.info('CRC Atlas comparison is unverified. The stored SRA metadata index is unavailable.')
+        else:
+            st.caption(f"Verified Atlas metadata: {result['cohort_verified']:,} of {result['cohort_studies']:,} studies.")
+        summary = pd.DataFrame(result['summaries'])
+        st.dataframe(summary, hide_index=True, width='stretch', column_config={
+            'gse': 'GSE', 'scope': 'Compared against', 'status': 'Overlap status',
+            'matching_studies': 'Matching GSEs', 'known_hashes': 'Distinct known hashes',
+            'coverage_verified': 'Full comparison coverage', 'verified_samples': 'Verified GSMs',
+        })
+        unverified = []
+        for gse, study in discovery['metadata'].items():
+            if study.get('error'):
+                unverified.append({'GSE': gse, 'GSM': '', 'Reason': 'GEO metadata retrieval failed.'})
+            for gsm, record in study.get('records', {}).items():
+                check = record.get('sra', {})
+                if check.get('status') != 'verified':
+                    unverified.append({'GSE': gse, 'GSM': gsm, 'Reason': check.get('reason') or 'SRA verification incomplete.'})
+        if unverified:
+            with st.expander('Unverified candidate metadata'):
+                st.dataframe(unverified, hide_index=True, width='stretch')
+        pairs = result['pairs']
+        if not pairs:
+            st.caption('No identical nonempty read hashes were detected in the available metadata.')
+            return
+        st.warning(f'{len(pairs):,} study pairs share one or more identical read hashes. Review these before combining datasets.')
+        st.dataframe([{
+            'GSE': pair['gse'], 'Matching GSE': pair['matching_gse'], 'Scope': pair['scope'],
+            'Overlap status': pair['status'], 'Shared hashes': pair['shared_hashes'],
+            'GSE hash coverage': f"{pair['shared_hashes']}/{pair['left_hashes']}",
+            'Matching GSE hash coverage': f"{pair['shared_hashes']}/{pair['right_hashes']}",
+            'GSE matching runs': f"{pair['left_matching_runs']}/{pair['left_runs']}",
+            'Matching GSE matching runs': f"{pair['right_matching_runs']}/{pair['right_runs']}",
+        } for pair in pairs], hide_index=True, width='stretch')
+        with st.expander('Matching samples and sequencing runs'):
+            choice = st.selectbox('Study pair', range(len(pairs)), key='read_overlap_pair',
+                                  format_func=lambda i: f"{pairs[i]['gse']} / {pairs[i]['matching_gse']} ({pairs[i]['scope']})")
+            pair = pairs[choice]
+            st.dataframe([{
+                'ReadHash': match['read_hash'],
+                pair['gse']: '; '.join(f'{gsm} / {run}' for gsm, run in match['left']),
+                pair['matching_gse']: '; '.join(f'{gsm} / {run}' for gsm, run in match['right']),
+            } for match in pair['matches']], hide_index=True, width='stretch')
 
 
 def render_discovery_results(result):
@@ -330,7 +391,7 @@ def completed_studies(items, process, stop):
             stop.set()
 
 
-def screen_relevance_candidates(selected, classifier, state, *, library_strategies=(), library_sources=()):
+def screen_relevance_candidates(selected, classifier, state, *, library_strategies=(), library_sources=(), discovery=None):
     pace = geo.sample_request_pacer()
     stop = Event()
     started = perf_counter()
@@ -340,17 +401,25 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
         criteria['library_strategies'] = library_strategies
     # A running Streamlit session can retain the previous module during deployment.
     prepare_cached = getattr(relevance, 'candidate_study_and_samples', None)
+    cached = discovery.setdefault('metadata', {}) if discovery is not None else {}
 
     def screen_candidate(gse):
         if stop.is_set():
             return None
         try:
             with measure_stage(study_timings[gse], 'metadata'):
-                if (library_sources or library_strategies) and prepare_cached is not None:
+                retained = cached.get(gse, {})
+                if retained.get('records') and prepare_cached is not None:
+                    series, records = retained['series'], retained['records']
+                    study, samples = prepare_cached(gse, series, records)
+                elif (library_sources or library_strategies) and prepare_cached is not None:
                     series, records = discovery_geo_records(gse, pace)
+                    cached[gse] = {'series': series, 'records': records}
                     study, samples = prepare_cached(gse, series, records)
                 else:
                     study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
+                    series = geo.retain_series_metadata(series)
+                    cached[gse] = {'series': series, 'records': records}
         except (OSError, HTTPException, ValueError, KeyError) as error:
             warning = None
             if isinstance(error, (OSError, HTTPException)):
@@ -409,6 +478,8 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
     for timings in study_timings.values():
         totals.update(timings)
     state['screen_timing'] = {'elapsed': perf_counter() - started, 'stages': totals, 'completed': completed}
+    if discovery is not None and 'read_overlap' in discovery:
+        metadata_cache.refresh_overlap(discovery, pace)
     st.session_state[RELEVANCE_RESULT_KEY] = state
 
 
@@ -502,7 +573,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             else:
                 with st.spinner("Screening studies", show_time=True):
                     screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies,
-                                                library_sources=discovery.get('library_sources', ()))
+                                                library_sources=discovery.get('library_sources', ()), discovery=discovery)
         if rows:
             if timing := state.get('screen_timing'):
                 stages = timing['stages']
@@ -589,7 +660,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
     render_catalog_preview(candidates, state)
 
 
-def prepare_catalog_preview(included, retained, classifier):
+def prepare_catalog_preview(included, retained, classifier, *, previous=None):
     """Build the proposed study and sample rows from the retained GEO records."""
     started = perf_counter()
     timings = {}
@@ -611,8 +682,9 @@ def prepare_catalog_preview(included, retained, classifier):
             for gsm, record in records_by_study[gse].items()
         ]
         study['contain_cell_lines'] = study['contain_cell_lines'] or any(map(geo.sample_has_cell_line, sample_metadata))
-        study.update(classifier.classify_study(study, sample_metadata))
-        return {field: study.get(field, '') for field in study_fields}
+        annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
+        study.update(annotation)
+        return {**{field: study.get(field, '') for field in study_fields}, 'conditions_by_gsm': by_gsm}
 
     by_gse = {}
     progress = st.progress(0, text="Preparing study annotations and sample rows…")
@@ -625,28 +697,95 @@ def prepare_catalog_preview(included, retained, classifier):
     finally:
         progress.empty()
 
-    def requires_review(study):
-        return study.get('condition_status') == 'review' or not study['conditions']
-
     merge_started = perf_counter()
-    annotated_studies = [by_gse[gse] for gse in included]
-    accepted = [study for study in annotated_studies if not requires_review(study)]
-    reviews = [{'GEO accession': study['gse'], 'Status': 'review',
-                'Reason': study.get('condition_review_reason') or 'Experimental conditions could not be established for all samples.'}
-               for study in annotated_studies if requires_review(study)]
-    unresolved = [review['GEO accession'] for review in reviews]
-    accepted_records = {study['gse']: records_by_study[study['gse']] for study in accepted}
+    preview = {'accessions': included, 'annotations': by_gse, 'existing_samples': existing_samples, 'timings': timings}
+    decisions = {}
+    if previous:
+        for gse, decision in previous.get('condition_decisions', {}).items():
+            if gse in by_gse and previous['annotations'][gse] == by_gse[gse]:
+                decisions[gse] = decision
+    preview.update(condition_review_tables(preview, retained, decisions))
+    timings['tables'] = perf_counter() - merge_started
+    timings['elapsed'] = perf_counter() - started
+    return preview
+
+
+def condition_review_tables(preview, retained, decisions):
+    """Rebuild the draft from the original annotation and catalog snapshot after each review."""
+    accepted, reviews = [], []
+    for gse in preview['accessions']:
+        study = preview['annotations'][gse]
+        if study.get('condition_status') == 'review' or not study['conditions']:
+            decision = decisions.get(gse, {})
+            status = decision.get('status', 'review')
+            review = {'GEO accession': gse, 'Status': status, 'Reason': study.get('condition_review_reason')
+                      or 'Experimental conditions could not be established for all samples.'}
+            reviews.append(review)
+            if status != 'clarified':
+                continue
+            mapping = decision['conditions_by_gsm']
+            if set(mapping) != set(retained[gse]['records']) or not mapping or len(mapping) != int(study['sample_count']):
+                raise ValueError(f'{gse} needs a condition for every expected GSM.')
+            if not decision['source'].strip():
+                raise ValueError('Cite the source that defines these conditions.')
+            review['Curator evidence'] = decision['source']
+            if any(not isinstance(label, str) or not label.strip() for label in mapping.values()):
+                raise ValueError('Enter a condition for every sample.')
+            labels = list(dict.fromkeys(label.strip() for label in mapping.values()))
+            study = {**study, 'conditions_by_gsm': {gsm: value.strip() for gsm, value in mapping.items()},
+                     'condition_status': 'resolved', 'condition_review_reason': '', 'same_condition': len(labels) == 1,
+                     'conditions': json.dumps(labels, ensure_ascii=False), 'n_of_conditions': len(labels)}
+        accepted.append(study)
+    accepted_records = {study['gse']: retained[study['gse']]['records'] for study in accepted}
     accepted_samples = {gsm for records in accepted_records.values() for gsm in records}
+    # The catalog merger enriches rows in place. Start from the snapshot so an undo also removes GSM memberships.
+    existing_samples = {gsm: dict(row) for gsm, row in preview['existing_samples'].items()}
     sample_fields, merged_samples = geo.merge_accepted_sample_rows(
         supabase_catalog.SAMPLE_FIELDS, existing_samples, accepted, accepted_records,
         source="Supabase catalog",
     )
     samples = [{field: row.get(field, '') for field in sample_fields}
                for row in merged_samples if row['gsm'] in accepted_samples]
-    timings['tables'] = perf_counter() - merge_started
-    timings['elapsed'] = perf_counter() - started
-    return {'accessions': included, 'studies': accepted, 'samples': samples, 'unresolved': unresolved,
-            'condition_reviews': reviews, 'timings': timings}
+    study_rows = [{k: v for k, v in row.items() if k != 'conditions_by_gsm'} for row in accepted]
+    return {'studies': study_rows, 'samples': samples, 'condition_reviews': reviews, 'condition_decisions': decisions,
+            'unresolved': [row['GEO accession'] for row in reviews if row['Status'] == 'review']}
+
+
+def render_condition_review(preview, retained):
+    with st.expander("Studies requiring condition review"):
+        st.dataframe(preview['condition_reviews'], hide_index=True, width="stretch")
+        gse = st.selectbox('Study for condition review', [row['GEO accession'] for row in preview['condition_reviews']],
+                           key='condition_review_study')
+        st.link_button('View study in GEO', f'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={gse}')
+        decisions = dict(preview['condition_decisions'])
+        previous = decisions.get(gse, {})
+        if st.toggle('Clarify sample conditions', key=f'clarify_conditions_{gse}'):
+            records = retained[gse]['records']
+            rows = [{'GSM': gsm, 'Sample title': geo.field_values(record, geo.EXPORT_FIELDS['title']),
+                     'Condition': previous.get('conditions_by_gsm', {}).get(gsm, '')} for gsm, record in records.items()]
+            form_key = f"{gse}_{previous.get('status', 'review')}"
+            with st.form(f'condition_form_{form_key}'):
+                st.caption('Give each sample a descriptive condition. Use the same wording for samples in the same group.')
+                edited = st.data_editor(rows, disabled=['GSM', 'Sample title'], hide_index=True, width='stretch',
+                                        key=f'condition_assignments_{form_key}')
+                source = st.text_area('Source and evidence defining these conditions', value=previous.get('source', ''),
+                                      key=f'condition_source_{form_key}')
+                if st.form_submit_button('Apply clarification'):
+                    decisions[gse] = {'status': 'clarified', 'source': source.strip(),
+                                      'conditions_by_gsm': {row['GSM']: row.get('Condition') for row in edited}}
+        with st.container(horizontal=True, gap='small'):
+            if st.button('Exclude from draft', key=f'exclude_condition_{gse}', disabled=previous.get('status') == 'excluded'):
+                decisions[gse] = {'status': 'excluded'}
+            if st.button('Reset condition review', key=f'reset_condition_{gse}', disabled=not previous):
+                decisions.pop(gse)
+        if decisions != preview['condition_decisions']:
+            try:
+                updated = condition_review_tables(preview, retained, decisions)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                preview.update(updated)
+                st.rerun()
 
 
 def render_catalog_preview(candidates, state):
@@ -658,19 +797,20 @@ def render_catalog_preview(candidates, state):
     with st.container(key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
         st.caption("Prepare the study and sample tables for studies that passed CRC screening and have identifiable sample conditions. Each uncached study annotation uses a billable OpenAI request.")
+        preview = state.get('catalog_preview')
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             try:
                 classifier = geo.make_condition_classifier('llm')
                 with st.spinner("Preparing review tables", show_time=True):
-                    state['catalog_preview'] = prepare_catalog_preview(included, state['metadata'], classifier)
+                    preview = prepare_catalog_preview(included, state['metadata'], classifier, previous=preview)
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
                 st.error(f"Could not prepare the review tables. {error}")
             else:
+                state['catalog_preview'] = preview
                 st.session_state[RELEVANCE_RESULT_KEY] = state
 
-        preview = state.get('catalog_preview')
-        if (preview and preview['accessions'] == included and 'unresolved' in preview
-                and all(set(geo.LLM_ANNOTATION_FIELDS) <= row.keys() for row in preview['studies'])):
+        if (preview and preview['accessions'] == included and 'annotations' in preview
+                and all('conditions_by_gsm' in row for row in preview['annotations'].values())):
             if timing := preview.get('timings'):
                 st.markdown(f"**Review preparation time** · {timing['elapsed']:.1f} s")
                 with st.expander("Review preparation time breakdown"):
@@ -679,11 +819,9 @@ def render_catalog_preview(candidates, state):
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"
-                st.warning(f"{count:,} {label} flagged for manual review because GEO metadata could not establish conditions for all samples. These studies are not added to the proposed catalog.")
-                with st.expander("Studies requiring condition review"):
-                    st.dataframe(preview.get('condition_reviews') or [
-                        {'GEO accession': gse, 'Status': 'review'} for gse in preview['unresolved']
-                    ], hide_index=True, width="stretch")
+                st.warning(f"{count:,} {label} held for review because GEO metadata could not establish interpretable conditions for all samples.")
+            if preview['condition_reviews']:
+                render_condition_review(preview, state['metadata'])
             if not preview['studies']:
                 st.info("No studies have resolved sample conditions.")
                 return
@@ -697,7 +835,9 @@ def render_catalog_preview(candidates, state):
                 ]
                 st.dataframe(study_rows, hide_index=True, width="stretch")
             with samples_tab:
-                st.dataframe(preview['samples'], hide_index=True, width="stretch")
+                st.dataframe(preview['samples'], hide_index=True, width="stretch",
+                             column_order=['gsm', 'condition', *(field for field in preview['samples'][0]
+                                                               if field not in ('gsm', 'condition'))])
         elif preview:
             st.info("Prepare the tables again to see the current study annotations.")
 
@@ -1029,7 +1169,10 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
         if (result["query"], result.get("limit"), result.get("library_sources"),
                 result.get("library_strategies")) == search_parameters:
             render_discovery_results(result)
+            overlap_panel = st.container()
             render_relevance_screen(result, library_strategies=library_strategies)
+            with overlap_panel:
+                render_read_overlap(result)
         else:
             st.info("Your search parameters have changed. Run GEO search again to refresh the results.")
 

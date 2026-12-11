@@ -35,12 +35,13 @@ class SearchProgressTests(unittest.TestCase):
             patch.object(app.supabase_catalog, "saved_studies", side_effect=saved_studies),
             patch.object(app.geo, "search_accessions", side_effect=accessions),
             patch.object(app, "discovery_geo_records", side_effect=records),
+            patch.object(app.supabase_catalog, "read_overlap_catalog", return_value=None),
         ):
             result = app.discover_candidates("query", limit=1, library_sources=("TRANSCRIPTOMIC",),
                                              on_progress=report)
         self.assertEqual(result["candidates"], ["GSE3"])
         changes = [stage for i, (stage, _) in enumerate(events) if i == 0 or stage != events[i - 1][0]]
-        self.assertEqual(changes, ["catalog", "geo", "libraries", "geo", "libraries", "results"])
+        self.assertEqual(changes, ["catalog", "geo", "libraries", "geo", "libraries", "sra", "results"])
         self.assertEqual(events[-1][1], {"seen": 3, "saved": 1, "checked": 2, "matched": 1})
 
     def test_completed_empty_runs_only_show_stages_that_applied(self):
@@ -60,7 +61,7 @@ class SearchProgressTests(unittest.TestCase):
                 self.assertNotIn('class="sift-search-current"', body)
                 self.assertIn("0 new", body)
                 self.assertEqual("Sample libraries" in body, bool(filters))
-                self.assertEqual('class="sift-search-skipped"' in body, bool(filters))
+                self.assertIn('class="sift-search-skipped"', body)
                 read.assert_not_called()
 
     def test_error_stops_at_last_stage_with_latest_count(self):

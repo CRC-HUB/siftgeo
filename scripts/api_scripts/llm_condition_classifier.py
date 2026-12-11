@@ -26,7 +26,7 @@ CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6.1-terra'
 DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
-PROMPT_VERSION = 'geo-study-conditions-v10'
+PROMPT_VERSION = 'geo-study-conditions-v11'
 CATEGORY_FILE = APP_ROOT / 'knowledge_base' / 'study_categories.json'
 STUDY_CATEGORIES = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
 CATEGORY_NAMES = {category['id']: category['name'] for category in STUDY_CATEGORIES}
@@ -70,8 +70,13 @@ REPLICATE_SCHEMA = object_schema({
     'present': {'type': 'boolean'},
     'evidence': evidence_list(REPLICATE_STUDY_FIELDS),
 })
+INTERPRETATION_SCHEMA = object_schema({
+    'interpretable': {'type': 'boolean'},
+    'reason': STRING,
+})
 GROUP_SCHEMA = object_schema({
     'label': STRING,
+    'interpretation': INTERPRETATION_SCHEMA,
     'gsms': {'type': 'array', 'items': STRING},
     'evidence': evidence_list(),
 })
@@ -99,7 +104,9 @@ RESULT_SCHEMA = object_schema({
     'study_category': annotated_labels(CATEGORY_NAMES, SUMMARY_STUDY_FIELDS),
     'same_condition': {'type': 'string', 'enum': ['same', 'mixed', 'unclear']},
     'condition_evidence': evidence_list(),
+    'unclear_condition_reason': STRING,
     'uniform_condition': STRING,
+    'uniform_interpretation': {'anyOf': [INTERPRETATION_SCHEMA, {'type': 'null'}]},
     'axes': {'type': 'array', 'items': AXIS_SCHEMA},
     'condition_axes': {'type': 'array', 'items': STRING},
     'sample_types': annotated_labels(SAMPLE_TYPE_LABELS, SUMMARY_STUDY_FIELDS),
@@ -119,6 +126,11 @@ Use basis observed for directly labeled groups, inferred for semantic mappings f
 For every group and contrast, copy a short, contiguous substring from the source text; preserve its spelling, capitalization, and punctuation. evidence.gsm is an actual GSM accession or the empty string for the GSE. field is a field name in the input. Inferred axes require both overall-design evidence and GSM evidence. Every mapped group requires a quote from one of its own GSMs. Design-only groups require an overall_design quote. Explicit contrasts require overall-design evidence.
 Set same_condition to same only if the complete expected roster is present, meaningful conditions are consistent across all supplied samples, and there is no contrast axis. Use mixed if different conditions are supported; unclear if metadata are insufficient. Never turn uncertainty into same. Cite condition evidence for same or mixed. If no meaningful groups can be inferred, return an empty axes list.
 uniform_condition: for same, return one short descriptive label for the shared material, state, or documented intervention and support it with condition_evidence. Avoid generic labels such as "all samples". For mixed or unclear, return an empty string.
+
+Assess the interpretation of every group, and of the uniform_condition when present (otherwise uniform_interpretation is null). A curator must be able to say what material, state, intervention or experimentally defined fraction the label represents. Group membership and group meaning are separate: keep identifiable GSM assignments and the condition-defining axes even when their labels are opaque. Do not drop a defining factor, merge coded groups, or substitute a shared cell line or tissue to make a condition appear resolved.
+Use interpretable=true and an empty reason when the evidence establishes the meaning. Use a descriptive label and cite the source text establishing it, including any code-to-meaning key in the Series title, overall design or GSM fields. Standard labels such as DMSO, primary CRC tumor or shGDPD5 may stand when the metadata identify them as the condition. For Control or KD, use the comparator or knockdown target when the metadata establish it. Do not guess what an acronym expands to. A description of how fractions were separated can establish their meaning even without a biological phenotype.
+When the defining difference is unexplained or the evidence conflicts, retain the original label, set interpretable=false, and give a brief reason specifying what is missing or conflicting. For example, SW480 samples labelled F1, F3 and Pt, with no description of what distinguishes the fractions, remain ambiguous even if every GSM belongs to one of them. A repeated code or the word "fraction" alone supplies no definition. Ignore incidental identifiers that do not define a condition.
+If even the grouping itself is unclear, set same_condition=unclear and use unclear_condition_reason to name any unexplained labels and describe the missing evidence. Cite the available condition_evidence. Leave unclear_condition_reason empty for same or mixed. Use same with a negative uniform_interpretation if every sample demonstrably shares one coded condition whose meaning is unclear.
 
 condition_axes: for a mixed study, list the exact names of the axes that define the experimental condition of each sample. Every selected axis must assign every supplied GSM, and all expected GSMs must be present. If the overall design explicitly enumerates the study's groups, use a single axis with those groups and respect its pooled categories, even if finer subdivisions appear in other axes. When grouping factors apply only to different subsets (such as biopsy status and organoid source), use a single axis listing the applicable groups across the entire study. For crossed factors that apply to every sample, list the separate condition-defining axes. Include designed factors that distinguish conditions and omit secondary stratifications from this list. Other supported axes can still appear in axes for comparison reporting. Use an empty condition_axes list for same, unclear, incomplete rosters, or when the full condition grouping cannot be resolved.
 
@@ -295,14 +307,23 @@ def validate_result(result, payload):
         if re.fullmatch(r'[ACGTUacgtu]{15,}', label.strip()):
             raise LLMClassificationError('LLM returned a sequence rather than a meaningful group label.')
 
+    def check_review_reason(reason, required):
+        if bool(reason.strip()) != required:
+            raise LLMClassificationError('A review reason is required exactly when the condition is unclear.')
+
     status = result['same_condition']
+    check_review_reason(result['unclear_condition_reason'], status == 'unclear')
     check_evidence(result['condition_evidence'], required=status != 'unclear')
     if status == 'same' and (not roster or payload['expected_sample_count'] != len(roster) or result['axes']):
         raise LLMClassificationError('LLM claimed a uniform condition despite an incomplete roster or contrast axes.')
     if status == 'same':
         safe_label(result['uniform_condition'])
-    elif result['uniform_condition']:
-        raise LLMClassificationError('Only a uniform study can have a shared condition label.')
+        if result['uniform_interpretation'] is None:
+            raise LLMClassificationError('A uniform condition needs an interpretation.')
+        interpretation = result['uniform_interpretation']
+        check_review_reason(interpretation['reason'], not interpretation['interpretable'])
+    elif result['uniform_condition'] or result['uniform_interpretation'] is not None:
+        raise LLMClassificationError('Only a uniform study can have a shared condition label and interpretation.')
     axes_seen = set()
     for axis in result['axes']:
         safe_label(axis['axis'])
@@ -318,6 +339,8 @@ def validate_result(result, payload):
         for group in axis['groups']:
             label = group['label']
             safe_label(label)
+            interpretation = group['interpretation']
+            check_review_reason(interpretation['reason'], not interpretation['interpretable'])
             if label.strip().casefold() in {item.strip().casefold() for item in labels}:
                 raise LLMClassificationError('LLM returned duplicate labels within an axis.')
             ids = set(group['gsms'])
@@ -386,30 +409,43 @@ def format_classification(result, payload):
                 parts.append(f'{visible(axis["axis"])}: additional groups {", ".join(map(visible, other))}{note}')
         else:
             parts.append(f'{visible(axis["axis"])}: {" vs ".join(visible(group["label"]) for group in groups)}{note}')
-    same = complete and result['same_condition'] == 'same'
+    same = complete and result['same_condition'] == 'same' and result['uniform_interpretation']['interpretable']
     if not result['axes']:
         parts.append('No contrast observed' if same else 'Unresolved comparison groups')
     return same, '; '.join(parts)
 
 
-def study_conditions(result, payload):
-    """List distinct condition combinations observed in the complete GEO sample roster."""
+def ambiguous_group_reasons(axes):
+    return [f"{axis['axis']} / {group['label']}: {group['interpretation']['reason'].strip()}"
+            for axis in axes for group in axis['groups'] if not group['interpretation']['interpretable']]
+
+
+def resolve_sample_conditions(result, payload):
+    """Resolve one study condition per GSM, preserving the classifier's actual memberships."""
     roster = {sample['gsm'] for sample in payload['samples']}
-    if not roster or len(roster) != payload['expected_sample_count']:
-        return None
     # A design-only comparison describes study groups but cannot identify which
     # GSMs belong to them. Do not conceal it by counting a different mapped axis.
-    if any(axis['basis'] == 'design_only' for axis in result['axes']):
-        return None
+    unmapped = [axis['axis'] for axis in result['axes'] if axis['basis'] == 'design_only']
+    reasons = []
+    if unmapped:
+        reasons.append('Study-design groups could not be matched to GSM metadata: ' + '; '.join(unmapped))
+    if not roster or len(roster) != payload['expected_sample_count']:
+        reasons.append('Incomplete GSM roster.')
+    if result['same_condition'] == 'unclear':
+        reasons.append(result['unclear_condition_reason'].strip())
+    if reasons:
+        return None, ' '.join([*reasons, *ambiguous_group_reasons(result['axes'])])
     if result['same_condition'] == 'same':
-        return [result['uniform_condition'].strip()]
-    if result['same_condition'] != 'mixed':
-        return None
-
+        label = result['uniform_condition'].strip()
+        interpretation = result['uniform_interpretation']
+        if not interpretation['interpretable']:
+            return None, f"Unclear condition label {label}: {interpretation['reason'].strip()}"
+        return {row['gsm']: label for row in payload['samples']}, ''
+    unresolved = 'Experimental conditions could not be established for all samples.'
     axis_names = result['condition_axes']
     if not axis_names:
         if len(result['axes']) != 1:
-            return None
+            return None, ' '.join([unresolved, *ambiguous_group_reasons(result['axes'])])
         axis = result['axes'][0]
         # Unexplained sample names can describe groups without identifying a condition.
         design_groups = {label for contrast in axis['contrasts'] if contrast['basis'] == 'explicit'
@@ -417,7 +453,7 @@ def study_conditions(result, payload):
         if any(group['label'] not in design_groups and not any(
                 evidence['gsm'] and evidence['field'] in ('characteristics', 'source_name', 'description')
                 for evidence in group['evidence']) for group in axis['groups']):
-            return None
+            return None, ' '.join([unresolved, *ambiguous_group_reasons([axis])])
         axis_names = [axis['axis']]
 
     cell_lines_by_gsm = {}
@@ -430,6 +466,7 @@ def study_conditions(result, payload):
 
     by_name = {axis['axis']: axis for axis in result['axes']}
     assignments = {}
+    defining_axes = []
     for name in axis_names:
         axis = by_name[name]
         groups = axis['groups']
@@ -440,32 +477,37 @@ def study_conditions(result, payload):
         )
         if identity_only and not any(contrast['basis'] == 'explicit' for contrast in axis['contrasts']):
             continue
+        defining_axes.append(axis)
         assignments[name] = {gsm: group['label'].strip() for group in groups for gsm in group['gsms']}
+    unclear = ambiguous_group_reasons(defining_axes)
+    if unclear:
+        return None, 'Unclear condition labels: ' + '; '.join(unclear)
     if not assignments or any(axis.keys() != roster for axis in assignments.values()):
-        return None
+        return None, unresolved
 
-    combinations = dict.fromkeys(tuple(axis[sample['gsm']] for axis in assignments.values())
-                                 for sample in payload['samples'])
+    # When source_name is the sole sample-level evidence for every group, identical
+    # sources cannot substantiate different assignments on this axis (e.g. GSE190609).
+    for axis in defining_axes:
+        if all({e['field'] for e in group['evidence'] if e['gsm']} == {'source_name'} for group in axis['groups']):
+            labels_by_source = {}
+            for sample in payload['samples']:
+                source = normalize_quote(sample['source_name']).casefold()
+                label = assignments[axis['axis']][sample['gsm']]
+                if not source or labels_by_source.setdefault(source, label) != label:
+                    return None, f"Sample source {source!r} cannot establish a consistent assignment on {axis['axis']}."
+
     if len(assignments) == 1:
-        return [values[0] for values in combinations]
-    return [' + '.join(f'{name.strip()}: {value}' for name, value in zip(assignments, values))
-            for values in combinations]
+        axis = next(iter(assignments.values()))
+        return {row['gsm']: axis[row['gsm']] for row in payload['samples']}, ''
+    return {row['gsm']: ' + '.join(f"{name.strip()}: {groups[row['gsm']]}" for name, groups in assignments.items())
+            for row in payload['samples']}, ''
 
 
-def format_study_classification(result, payload):
-    """Flatten validated LLM annotations into the study CSV schema."""
-    conditions = study_conditions(result, payload)
+def format_study_and_samples(result, payload):
+    """Derive both tables from the same validated assignments."""
+    by_gsm, review_reason = resolve_sample_conditions(result, payload)
+    conditions = list(dict.fromkeys(by_gsm.values())) if by_gsm else None
     category_ids = {item['label'] for item in result['study_category']}
-
-    review_reason = ''
-    if conditions is None:
-        unmapped = [axis['axis'] for axis in result['axes'] if axis['basis'] == 'design_only']
-        if unmapped:
-            review_reason = 'Study-design groups could not be matched to GSM metadata: ' + '; '.join(unmapped)
-        elif not payload['samples'] or len(payload['samples']) != payload['expected_sample_count']:
-            review_reason = 'Incomplete GSM roster.'
-        else:
-            review_reason = 'Experimental conditions could not be established for all samples.'
 
     def labels(field, vocabulary):
         reported = {item['label'] for item in result[field]}
@@ -481,7 +523,11 @@ def format_study_classification(result, payload):
             'contain_treatment': result['contain_treatment'] == 'present',
             'treatment_type': labels('treatment_type', TREATMENT_TYPE_LABELS),
             **{field: 'T' if result[field]['present'] else 'F' for field in REPLICATE_FIELDS},
-            'study_category': '; '.join(name for key, name in CATEGORY_NAMES.items() if key in category_ids)}
+            'study_category': '; '.join(name for key, name in CATEGORY_NAMES.items() if key in category_ids)}, by_gsm or {}
+
+
+def format_study_classification(result, payload):
+    return format_study_and_samples(result, payload)[0]
 
 
 class OpenAIConditionClassifier:
@@ -528,8 +574,11 @@ class OpenAIConditionClassifier:
 
     def classify_study(self, study, samples):
         """Return study annotations from one evidence-validated response."""
+        return self.classify_with_samples(study, samples)[0]
+
+    def classify_with_samples(self, study, samples):
         result, payload = self._classify_result(study, samples)
-        return format_study_classification(result, payload)
+        return format_study_and_samples(result, payload)
 
     def _classify_result(self, study, samples):
         payload = prepare_payload(study, samples)

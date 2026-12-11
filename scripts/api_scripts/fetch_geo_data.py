@@ -157,6 +157,11 @@ GSE = re.compile(r"GSE\d+")
 FAMILY_GZIP_LIMIT = 2 * 1024 * 1024
 FAMILY_TEXT_LIMIT = 12 * 1024 * 1024
 SERIES_SAMPLE = re.compile(r"^!Series_sample_id\s*=\s*(GSM\d+)\s*$", re.I | re.M)
+SERIES_CACHE_FIELDS = frozenset({
+    'geo_accession', 'title', 'summary', 'overall_design', 'type', 'sample_id',
+    'sample_organism', 'sample_taxid', 'relation', 'supplementary_file', 'status',
+})
+SERIES_FIELD = re.compile(r'^!Series_([\w/]+)\s*=', re.I)
 REANALYSIS = re.compile(r"^!Series_relation[ \t]*=[ \t]*Reanalysis of:", re.I | re.M)
 SAMPLE = re.compile(r"\^SAMPLE\s*=\s*(GSM\d+)", re.I)
 SAMPLE_FIELD = re.compile(r"!Sample_(\w+)\s*=\s*(.*)", re.I)
@@ -878,6 +883,21 @@ def fetch_series_and_samples(gse, pace):
     return series, records
 
 
+def retain_series_metadata(series):
+    """Keep agreed Series attributes and the SOFT header expected by downstream readers."""
+    lines = []
+    for line in series.splitlines():
+        if re.match(r'^\^SERIES\s*=', line, re.I):
+            lines.append(line)
+        elif match := SERIES_FIELD.match(line):
+            field = match.group(1).lower()
+            if re.fullmatch(r'supplementary_file(?:_\d+)?', field):
+                field = 'supplementary_file'
+            if field in SERIES_CACHE_FIELDS:
+                lines.append(line)
+    return '\n'.join(lines)
+
+
 def field_values(record, keys):
     values = []
     for key in keys:
@@ -1345,6 +1365,9 @@ def export_samples(database, studies, output, pace, *, merge=False, catalog=None
             record = {key: list(values) for key, values in samples[gsm].items()}
             reported = {gse for value in record.get("series_id", []) for gse in GSE.findall(value)}
             saved = rows.setdefault(gsm, {"gsm": gsm})
+            if saved.get("condition"):
+                old_ids = json.loads(saved.get("gse_ids") or "[]")
+                saved["condition"] = update_sample_condition(saved, old_ids, set(old_ids) | reported | queried[gsm], {})
             for field, accessions in zip(membership_fields, (reported | queried[gsm], queried[gsm])):
                 previous = json.loads(saved.get(field) or "[]")
                 if not isinstance(previous, list) or any(
@@ -2839,7 +2862,12 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
         row['contain_cell_lines'] = (row['contain_cell_lines'] or study_has_cell_lines(row, summary=summary)
                                      or any(sample_has_cell_line(sample) for sample in condition_rows))
         if condition_classifier is not None:
-            row.update(condition_classifier.classify_study({**row, 'geo_summary': summary}, condition_rows))
+            study_input = {**row, 'geo_summary': summary}
+            if accepted_samples is None:
+                row.update(condition_classifier.classify_study(study_input, condition_rows))
+            else:
+                annotation, by_gsm = condition_classifier.classify_with_samples(study_input, condition_rows)
+                row.update(annotation, conditions_by_gsm=by_gsm)
             if accepted_samples is not None and (row.get('condition_status') == 'review' or not row['conditions']):
                 reason = row.get('condition_review_reason') or 'The profiled sample conditions could not be resolved.'
                 print(f'{accession}: review required; not added to the catalog. {reason}',
@@ -2894,9 +2922,27 @@ def merge_accepted_samples(path, accepted_rows, accepted_samples, *, merge):
     return merge_accepted_sample_rows(existing_columns, rows, accepted_rows, accepted_samples, source=path)
 
 
+def update_sample_condition(row, previous_studies, studies, new_assignments):
+    """Keep a single label for a single study, or keyed labels for a shared GSM."""
+    saved = row.get('condition') or ''
+    if not saved:
+        assignments = {}
+    elif len(previous_studies) == 1:
+        assignments = {previous_studies[0]: saved}
+    else:
+        assignments = json.loads(saved)
+        if (not isinstance(assignments, dict) or not assignments.keys() <= set(previous_studies)
+                or not all(isinstance(v, str) and v for v in assignments.values())):
+            raise ValueError(f"Invalid study-specific conditions for {row['gsm']}.")
+    assignments.update(new_assignments)
+    if len(studies) == 1:
+        return assignments.get(next(iter(studies)), '')
+    return json.dumps(assignments, sort_keys=True, ensure_ascii=False) if assignments else ''
+
+
 def merge_accepted_sample_rows(existing_columns, rows, accepted_rows, accepted_samples, *, source):
     columns = list(dict.fromkeys(list(existing_columns) + ['gsm', 'gse_ids', 'queried_gse_ids',
-                                                     *EXPORT_FIELDS, *BIOSAMPLE_FIELDS]))
+                                                     *EXPORT_FIELDS, *BIOSAMPLE_FIELDS, 'condition']))
     roster = {row['gse']: set(accepted_samples[row['gse']]) for row in accepted_rows}
     if set(roster) != set(accepted_samples):
         raise ValueError('The accepted study and sample collections do not match.')
@@ -2905,11 +2951,17 @@ def merge_accepted_sample_rows(existing_columns, rows, accepted_rows, accepted_s
         records = accepted_samples[gse]
         if not records or int(study['sample_count']) != len(records):
             raise ValueError(f'{gse} does not have its complete accepted GSM roster.')
+        mapping = study['conditions_by_gsm']
+        if set(mapping) != set(records) or set(mapping.values()) != set(json.loads(study['conditions'])):
+            raise ValueError(f'{gse}: sample assignments must cover every GSM and match the study conditions.')
         for gsm, record in sorted(records.items(), key=lambda item: int(item[0][3:])):
             if not re.fullmatch(r'GSM\d+', gsm):
                 raise ValueError(f'Invalid accepted GSM: {gsm}')
             new = gsm not in rows
             saved = rows.setdefault(gsm, {'gsm': gsm})
+            previous_studies = json.loads(saved.get('gse_ids') or '[]')
+            saved['condition'] = update_sample_condition(saved, previous_studies, set(previous_studies) | {gse},
+                                                         {gse: mapping[gsm]})
             # Only link to a GSE that actually passed the search. A sample's
             # Series_id fields can also mention unrelated or rejected series.
             for field in ('gse_ids', 'queried_gse_ids'):
@@ -2933,7 +2985,7 @@ def merge_accepted_sample_rows(existing_columns, rows, accepted_rows, accepted_s
     for gsm, saved in rows.items():
         memberships = json.loads(saved.get('gse_ids') or '[]')
         if not isinstance(memberships, list):
-            raise ValueError(f'{path} has invalid gse_ids for {gsm}.')
+            raise ValueError(f'{source} has invalid gse_ids for {gsm}.')
         for gse in set(memberships).intersection(roster):
             actual[gse].add(gsm)
     if any(actual[gse] != expected for gse, expected in roster.items()):
@@ -3000,7 +3052,8 @@ def save_accepted_results(study_path, sample_path, new_rows, accepted_samples, *
     if len(set(existing_gse + new_gse)) != len(existing_gse) + len(new_gse):
         raise ValueError('Duplicate GSE accessions in the paired catalog; no CSVs were changed.')
     sample_fields, samples = merge_accepted_samples(sample_path, new_rows, accepted_samples, merge=merge)
-    return write_catalog_pair(study_path, fields, existing + new_rows, sample_path, sample_fields, samples)
+    study_rows = [{key: value for key, value in row.items() if key != 'conditions_by_gsm'} for row in new_rows]
+    return write_catalog_pair(study_path, fields, existing + study_rows, sample_path, sample_fields, samples)
 
 
 def write_catalog(path, fields, rows):

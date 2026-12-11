@@ -3,16 +3,19 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts' / 'api_scripts'))
 
 from llm_condition_classifier import (  # noqa: E402
     CATEGORY_FILE, LLMClassificationError, OpenAIConditionClassifier, format_study_classification,
-    json_text, prepare_payload, serialize_study_input, validate_result,
+    format_study_and_samples, json_text, prepare_payload, serialize_study_input, validate_result,
 )
 
 
 class ConditionCountTests(unittest.TestCase):
+    clear = {'interpretable': True, 'reason': ''}
+
     def setUp(self):
         self.samples = [
             {'gsm': 'GSM1', 'title': 'Adjacent normal biopsy'},
@@ -27,7 +30,7 @@ class ConditionCountTests(unittest.TestCase):
             'axis': name,
             'basis': 'observed',
             'groups': [
-                {'label': label, 'gsms': [self.samples[i]['gsm'] for i in members],
+                {'label': label, 'interpretation': self.clear, 'gsms': [self.samples[i]['gsm'] for i in members],
                  'evidence': [self.title_evidence(members[0])]}
                 for label, members in groups.items()
             ],
@@ -62,7 +65,9 @@ class ConditionCountTests(unittest.TestCase):
             'study_category': [{'label': 'clinical', 'evidence': [self.title_evidence(0)]}],
             'same_condition': 'mixed',
             'condition_evidence': [self.title_evidence(0)],
+            'unclear_condition_reason': '',
             'uniform_condition': '',
+            'uniform_interpretation': None,
             'axes': axes,
             'condition_axes': condition_axes,
             'sample_types': [],
@@ -150,11 +155,29 @@ class ConditionCountTests(unittest.TestCase):
             'Tissue: Tumor + Treatment: Control', 'Tissue: Tumor + Treatment: Treated',
         ])
         self.assertEqual(columns['n_of_conditions'], 4)
+        result = validate_result(self.result(axes, ['Tissue', 'Treatment']), self.payload)
+        _, mapping = format_study_and_samples(result, self.payload)
+        self.assertEqual(mapping['GSM3'], 'Tissue: Tumor + Treatment: Control')
+        self.assertEqual(set(mapping), {s['gsm'] for s in self.samples})
+
+    def test_conflicting_source_only_assignments_are_held_before_export(self):
+        samples = [{**s, 'source_name': source} for s, source in zip(self.samples,
+                   ['primary tumor', 'peritoneal metastasis', 'peritoneal metastasis', 'liver metastasis'])]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4}, samples)
+        axis = self.axis('Tumor source', {'Primary tumor': (0, 1), 'Metastasis': (2, 3)})
+        for group, i in zip(axis['groups'], [0, 2]):
+            group['evidence'] = [{'gsm': samples[i]['gsm'], 'field': 'source_name', 'quote': samples[i]['source_name']}]
+        result = validate_result(self.result([axis], ['Tumor source']), payload)
+        columns, mapping = format_study_and_samples(result, payload)
+        self.assertEqual(mapping, {})
+        self.assertEqual(columns['condition_status'], 'review')
+        self.assertIn('peritoneal metastasis', columns['condition_review_reason'])
 
     def test_uniform_study_exports_one_evidence_backed_label(self):
         samples = [{'gsm': 'GSM1', 'title': 'Adjacent normal biopsy'}]
         payload = prepare_payload({'gse': 'GSE1', 'sample_count': 1}, samples)
-        result = {**self.result([], []), 'same_condition': 'same', 'uniform_condition': 'Adjacent normal biopsy'}
+        result = {**self.result([], []), 'same_condition': 'same', 'uniform_condition': 'Adjacent normal biopsy',
+                  'uniform_interpretation': self.clear}
         columns = format_study_classification(validate_result(result, payload), payload)
         self.assertEqual(json.loads(columns['conditions']), ['Adjacent normal biopsy'])
         self.assertEqual(columns['n_of_conditions'], 1)
@@ -163,6 +186,77 @@ class ConditionCountTests(unittest.TestCase):
         self.assertEqual(columns['condition_review_reason'], '')
         with self.assertRaisesRegex(LLMClassificationError, 'invalid group label'):
             validate_result({**result, 'uniform_condition': ''}, payload)
+
+    def test_complete_roster_with_unexplained_fractions_is_held_even_when_mapped(self):
+        codes = ('F1', 'F3', 'Pt')
+        self.samples = [{'gsm': f'GSM{i}', 'title': f'SW480 fraction {code}', 'source_name': f'SW480 {code}'}
+                        for i, code in enumerate(codes, 1)]
+        payload = prepare_payload({'gse': 'GSE342462', 'sample_count': 3}, self.samples)
+        axis = self.axis('Fraction', {code: (i,) for i, code in enumerate(codes)})
+        for i, group in enumerate(axis['groups']):
+            group['evidence'].append({'gsm': self.samples[i]['gsm'], 'field': 'source_name',
+                                      'quote': self.samples[i]['source_name']})
+            group['interpretation'] = {'interpretable': False, 'reason': 'How this fraction was isolated is unspecified.'}
+        for selection in (['Fraction'], []):
+            with self.subTest(selection=selection):
+                result = validate_result(self.result([axis], selection), payload)
+                columns = format_study_classification(result, payload)
+                self.assertEqual(columns['condition_status'], 'review')
+                self.assertEqual(columns['conditions'], '')
+                self.assertIsNone(columns['n_of_conditions'])
+                for code in codes:
+                    self.assertIn(f'{code}: How this fraction', columns['condition_review_reason'])
+
+        with TemporaryDirectory() as cache:
+            response = {'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(self.result([axis], ['Fraction']))}]}]}
+            transport = Mock(return_value=response)
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            study = {'gse': 'GSE342462', 'sample_count': 3}
+            flagged = classifier.classify_study(study, self.samples)
+            self.assertEqual(flagged['condition_status'], 'review')
+            self.assertEqual(classifier.classify_study(study, self.samples), flagged)
+            transport.assert_called_once()
+
+        for bad in ({}, {'interpretable': False, 'reason': ''}, {'interpretable': True, 'reason': 'Undefined'}):
+            axis['groups'][0]['interpretation'] = bad
+            with self.subTest(bad=bad), self.assertRaises(LLMClassificationError):
+                validate_result(self.result([axis], ['Fraction']), payload)
+
+    def test_only_condition_defining_groups_can_block_an_otherwise_resolved_study(self):
+        self.samples = [{'gsm': f'GSM{i}', 'title': f'{drug} {lot}'}
+                        for i, (drug, lot) in enumerate([('DMSO', 'A'), ('DMSO', 'B'), ('5-FU', 'A'), ('5-FU', 'B')], 1)]
+        self.payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+        drug = self.axis('Treatment', {'DMSO': (0, 1), '5-FU': (2, 3)})
+        lot = self.axis('Lot', {'A': (0, 2), 'B': (1, 3)})
+        lot['groups'][0]['interpretation'] = {'interpretable': False, 'reason': 'Lot A has no definition.'}
+        columns = self.formatted([drug, lot], ['Treatment'])
+        self.assertEqual(json.loads(columns['conditions']), ['DMSO', '5-FU'])
+        columns = self.formatted([drug, lot], ['Treatment', 'Lot'])
+        self.assertEqual(columns['condition_status'], 'review')
+        self.assertIn('Lot A has no definition.', columns['condition_review_reason'])
+        self.assertNotIn('DMSO', columns['condition_review_reason'])
+
+    def test_uniform_undefined_label_is_held_and_assessment_is_required(self):
+        self.samples = [{'gsm': 'GSM1', 'title': 'Pt'}]
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 1}, self.samples)
+        result = {**self.result([], []), 'same_condition': 'same', 'uniform_condition': 'Pt',
+                  'uniform_interpretation': {'interpretable': False, 'reason': 'Pt is undefined.'}}
+        columns = format_study_classification(validate_result(result, payload), payload)
+        self.assertEqual(columns['condition_status'], 'review')
+        self.assertFalse(columns['same_condition'])
+        self.assertIsNone(columns['n_of_conditions'])
+        self.assertIn('Pt is undefined.', columns['condition_review_reason'])
+        for invalid in (None, {}, {'interpretable': False, 'reason': ' '}, {'interpretable': True, 'reason': 'Unclear'}):
+            with self.subTest(invalid=invalid), self.assertRaises(LLMClassificationError):
+                validate_result({**result, 'uniform_interpretation': invalid}, payload)
+
+    def test_unmapped_opaque_codes_keep_the_specific_reason_without_an_axis(self):
+        result = {**self.result([], []), 'same_condition': 'unclear',
+                  'unclear_condition_reason': 'The design does not define F1, F3 or Pt.'}
+        columns = format_study_classification(validate_result(result, self.payload), self.payload)
+        self.assertEqual(columns['condition_status'], 'review')
+        self.assertEqual(columns['condition_review_reason'], result['unclear_condition_reason'])
 
     def test_cell_line_identity_does_not_create_a_condition_by_itself(self):
         samples = [
@@ -218,8 +312,9 @@ class ConditionCountTests(unittest.TestCase):
                 payload = prepare_payload({'gse': gse, 'sample_count': 4, 'geo_overall_design': design}, self.samples)
                 evidence = [{'gsm': '', 'field': 'overall_design', 'quote': design}]
                 axis = {'axis': name, 'basis': 'design_only', 'groups': [
-                    {'label': label, 'gsms': [], 'evidence': evidence} for label in labels], 'contrasts': []}
-                result = {**self.result([axis], []), 'same_condition': 'unclear'}
+                {'label': label, 'interpretation': self.clear, 'gsms': [], 'evidence': evidence} for label in labels], 'contrasts': []}
+                result = {**self.result([axis], []), 'same_condition': 'unclear',
+                          'unclear_condition_reason': 'The design does not identify which GSMs belong to each group.'}
                 columns = format_study_classification(validate_result(result, payload), payload)
                 self.assertEqual(columns['condition_status'], 'review')
                 self.assertIn(name, columns['condition_review_reason'])
@@ -232,7 +327,7 @@ class ConditionCountTests(unittest.TestCase):
         payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': design}, self.samples)
         evidence = [{'gsm': '', 'field': 'overall_design', 'quote': design}]
         unresolved = {'axis': 'Treatment', 'basis': 'design_only', 'groups': [
-            {'label': label, 'gsms': [], 'evidence': evidence} for label in ('A', 'B')], 'contrasts': []}
+            {'label': label, 'interpretation': self.clear, 'gsms': [], 'evidence': evidence} for label in ('A', 'B')], 'contrasts': []}
         observed = self.axis('Material', {'Biopsy': (0, 1), 'Organoid': (2, 3)})
         result = self.result([unresolved, observed], ['Material'])
         columns = format_study_classification(validate_result(result, payload), payload)
@@ -425,7 +520,7 @@ class ConditionCountTests(unittest.TestCase):
         ]
         payload = prepare_payload({'gse': 'GSE1', 'sample_count': 2}, samples)
         groups = [
-            {'label': label, 'gsms': [sample['gsm']], 'evidence': [
+            {'label': label, 'interpretation': self.clear, 'gsms': [sample['gsm']], 'evidence': [
                 {'gsm': sample['gsm'], 'field': 'description', 'quote': sample['description']},
             ]}
             for label, sample in zip(('Colorectal cancer tissue', 'Adjacent normal tissue'), samples)

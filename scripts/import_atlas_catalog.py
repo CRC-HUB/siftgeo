@@ -15,16 +15,17 @@ from psycopg.types.json import Jsonb
 from api_scripts.supabase_catalog import MEMBERSHIP_FIELDS, SAMPLE_FIELDS, STUDY_FIELDS
 
 
-def read_rows(path, fields, accession_pattern):
+def read_rows(path, fields, accession_pattern, *, optional=()):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
-        if reader.fieldnames is None or set(reader.fieldnames) != set(fields) or len(reader.fieldnames) != len(fields):
+        names = reader.fieldnames or []
+        if not set(fields).difference(optional) <= set(names) <= set(fields) or len(names) != len(set(names)):
             raise ValueError(f"{path.name} columns do not match the Atlas import schema.")
         rows = []
         for row in reader:
             if None in row or any(value is None for value in row.values()):
                 raise ValueError(f"{path.name} has an inconsistent row at CSV line {reader.line_num}.")
-            rows.append(tuple(row[field] for field in fields))
+            rows.append(tuple(row.get(field, '') for field in fields))
     ids = {row[0] for row in rows}
     if not rows or len(ids) != len(rows) or any(not re.fullmatch(accession_pattern, accession) for accession in ids):
         raise ValueError(f"{path.name} has missing, invalid, or duplicate accessions.")
@@ -33,7 +34,7 @@ def read_rows(path, fields, accession_pattern):
 
 def load_catalog(directory):
     studies, study_ids = read_rows(directory / "Geo_studies_metadata.csv", STUDY_FIELDS, r"GSE[0-9]+")
-    samples, _ = read_rows(directory / "geo_sample_metadata.csv", SAMPLE_FIELDS, r"GSM[0-9]+")
+    samples, _ = read_rows(directory / "geo_sample_metadata.csv", SAMPLE_FIELDS, r"GSM[0-9]+", optional=('condition',))
     columns = [SAMPLE_FIELDS.index(field) for field in MEMBERSHIP_FIELDS]
     prepared_samples = []
     for row in samples:
@@ -103,6 +104,7 @@ def import_catalog(dsn, studies, samples, reader_password=None):
         """).fetchone()[0]
         if already_loaded:
             raise ValueError("The target catalog already contains rows. The seed import requires empty tables.")
+        connection.execute("""ALTER TABLE crc_catalog.samples ADD COLUMN IF NOT EXISTS "condition" text NOT NULL DEFAULT ''""")
         import_table(connection, "studies", STUDY_FIELDS, studies)
         import_table(connection, "samples", SAMPLE_FIELDS, samples)
         if reader_password is not None:

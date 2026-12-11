@@ -16,8 +16,8 @@ DISCOVER = """
     <h2 id="discover-title">Find a study to review.</h2>
     <p>Search GEO by term, organism, and experiment type. SiftGeo checks the matches against CRC Atlas
       and returns the studies missing from the catalog.</p>
-    <p>Watch the live search tracker to see how many studies are new. If a library filter is selected,
-      the tracker also shows how many studies have had their sample libraries checked.</p>
+    <p>Watch the live tracker as SiftGeo finds studies, checks selected sample libraries and retrieves
+      metadata. Its read-overlap review compares available SRA read hashes to flag shared sequencing runs.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example search results</figcaption>
