@@ -28,7 +28,7 @@ When preparing the review table, the LLM assigns each study to one or more of th
 
 SiftGeo reads the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_atlas) study and sample catalog in Supabase to show catalog totals, skip saved studies, and prepare review tables.
 
-**[Open SiftGeo](https://siftgeo.streamlit.app/?embed=true)** · [How it works](https://siftgeo.streamlit.app/how-it-works?embed=true) · [Streamlit workspace view](https://siftgeo.streamlit.app/)
+**[Open SiftGeo](https://siftgeo.streamlit.app/)** · [How it works](https://siftgeo.streamlit.app/how-it-works)
 
 ## Run locally
 
