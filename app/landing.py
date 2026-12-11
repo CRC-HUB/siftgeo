@@ -29,9 +29,9 @@ REVIEW_GUIDE = """
   <h2 id="sift-guide-title">After the search</h2>
   <dl>
     <dt>Review matching studies</dt>
-    <dd>Download the new GEO accessions or select studies for colorectal cancer screening.</dd>
-    <dt>Screen for CRC relevance</dt>
-    <dd>Optional LLM screening checks study and sample descriptions. Review uncertain matches before including them.</dd>
+    <dd>Download the new GEO accessions or select studies for eligibility screening.</dd>
+    <dt>Screen study eligibility</dt>
+    <dd>Check disease relevance, sequencing method and count availability. Select an outcome to review its studies.</dd>
     <dt>Prepare study and sample tables</dt>
     <dd>Review sample types, treatments, and experimental groups for eligible studies with verified counts.</dd>
   </dl>

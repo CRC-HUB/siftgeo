@@ -9,6 +9,8 @@ from tempfile import NamedTemporaryFile
 
 from jsonschema import Draft202012Validator
 
+from fetch_geo_data import GEO_REPORTED_STRATEGIES
+
 from llm_condition_classifier import (
     CACHE_ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
     json_text, normalize_quote, object_schema, serialize_study_input,
@@ -32,6 +34,17 @@ When the evidence is insufficient or the table lacks the requested count units, 
 PROMPT_VERSION = 'geo-crc-relevance-v6'
 STUDY_FIELDS = ('title', 'summary', 'overall_design')
 SAMPLE_FIELDS = ('title', 'characteristics', 'source_name')
+# Keep these independent method descriptions separate from the reported strategy.
+METHOD_SAMPLE_FIELDS = (*SAMPLE_FIELDS, 'description', 'data_processing', 'library_source',
+                        'library_selection', 'molecule', 'extract_protocol')
+STRATEGY_STATUS = {'type': 'string', 'enum': ['matched', 'mismatch', 'uncertain']}
+ACTUAL_STRATEGY = {'type': 'string', 'enum': list(GEO_REPORTED_STRATEGIES)}
+ACTUAL_STRATEGY_EVIDENCE = object_schema({
+    'strategy': ACTUAL_STRATEGY,
+    'gsm': {'type': 'string'},
+    'field': {'type': 'string', 'enum': sorted(set(STUDY_FIELDS + METHOD_SAMPLE_FIELDS))},
+    'quote': {'type': 'string'},
+})
 STATUS = {'type': 'string', 'enum': ['present', 'absent', 'unclear']}
 POLYP_FIELD = 'colorectal_polyp_or_fap_samples_present'
 POLYP_ROLE = 'colorectal_polyp_or_fap_cohort'
@@ -67,24 +80,52 @@ Exclude the entire GSE if even one profiled sample represents a non-CRC cancer o
 Use present, absent or unclear for all five status fields. Include requires a complete sample list, at least one eligible sample category present (CRC, healthy colorectal, or colorectal polyp/adenoma/FAP), and both other-disease fields absent. Exclude when evidence confirms at least one disqualifying sample or establishes that all three eligible sample categories are absent. Otherwise use uncertain. The reason must be a short, decision-specific sentence (aim for no more than 20 words), not a study description. For exclude, state only the failed eligibility criterion, naming the disqualifying cancer or disease when known. For uncertain, identify only the unresolved or conflicting evidence. For include, briefly identify the eligible sample category. Do not list sample totals, summarize the experiment, repeat evidence that supports a different decision, or describe criteria that passed. Use plain language such as sample list, not roster. Do not add a Reason for... prefix; the interface supplies it. Cite actual supplied GSM accessions and metadata fields, or use an empty gsm for a Series field. Use crc_cohort, healthy_colorectal_cohort, colorectal_polyp_or_fap_cohort, other_cancer, other_disease, no_crc_cohort (no eligible colorectal cohort), or uncertainty as applicable. Do not invent references. Python retains original metadata for cited fields. Return only the structured result.'''
 
 
-STRATEGY_PROMPT_VERSION = f'{PROMPT_VERSION}-strategy-v1'
+STRATEGY_PROMPT_VERSION = f'{PROMPT_VERSION}-strategy-v2'
 STRATEGY_RESULT_SCHEMA = object_schema({
     **RESULT_SCHEMA['properties'],
     'strategy_check': object_schema({
-        'status': {'type': 'string', 'enum': ['matched', 'mismatch', 'uncertain']},
+        'status': STRATEGY_STATUS,
         'gsm': {'type': 'string'},
+    }),
+    'actual_strategy_check': object_schema({
+        'status': STRATEGY_STATUS,
+        'coverage': {'type': 'string', 'enum': ['complete', 'uncertain']},
+        'strategies': {'type': 'array', 'items': ACTUAL_STRATEGY},
+        'reason': {'type': 'string'},
+        'evidence': {'type': 'array', 'items': ACTUAL_STRATEGY_EVIDENCE},
     }),
 })
 STRATEGY_INSTRUCTIONS = INSTRUCTIONS + '''
 
-Assess the requested library strategies separately from the CRC decision above.
-Compare the reported library_strategy field of every GSM with the values in requested_library_strategies.
-The requested values are alternatives, and any one matching GSM establishes a match.
-Ignore differences in capitalization and spacing or dashes. Use the reported strategy field as evidence.
-A blank or unknown annotation does not establish a match, and OTHER is a reported strategy.
-Return strategy_check.status as matched and cite a matching GSM in strategy_check.gsm when a match exists.
-Otherwise return mismatch if all GSMs have reported nonmatching strategies, or uncertain if any strategy is missing.
-Use an empty strategy_check.gsm for mismatch or uncertain.'''
+Assess two library strategy checks independently of the CRC decision above.
+1. Reported strategy: Compare every GSM's reported library_strategy field with requested_library_strategies.
+The requested values are alternatives, but every GSM and all of its reported values must match an allowed value.
+Ignore differences in capitalization, spacing and dashes. OTHER is a reported value, not a missing annotation.
+Return strategy_check.status matched and cite one matching GSM if every sample is verified; mismatch if any reported
+value is outside the selection; otherwise uncertain if any annotation is missing. Use an empty GSM unless matched.
+2. Actual strategy: Independently infer what was sequenced in every profiled sample using Series title, summary and
+overall design and GSM descriptions, characteristics, source, library source/selection, molecule, extraction and
+processing metadata. Do NOT use the reported library_strategy field as evidence of the actual method. Treat it
+as a potentially inaccurate annotation. Prefer explicit descriptions of the performed assay, not background,
+references, downstream analyses or methods used only in companion datasets. A miRNA perturbation study with
+conventional transcriptome sequencing is not miRNA-Seq merely because miRNAs are mentioned. If a study profiles
+microRNAs/small RNAs, single cells, single nuclei, spatial transcriptomes or ribosome footprints, use the appropriate
+specific strategy instead of generic RNA-Seq, even if GEO reports RNA-Seq. Similarly distinguish other specialized
+assays using the supported strategy labels in the schema. Conventional RNA-Seq can be supported by explicit bulk
+RNA-seq or clear descriptions of whole tissue/cell-population transcriptome libraries. Mere use of the generic
+reported label, tumor tissue, or expression profiling alone is insufficient. Do not guess when actual methods are
+ambiguous, including when reported strategies conflict with ambiguous descriptions.
+For actual_strategy_check, list the distinct confidently identified strategies from the schema (use OTHER only for
+a clearly identified method outside the supported labels, and name that method in the reason). Evaluate all GSMs,
+using a shared Series or recurring sample method when it clearly applies to them. Set coverage complete only if all
+profiled samples' methodologies are confidently established; otherwise uncertain. Cite at least one specific verbatim
+excerpt of independent methodological metadata for each inferred strategy; use a real GSM or an empty gsm for
+Series fields. Do not cite the library_strategy field or invent metadata. For a mixed-method study, list all confidently
+identified methods, not just the requested ones. Return status mismatch if even one actual method is outside the
+requested strategies, even when other methods are allowed or some samples are unclear; matched only if coverage
+is complete and every inferred strategy is allowed; otherwise uncertain. Provide a concise reason explaining the
+method evidence, conflict or missing information. If no actual method is confidently inferable, use an empty strategy
+list and uncertain coverage. Do not change the independently assessed CRC decision to reflect strategy checks.'''
 
 
 RAW_COUNT_PROMPT_SUFFIX = '-raw-counts-v1'
@@ -106,7 +147,7 @@ def prepare_payload(study, samples, *, library_strategies=(), check_raw_counts=F
         expected = int(study.get('sample_count') or 0)
     except (TypeError, ValueError):
         expected = 0
-    fields = (*SAMPLE_FIELDS, 'library_strategy') if library_strategies else SAMPLE_FIELDS
+    fields = (*METHOD_SAMPLE_FIELDS, 'library_strategy') if library_strategies else SAMPLE_FIELDS
     records, seen = [], set()
     for sample in samples:
         gsm = str(sample.get('gsm') or '').strip().upper()
@@ -150,39 +191,74 @@ def complete_roster(payload):
     return payload['expected_sample_count'] > 0 and len(payload['samples']) == payload['expected_sample_count']
 
 
-def validate_strategy_check(check, payload, samples):
-    """Confirm the model's strategy result against GEO's reported GSM fields."""
-    import fetch_geo_data as geo
+def normalize_strategy(value):
+    return re.sub(r'[\s_\-\u2010-\u2015]+', ' ', value.casefold()).strip()
 
-    config = {'library_strategy': payload['requested_library_strategies']}
-    records = {gsm: {'library_strategy': sample['library_strategy'].splitlines()}
-               for gsm, sample in samples.items()}
-    failure = geo.screen_library_filters(records, config)
-    status = 'matched' if failure is None else 'mismatch' if failure[0] == 'excluded' else 'uncertain'
+
+def validate_strategy_check(check, payload, samples):
+    """Confirm the reported check against every GSM, as in discovery."""
+    from fetch_geo_data import MISSING_MATERIAL
+
+    allowed = {normalize_strategy(value) for value in payload['requested_library_strategies']}
+    missing = not samples
+    mismatch = False
+    for sample in samples.values():
+        values = {normalize_strategy(value) for value in sample['library_strategy'].splitlines()}
+        reported = values - MISSING_MATERIAL - {'not reported'}
+        mismatch |= bool(reported - allowed)
+        missing |= not reported or reported != values
+    status = 'mismatch' if mismatch else 'uncertain' if missing else 'matched'
     if check['status'] != status:
         raise LLMClassificationError('The library strategy decision disagrees with the reported GEO metadata.')
-    gsm = check['gsm']
-    if status == 'matched':
-        if gsm not in records or geo.screen_library_filters({gsm: records[gsm]}, config) is not None:
-            raise LLMClassificationError('The cited GSM does not report a selected library strategy.')
-    elif gsm:
+    if status == 'matched' and check['gsm'] not in samples:
+        raise LLMClassificationError('The cited GSM does not report a selected library strategy.')
+    if status != 'matched' and check['gsm']:
         raise LLMClassificationError('A library strategy match is required to cite a GSM.')
 
 
+def validate_actual_strategy_check(check, payload, samples):
+    """Verify provenance and enforce the expected match from inferred methods."""
+    strategies = set(check['strategies'])
+    allowed = set(payload['requested_library_strategies'])
+    if len(strategies) != len(check['strategies']) or not check['reason'].strip():
+        raise LLMClassificationError('Actual strategy assessment needs distinct strategies and a reason.')
+    if check['coverage'] == 'complete' and (not strategies or not complete_roster(payload)):
+        raise LLMClassificationError('Complete actual strategy coverage requires a complete sample list and identified methods.')
+    status = ('mismatch' if strategies - allowed else
+              'matched' if strategies and check['coverage'] == 'complete' else 'uncertain')
+    if check['status'] != status:
+        raise LLMClassificationError('Actual strategy decision conflicts with the inferred strategies or coverage.')
+    supported = set()
+    for item in check['evidence']:
+        gsm, field, quote = item['gsm'], item['field'], normalize_quote(item['quote'])
+        source = samples.get(gsm) if gsm else payload
+        fields = METHOD_SAMPLE_FIELDS if gsm else STUDY_FIELDS
+        if (item['strategy'] not in strategies or source is None or field not in fields or
+                not quote or quote.casefold() not in normalize_quote(source[field]).casefold()):
+            raise LLMClassificationError('Actual strategy evidence must quote an existing independent GEO metadata field.')
+        supported.add(item['strategy'])
+    if supported != strategies:
+        raise LLMClassificationError('Each inferred actual strategy requires independent methodological evidence.')
+
+
 def apply_strategy_check(result):
-    """Allow review only when both the CRC and selected strategy checks pass."""
-    check = result.get('strategy_check')
-    if check is None or check['status'] == 'matched':
-        return result
-    if result['decision'] == 'exclude':
+    """A confirmed mismatch excludes; insufficient evidence requires review."""
+    reported = result.get('strategy_check')
+    actual = result.get('actual_strategy_check')
+    if reported is None or result['decision'] == 'exclude':
         return result  # The existing CRC exclusion is already sufficient.
-    if check['status'] == 'mismatch':
-        decision, reason = 'exclude', 'No sample reports a selected library strategy.'
-    else:
-        if result['decision'] == 'uncertain':
-            return result
-        decision, reason = 'uncertain', 'Selected library strategy could not be confirmed.'
-    return {**result, 'decision': decision, 'reason': reason}
+    if reported['status'] == 'mismatch':
+        return {**result, 'decision': 'exclude', 'reason': 'A sample reports a library strategy outside the selection.'}
+    if actual and actual['status'] == 'mismatch':
+        return {**result, 'decision': 'exclude', 'reason': f"Actual library strategy mismatch: {actual['reason']}"}
+    if result['decision'] == 'uncertain':
+        return result
+    if reported['status'] == 'uncertain':
+        return {**result, 'decision': 'uncertain', 'reason': 'Reported library strategy could not be confirmed.'}
+    if actual is None or actual['status'] == 'uncertain':
+        reason = actual['reason'] if actual else 'No actual technique assessment was available.'
+        return {**result, 'decision': 'uncertain', 'reason': f'Actual library strategy uncertain: {reason}'}
+    return result
 
 
 def validate_result(result, payload):
@@ -195,6 +271,7 @@ def validate_result(result, payload):
     samples = {sample['gsm']: sample for sample in payload['samples']}
     if 'strategy_check' in result:
         validate_strategy_check(result['strategy_check'], payload, samples)
+        validate_actual_strategy_check(result['actual_strategy_check'], payload, samples)
     if 'raw_count_file' in result and result['raw_count_file'] not in payload['raw_count_reports']:
         result['raw_count_file'] = ''
     roles = set()
@@ -298,6 +375,8 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                       'evidence': []}
             if library_strategies:
                 result['strategy_check'] = {'status': 'uncertain', 'gsm': ''}
+                result['actual_strategy_check'] = {'status': 'uncertain', 'coverage': 'uncertain',
+                                                   'strategies': [], 'reason': 'Incomplete sample list.', 'evidence': []}
             return result
         serialized, input_hint = serialize_study_input(payload)
         if len(serialized) > self.max_input_chars:
@@ -356,7 +435,8 @@ def candidate_study_and_samples(gse, series, records):
         study['geo_species'] = '; '.join(dict.fromkeys(species))
     study['geo_summary'] = '\n'.join(geo.series_values(series, 'summary'))
     study['raw_count_reports'] = reported_raw_count_files(gse, series, records)
-    fields = (*SAMPLE_FIELDS, 'library_strategy')
-    samples = [{'gsm': gsm, **{field: geo.field_values(record, geo.EXPORT_FIELDS[field])
+    fields = (*METHOD_SAMPLE_FIELDS, 'library_strategy')
+    samples = [{'gsm': gsm, **{field: geo.field_values(record, geo.EXTRACT_PROTOCOLS if field == 'extract_protocol'
+                                                      else geo.EXPORT_FIELDS[field])
                               for field in fields}} for gsm, record in records.items()]
     return study, samples

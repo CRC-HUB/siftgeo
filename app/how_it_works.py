@@ -36,10 +36,12 @@ SCREEN = """
 <section class="walkthrough-scene" aria-labelledby="screen-title">
   <div class="walkthrough-copy">
     <h2 id="screen-title">Read the sample evidence.</h2>
-    <p>Optional LLM screening reads the study design and sample descriptions. Here, the paired
-      biopsies support including the study. Ambiguous evidence goes to manual review.</p>
+    <p>Study eligibility screening reads the study design and sample descriptions. Here, the paired
+      biopsies support including the study. When library strategies are selected, the LLM also compares
+      the actual method described by the study and samples with those selections, rather than trusting
+      the reported GEO strategy alone. Ambiguous evidence goes to manual review.</p>
     <p>SiftGeo also checks whether raw or RSEM expected counts are available before a study
-      advances to the review tables.</p>
+      advances to the review tables. Click the accepted, excluded or needs-review bar to see the studies in that outcome.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example screening evidence</figcaption>

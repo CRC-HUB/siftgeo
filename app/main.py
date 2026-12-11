@@ -1,4 +1,4 @@
-"""GEOsift: accession discovery with optional LLM-based CRC relevance screening."""
+"""SiftGeo: accession discovery and study eligibility screening."""
 
 import csv
 from collections import Counter
@@ -32,6 +32,9 @@ import supp_file_checker  # noqa: E402
 import metadata_cache  # noqa: E402
 from . import landing, how_it_works  # noqa: E402
 from .search_progress import SearchProgress  # noqa: E402
+from .screening_results import (  # noqa: E402
+    SELECTION_NAME, filter_outcome, outcome_chart, selected_outcome,
+)
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
     GEO_LIBRARY_SOURCES,
@@ -448,7 +451,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             metadata = {'study': study, 'samples': samples, 'series': series, 'records': records}
         return {**decision, **counts}, metadata, None
 
-    progress = st.progress(0, text="Checking CRC relevance and count availability…")
+    progress = st.progress(0, text="Checking study eligibility and count availability…")
     completed = 0
     try:
         for gse, result in completed_studies(selected, screen_candidate, stop):
@@ -498,11 +501,11 @@ def effective_screening_row(state, gse):
     return {**row, 'decision': manual, 'reason': reason}
 
 
-def render_uncertain_review(candidates, state):
+def render_uncertain_review(candidates, state, *, expanded=False):
     uncertain = [gse for gse in candidates if state['rows'].get(gse, {}).get('decision') == 'uncertain']
     if not uncertain:
         return
-    with st.expander('Review uncertain studies', expanded=True):
+    with st.expander('Review uncertain studies', expanded=expanded):
         st.caption('Review the original reason and choose whether to include or exclude a study. '
                    'Inclusion still requires verified counts and subsequent condition annotation.')
         gse = st.selectbox('Study to review', uncertain, key='crc_manual_review_study')
@@ -550,21 +553,21 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
     with st.container(key="crc_relevance_panel"):
-        section_header("Check CRC relevance")
+        section_header("Study eligibility screening")
         limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
                                 value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
         show_rationale = st.toggle("Show screening rationale", key="show_crc_screening_rationale",
                                    help="Show the short reason for each decision and supporting GEO evidence.")
         pending = [gse for gse in candidates if gse not in rows]
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
-        label = ("Check CRC, library strategy, and raw counts (LLM)" if library_strategies
-                 else "Check CRC relevance and raw counts (LLM)")
-        if st.button(label, key="check_crc_relevance", type="primary", disabled=not pending,
+        st.caption("Assess colorectal relevance and verify count availability" +
+                   (", reported library strategy and actual sequencing method." if library_strategies else "."))
+        if st.button("Screen study eligibility (LLM)", key="check_crc_relevance", type="primary", disabled=not pending,
                      icon=":material/fact_check:"):
             try:
                 classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
             except (OSError, ValueError) as error:
-                st.error(f"CRC screening could not start: {error}")
+                st.error(f"Study screening could not start: {error}")
             else:
                 with st.spinner("Screening studies", show_time=True):
                     screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies,
@@ -575,19 +578,26 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 st.markdown(f"**Screening time** · {timing['elapsed']:.1f} s")
                 with st.expander("Screening time breakdown"):
                     st.caption(f"Time summed across parallel studies · GEO metadata {stages['metadata']:.1f} s · "
-                               f"Count verification {stages['counts']:.1f} s · CRC screening {stages['relevance']:.1f} s")
-            render_uncertain_review(candidates, state)
+                               f"Count verification {stages['counts']:.1f} s · Eligibility assessment {stages['relevance']:.1f} s")
             decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
-            counts = st.columns(4)
-            for column, label, value in zip(counts, ("Included", "Excluded", "Uncertain", "Unverified"),
-                                           ('include', 'exclude', 'uncertain', 'unverified')):
-                column.metric(label, sum(row['decision'] == value for row in decisions))
-            st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Studies need an include decision and verified counts to advance.")
+            st.markdown("**Screening outcomes**")
+            st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Select a bar to view its studies.")
+            event = st.altair_chart(outcome_chart(decisions), width="stretch",
+                                    key=f"screening_outcomes_{state.get('chart_generation', 0)}",
+                                    on_select="rerun", selection_mode=SELECTION_NAME)
+            outcome = selected_outcome(event)
+            if outcome and st.button("Show all studies", key="clear_screening_outcome", type="tertiary"):
+                state['chart_generation'] = state.get('chart_generation', 0) + 1
+                st.session_state[RELEVANCE_RESULT_KEY] = state
+                st.rerun()
+            st.caption("Yellow includes uncertain studies and studies that could not be verified. Only accepted studies with verified counts advance.")
             fields = ['gse', 'decision']
             if library_strategies:
-                fields.extend(('library_strategy_match', 'matching_gsm'))
+                fields.extend(('library_strategy_match', 'matching_gsm', 'actual_strategy_match', 'actual_strategies'))
             fields.extend(('raw_counts', 'count_evidence'))
             review_fields = [*fields, 'reason']
+            if library_strategies:
+                review_fields.append('actual_strategy_reason')
             table = []
             for row in decisions:
                 values = {key: row[key] for key in ('gse', 'decision')}
@@ -595,33 +605,41 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 if library_strategies:
                     check = row.get('strategy_check', {})
                     default_status = 'Not checked' if row.get('raw_counts') == 'Not available' else 'unverified'
+                    actual = row.get('actual_strategy_check', {})
                     values.update(library_strategy_match=check.get('status', default_status),
-                                  matching_gsm=check.get('gsm', ''))
+                                  matching_gsm=check.get('gsm', ''),
+                                  actual_strategy_match=actual.get('status', default_status),
+                                  actual_strategies='; '.join(actual.get('strategies', [])),
+                                  actual_strategy_reason=actual.get('reason', ''),
+                                  actual_strategy_evidence=json.dumps(actual.get('evidence', []), ensure_ascii=False))
                 values.update(raw_counts=row.get('raw_counts', 'Not checked'),
                               count_evidence=row.get('count_evidence', ''))
                 table.append(values)
-            visible_rows = table[:10]
-            if len(visible_rows) < len(table):
-                st.caption(f"Showing the first {len(visible_rows)} of {len(table):,} screened studies.")
+            visible_rows = filter_outcome(table, outcome)
+            heading = outcome or "All screened studies"
+            st.markdown(f"**{heading} ({len(visible_rows):,})**")
             row_styles = {
                 'include': 'background-color: #e1f2e7; color: #216547',
                 'exclude': 'background-color: #fbe8e9; color: #8b2835',
                 'uncertain': 'background-color: #fff3cd; color: #745800',
+                'unverified': 'background-color: #fff3cd; color: #745800',
             }
             visible_fields = review_fields if show_rationale else fields
             styled_table = pd.DataFrame(visible_rows, columns=visible_fields).style.apply(
                 lambda row: [row_styles.get(row['decision'], '')] * len(row), axis=1,
             )
-            st.dataframe(styled_table, hide_index=True, width="stretch", height="auto", column_config={
-                'library_strategy_match': 'Library strategy match', 'matching_gsm': 'Matching GSM',
+            st.dataframe(styled_table, hide_index=True, width="stretch", height=min(440, 38 + 35 * max(1, len(visible_rows))), column_config={
+                'library_strategy_match': 'Reported strategy match', 'matching_gsm': 'Matching reported GSM',
+                'actual_strategy_match': 'Actual strategy match', 'actual_strategies': 'Inferred strategies',
+                'actual_strategy_reason': 'Actual strategy rationale',
                 'raw_counts': st.column_config.TextColumn(
                     'Counts', help='Available includes verified raw integer counts and RSEM expected counts.',
                 ),
                 'count_evidence': 'Count evidence', 'reason': 'Screening rationale',
             })
-            if show_rationale:
+            if show_rationale and visible_rows:
                 with st.expander("Study rationale and GEO evidence"):
-                    gse = st.selectbox("Study", [row['gse'] for row in decisions], key="crc_rationale_study")
+                    gse = st.selectbox("Study", [row['gse'] for row in visible_rows], key="crc_rationale_study")
                     row = rows[gse]
                     effective = effective_screening_row(state, gse)
                     st.text(screening_rationale(effective))
@@ -637,13 +655,27 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                         })
                     else:
                         st.caption("No GEO evidence was recorded for this decision.")
+                    if actual := row.get('actual_strategy_check'):
+                        st.markdown("**Actual sequencing strategy evidence**")
+                        st.caption(f"{actual['status'].capitalize()}: {actual['reason']}")
+                        if actual['evidence']:
+                            st.dataframe([
+                                {'Strategy': item['strategy'], 'Accession': item['gsm'] or gse,
+                                 'GEO field': item['field'].replace('_', ' '), 'Excerpt': item['quote']}
+                                for item in actual['evidence']
+                            ], hide_index=True, width="stretch", column_config={
+                                'Excerpt': st.column_config.TextColumn(width='large'),
+                            })
+            render_uncertain_review(candidates, state, expanded=outcome == 'Needs review')
             accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
             if accepted:
-                st.download_button("Download CRC-relevant accessions (CSV)",
+                st.download_button("Download accepted accessions (CSV)",
                                    data="gse\n" + "\n".join(accepted) + "\n", file_name="geo_crc_relevant_candidates.csv",
                                    mime="text/csv", on_click="ignore")
             audit = StringIO(newline='')
             audit_fields = [*review_fields, 'decision_source', 'automated_decision', 'automated_reason']
+            if library_strategies:
+                audit_fields.append('actual_strategy_evidence')
             writer = csv.DictWriter(audit, fieldnames=audit_fields)
             writer.writeheader()
             writer.writerows({**row, 'decision_source': 'manual' if row['decision'] != rows[row['gse']]['decision'] else 'automated',
@@ -791,7 +823,7 @@ def render_catalog_preview(candidates, state):
 
     with st.container(key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
-        st.caption("Prepare the study and sample tables for studies that passed CRC screening and have identifiable sample conditions. Each uncached study annotation uses a billable OpenAI request.")
+        st.caption("Prepare the study and sample tables for studies that passed eligibility screening and have identifiable sample conditions. Each uncached study annotation uses a billable OpenAI request.")
         preview = state.get('catalog_preview')
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             try:

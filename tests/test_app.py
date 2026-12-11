@@ -598,9 +598,9 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
                 self.assertFalse(test.button(key='check_crc_relevance').disabled)
 
-    def test_screening_table_colors_the_first_ten_rows_and_exports_all(self):
+    def test_screening_table_filters_by_clicked_outcome_and_exports_all(self):
         candidates = [f'GSE{2100 + index}' for index in range(12)]
-        outcomes = dict(zip(candidates, ['include', 'exclude', 'uncertain', *(['include'] * 9)]))
+        outcomes = dict(zip(candidates, ['include', 'exclude', 'uncertain', 'unverified', *(['include'] * 8)]))
         classifier = Mock()
         classifier.classify_relevance.side_effect = lambda study, samples, **kwargs: {
             'decision': outcomes[study['gse']], 'reason': f"Screened {study['gse']}",
@@ -626,9 +626,10 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
             test.toggle(key='show_crc_screening_rationale').set_value(True).run()
             self.assertFalse(test.exception)
-            prefixes = {'include': 'Reason for inclusion', 'exclude': 'Reason for exclusion', 'uncertain': 'Reason for review'}
+            prefixes = {'include': 'Reason for inclusion', 'exclude': 'Reason for exclusion',
+                        'uncertain': 'Reason for review', 'unverified': 'Reason unverified'}
             self.assertEqual(test.dataframe[1].value['reason'].tolist(),
-                             [f'{prefixes[outcomes[gse]]}: Screened {gse}' for gse in candidates[:10]])
+                             [f'{prefixes[outcomes[gse]]}: Screened {gse}' for gse in candidates])
             test.selectbox(key='crc_rationale_study').set_value(candidates[-1]).run()
             self.assertFalse(test.exception)
             self.assertIn(f'Reason for inclusion: Screened {candidates[-1]}', [block.value for block in test.text])
@@ -640,18 +641,31 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.exception)
             self.assertNotIn('reason', test.dataframe[1].value.columns)
             self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
+            for outcome, expected in (
+                ('Accepted', [gse for gse in candidates if outcomes[gse] == 'include']),
+                ('Excluded', [candidates[1]]),
+                ('Needs review', candidates[2:4]),
+            ):
+                event = {'selection': {'screening_outcome': [{'outcome': outcome}]}}
+                with self.subTest(outcome=outcome), patch.object(app.st, 'altair_chart', return_value=event):
+                    test.run()
+                    self.assertFalse(test.exception)
+                    self.assertEqual(test.dataframe[1].value['gse'].tolist(), expected)
+                    self.assertEqual(test.button(key='clear_screening_outcome').label, 'Show all studies')
+            test.run()
+            self.assertFalse(test.exception)
+            self.assertEqual(test.dataframe[1].value['gse'].tolist(), candidates)
             self.assertEqual(classifier.classify_relevance.call_count, len(candidates))
             self.assertEqual(self.count_checker.call_count, len(candidates))
 
-        self.assertEqual(table.value['gse'].tolist(), candidates[:10])
-        self.assertIn('Showing the first 10 of 12 screened studies.', [caption.value for caption in test.caption])
-        self.assertIn(('Included', '10'), [(metric.label, metric.value) for metric in test.metric])
+        self.assertEqual(table.value['gse'].tolist(), candidates)
         styles = table.proto.arrow_data.styler.styles
         selectors = {color: selector for selector, color in re.findall(r'([^{}]+)\{\s*background-color:\s*(#[a-f0-9]+)', styles)}
         for column in range(len(table.value.columns)):
             self.assertIn(f'_row0_col{column}', selectors['#e1f2e7'])
             self.assertIn(f'_row1_col{column}', selectors['#fbe8e9'])
             self.assertIn(f'_row2_col{column}', selectors['#fff3cd'])
+            self.assertIn(f'_row3_col{column}', selectors['#fff3cd'])
 
         csv_downloads = {call.kwargs['file_name']: call.kwargs['data'] for call in downloads.call_args_list}
         review_csv = csv_downloads['geo_crc_relevance_review.csv'].splitlines()
@@ -704,7 +718,11 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(state['rows']['GSE2100']['reason'], 'Conflicting cancer annotations.')
             self.assertEqual(state['manual_decisions'], {'GSE2100': 'include'})
             self.assertEqual(test.dataframe[1].value.set_index('gse').loc['GSE2100', 'decision'], 'include')
-            self.assertIn(('Included', '1'), [(metric.label, metric.value) for metric in test.metric])
+            from app.screening_results import outcome_counts
+            self.assertEqual(outcome_counts([app.effective_screening_row(state, gse) for gse in candidates]), [
+                {'outcome': 'Accepted', 'studies': 1}, {'outcome': 'Excluded', 'studies': 1},
+                {'outcome': 'Needs review', 'studies': 1},
+            ])
             self.assertFalse(test.button(key='prepare_catalog_preview').disabled)
             test.button(key='prepare_catalog_preview').click().run()
             self.assertFalse(test.exception)
@@ -946,7 +964,15 @@ class SearchBuilderTests(unittest.TestCase):
             'GSE1003': {'GSM4': 'RNA-Seq'},
             'GSE1004': {'GSM5': 'RNA-Seq', 'GSM6': 'RNA-Seq'},
             'GSE1005': {'GSM7': 'RNA-Seq', 'GSM8': 'RNA-Seq'},
+            'GSE1006': {'GSM10': 'RNA-Seq'},
+            'GSE1007': {'GSM11': 'RNA-Seq'},
+            'GSE1008': {'GSM12': 'RNA-Seq'},
+            'GSE1009': {'GSM13': 'RNA-Seq', 'GSM14': 'RNA-Seq'},
         }
+        methods = {'GSM10': ('miRNA-Seq', 'Small RNA sequencing of microRNAs.'),
+                   'GSM11': ('scRNA-seq', 'Single-cell RNA sequencing.'),
+                   'GSM12': (None, 'Expression profiling.'),
+                   'GSM14': ('miRNA-Seq', 'Sequencing of microRNAs.')}
         other_samples = {'GSM6': ('Breast cancer', 'other_cancer'), 'GSM8': ('Colitis', 'other_disease')}
 
         def fetch_series(gse, **kwargs):
@@ -955,11 +981,14 @@ class SearchBuilderTests(unittest.TestCase):
 
         def fetch_series_and_samples(gse, pace):
             return (fetch_series(gse), {gsm: {'title': [other_samples.get(gsm, ('Colorectal cancer', 'crc_cohort'))[0]],
-                                              'library_strategy': [strategy]}
+                                              'library_strategy': [strategy],
+                                              'description': [methods.get(gsm, ('RNA-Seq', 'Bulk RNA sequencing.'))[1]]}
                                         for gsm, strategy in strategies[gse].items()})
 
         def classify(body):
             payload = json.loads(body['input'])
+            defaults = payload.pop('sample_field_defaults', {})
+            payload['samples'] = [{**defaults, **sample} for sample in payload['samples']]
             gse = payload['gse']
             self.assertIn('if even one profiled sample', body['instructions'])
             self.assertEqual({row['gsm']: row['library_strategy'] for row in payload['samples']}, strategies[gse])
@@ -972,12 +1001,26 @@ class SearchBuilderTests(unittest.TestCase):
                     'GSE1003': ('matched', 'GSM99'),
                     'GSE1004': ('matched', 'GSM5'),
                     'GSE1005': ('matched', 'GSM7'),
+                    'GSE1006': ('matched', 'GSM10'),
+                    'GSE1007': ('matched', 'GSM11'),
+                    'GSE1008': ('matched', 'GSM12'),
+                    'GSE1009': ('matched', 'GSM13'),
                 }[gse]
             else:
                 self.assertIn('Bisulfite-Seq', payload['requested_library_strategies'])
                 check = ('mismatch', '')
             other_cancer = gse == 'GSE1004'
             other_disease = gse == 'GSE1005'
+            actual_evidence = []
+            for sample in payload['samples']:
+                strategy, quote = methods.get(sample['gsm'], ('RNA-Seq', 'Bulk RNA sequencing.'))
+                if strategy is not None:
+                    actual_evidence.append({'strategy': strategy, 'gsm': sample['gsm'],
+                                            'field': 'description', 'quote': quote})
+            actual_strategies = sorted({item['strategy'] for item in actual_evidence})
+            coverage = 'complete' if len(actual_evidence) == len(payload['samples']) else 'uncertain'
+            actual_status = ('mismatch' if set(actual_strategies) - set(payload['requested_library_strategies'])
+                             else 'matched' if coverage == 'complete' else 'uncertain')
             result = {
                 'decision': 'exclude' if other_cancer or other_disease else 'include',
                 'crc_samples_present': 'present',
@@ -990,6 +1033,10 @@ class SearchBuilderTests(unittest.TestCase):
                               'role': other_samples.get(sample['gsm'], ('', 'crc_cohort'))[1]}
                              for sample in payload['samples']],
                 'strategy_check': {'status': check[0], 'gsm': check[1]},
+                'actual_strategy_check': {'status': actual_status, 'coverage': coverage,
+                                          'strategies': actual_strategies,
+                                          'reason': 'Method evidence in sample descriptions.' if actual_strategies else 'Method is unclear.',
+                                          'evidence': actual_evidence},
                 'raw_count_file': '',
             }
             if other_disease:
@@ -1012,37 +1059,44 @@ class SearchBuilderTests(unittest.TestCase):
                 test.button(key='run_search').click().run()
                 transport.assert_not_called()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'],
-                                 ['GSE1000', 'GSE1003', 'GSE1004', 'GSE1005'])
-                self.assertEqual(fetch.call_count, 6)
+                                 ['GSE1000', 'GSE1003', 'GSE1004', 'GSE1005', 'GSE1006', 'GSE1007', 'GSE1008', 'GSE1009'])
+                self.assertEqual(fetch.call_count, 10)
                 test.button(key='check_crc_relevance').click().run()
                 self.assertFalse(test.exception)
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual({gse: row['decision'] for gse, row in state['rows'].items()}, {
                     'GSE1000': 'include',
                     'GSE1003': 'unverified', 'GSE1004': 'exclude', 'GSE1005': 'exclude',
+                    'GSE1006': 'exclude', 'GSE1007': 'exclude', 'GSE1008': 'uncertain', 'GSE1009': 'exclude',
                 })
-                self.assertEqual(set(state['metadata']), {'GSE1000'})
-                self.assertEqual(fetch.call_count, 6)
+                self.assertEqual(set(state['metadata']), {'GSE1000', 'GSE1008'})
+                self.assertEqual(fetch.call_count, 10)
                 self.assertEqual(state['rows']['GSE1004']['reason'], 'A different disease was profiled.')
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table.loc['GSE1000', 'matching_gsm'], 'GSM1')
                 self.assertEqual(table.loc['GSE1004', 'library_strategy_match'], 'matched')
                 self.assertEqual(table.loc['GSE1005', 'library_strategy_match'], 'matched')
-                self.assertEqual(transport.call_count, 4)
+                self.assertEqual(table.loc['GSE1006', 'library_strategy_match'], 'matched')
+                self.assertEqual(table.loc['GSE1006', 'actual_strategy_match'], 'mismatch')
+                self.assertEqual(table.loc['GSE1006', 'actual_strategies'], 'miRNA-Seq')
+                self.assertEqual(table.loc['GSE1007', 'actual_strategies'], 'scRNA-seq')
+                self.assertEqual(table.loc['GSE1008', 'actual_strategy_match'], 'uncertain')
+                self.assertEqual(table.loc['GSE1009', 'actual_strategies'], 'RNA-Seq; miRNA-Seq')
+                self.assertEqual(transport.call_count, 8)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['DNA methylation']).run()
                 self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
                 self.assertFalse(test.dataframe)
                 test.button(key='run_search').click().run()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], [])
-                self.assertEqual(transport.call_count, 4)
+                self.assertEqual(transport.call_count, 8)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
                 test.button(key='run_search').click().run()
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 # The invalid response for GSE1003 was never cached.
-                self.assertEqual(transport.call_count, 5)
+                self.assertEqual(transport.call_count, 9)
                 self.assertEqual(search.call_count, 3)
 
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
