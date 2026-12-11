@@ -4,8 +4,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import app
-from search_progress import SearchProgress
+from app import main as app
+from app.search_progress import SearchProgress
 
 
 class SearchProgressTests(unittest.TestCase):
@@ -48,8 +48,8 @@ class SearchProgressTests(unittest.TestCase):
         for filters in ((), ("TRANSCRIPTOMIC",)):
             with (
                 self.subTest(filters=filters),
-                patch("search_progress.st.html"),
-                patch("search_progress.st.empty") as placeholder,
+                patch("app.search_progress.st.html"),
+                patch("app.search_progress.st.empty") as placeholder,
                 patch.object(app.supabase_catalog, "saved_studies", return_value={"GSE1"}),
                 patch.object(app.geo, "search_accessions", return_value=iter(["GSE1"])),
                 patch.object(app, "discovery_geo_records") as read,
@@ -70,9 +70,9 @@ class SearchProgressTests(unittest.TestCase):
             raise OSError("GEO unavailable")
 
         with (
-            patch("search_progress.st.html"),
-            patch("search_progress.st.empty") as placeholder,
-            patch("search_progress.monotonic", return_value=1),
+            patch("app.search_progress.st.html"),
+            patch("app.search_progress.st.empty") as placeholder,
+            patch("app.search_progress.monotonic", return_value=1),
             patch.object(app.supabase_catalog, "saved_studies", return_value=set()),
             patch.object(app.geo, "search_accessions", side_effect=broken_accessions),
         ):

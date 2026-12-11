@@ -1,0 +1,1 @@
+"""SiftGeo Streamlit application package."""

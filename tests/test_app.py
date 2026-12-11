@@ -15,12 +15,12 @@ from unittest.mock import MagicMock, Mock, call, patch
 from streamlit.testing.v1 import AppTest
 import yaml
 
-import app
+from app import main as app
 import fetch_geo_data as geo
 import llm_crc_relevance as relevance
 
 
-APP = Path(__file__).resolve().with_name("app.py")
+APP = Path(__file__).resolve().parents[1] / "app.py"
 
 
 class SearchBuilderTests(unittest.TestCase):

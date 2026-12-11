@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from streamlit.testing.v1 import AppTest
 
-import app
+from app import main as app
 import fetch_geo_data as geo
 import sra_overlap as sra
 
@@ -255,7 +255,7 @@ class MetadataCacheTests(unittest.TestCase):
               patch.object(app.supp_file_checker, 'check_rna_seq',
                            return_value={'has_rna_seq_counts': True, 'source': 'ncbi_generated'}),
               patch.object(app.relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory):
-            test = AppTest.from_file(str(Path(app.__file__)), default_timeout=25).run()
+            test = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=25).run()
             test.number_input(key='search_limit').set_value(2).run()
             test.button(key='run_search').click().run()
             self.assertFalse(test.exception)

@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts' / 'api_scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts' / 'api_scripts'))
 
 from llm_condition_classifier import (  # noqa: E402
     CATEGORY_FILE, LLMClassificationError, OpenAIConditionClassifier, format_study_classification,

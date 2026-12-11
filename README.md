@@ -30,6 +30,15 @@ SiftGeo reads the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_a
 
 **[Open SiftGeo](https://siftgeo.streamlit.app/)** · [How it works](https://siftgeo.streamlit.app/how-it-works)
 
+## Repository layout
+
+- `app/` — Streamlit application, pages, styles, progress UI, and library strategy recommendations.
+- `tests/` — offline regression tests for the app, condition classification, progress, and SRA overlap.
+- `scripts/` — GEO, SRA, LLM, and Supabase backend modules and catalog utilities.
+- `knowledge_base/` — study categories and supporting knowledge.
+- `.streamlit/` — Streamlit configuration.
+- `app.py` — small Streamlit entry point that launches `app/main.py` and keeps the existing deployment path compatible.
+
 ## Run locally
 
 Set `SUPABASE_DATABASE_URL` to the read-only CRC Atlas Postgres connection string in the environment or in `.streamlit/secrets.toml`. Set `OPENAI_API_KEY` in the environment or in the app's `.env` file to enable AI screening. SiftGeo stores screening and count-verification caches under `local_rebuild_inputs/` in this checkout.
@@ -42,3 +51,11 @@ python -m streamlit run app.py
 ```
 
 Open [the local app](http://127.0.0.1:8501/).
+
+## Run tests
+
+From the repository root, after installing the requirements:
+
+```powershell
+python -m unittest discover -v
+```
