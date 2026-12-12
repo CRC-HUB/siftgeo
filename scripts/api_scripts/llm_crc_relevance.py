@@ -1,8 +1,10 @@
 """Evidence-validated CRC eligibility screening of public GEO metadata only."""
 
+import copy
 import hashlib
 from itertools import islice
 import json
+import logging
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -80,7 +82,7 @@ Exclude the entire GSE if even one profiled sample represents a non-CRC cancer o
 Use present, absent or unclear for all five status fields. Include requires a complete sample list, at least one eligible sample category present (CRC, healthy colorectal, or colorectal polyp/adenoma/FAP), and both other-disease fields absent. Exclude when evidence confirms at least one disqualifying sample or establishes that all three eligible sample categories are absent. Otherwise use uncertain. The reason must be a short, decision-specific sentence (aim for no more than 20 words), not a study description. For exclude, state only the failed eligibility criterion, naming the disqualifying cancer or disease when known. For uncertain, identify only the unresolved or conflicting evidence. For include, briefly identify the eligible sample category. Do not list sample totals, summarize the experiment, repeat evidence that supports a different decision, or describe criteria that passed. Use plain language such as sample list, not roster. Do not add a Reason for... prefix; the interface supplies it. Cite actual supplied GSM accessions and metadata fields, or use an empty gsm for a Series field. Use crc_cohort, healthy_colorectal_cohort, colorectal_polyp_or_fap_cohort, other_cancer, other_disease, no_crc_cohort (no eligible colorectal cohort), or uncertainty as applicable. Do not invent references. Python retains original metadata for cited fields. Return only the structured result.'''
 
 
-STRATEGY_PROMPT_VERSION = f'{PROMPT_VERSION}-strategy-v2'
+STRATEGY_PROMPT_VERSION = f'{PROMPT_VERSION}-strategy-v3'
 STRATEGY_RESULT_SCHEMA = object_schema({
     **RESULT_SCHEMA['properties'],
     'strategy_check': object_schema({
@@ -120,12 +122,27 @@ a clearly identified method outside the supported labels, and name that method i
 using a shared Series or recurring sample method when it clearly applies to them. Set coverage complete only if all
 profiled samples' methodologies are confidently established; otherwise uncertain. Cite at least one specific verbatim
 excerpt of independent methodological metadata for each inferred strategy; use a real GSM or an empty gsm for
-Series fields. Do not cite the library_strategy field or invent metadata. For a mixed-method study, list all confidently
+Series fields. Copy one contiguous excerpt exactly from the named field, including its original punctuation. If unsure
+about terminal punctuation, omit it rather than adding it. Do not paraphrase or join separate excerpts. When evidence
+comes from shared sample field defaults, cite a specific GSM whose reconstructed field contains that excerpt.
+Do not cite the library_strategy field or invent metadata. For a mixed-method study, list all confidently
 identified methods, not just the requested ones. Return status mismatch if even one actual method is outside the
 requested strategies, even when other methods are allowed or some samples are unclear; matched only if coverage
 is complete and every inferred strategy is allowed; otherwise uncertain. Provide a concise reason explaining the
 method evidence, conflict or missing information. If no actual method is confidently inferable, use an empty strategy
 list and uncertain coverage. Do not change the independently assessed CRC decision to reflect strategy checks.'''
+
+
+STRATEGY_RETRY_INSTRUCTIONS = '''
+
+Your previous structured result failed validation: {error}
+Re-read the supplied metadata and return the complete structured result. For actual strategy evidence, use a real
+GSM or Series field and copy a contiguous excerpt verbatim, without adding punctuation or combining excerpts.
+Ensure reported and actual strategy statuses agree with the assessed methods and coverage. If independent evidence
+is insufficient, report uncertainty instead of inventing evidence. Preserve the original eligibility criteria.'''
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 RAW_COUNT_PROMPT_SUFFIX = '-raw-counts-v1'
@@ -216,6 +233,40 @@ def validate_strategy_check(check, payload, samples):
         raise LLMClassificationError('A library strategy match is required to cite a GSM.')
 
 
+def source_evidence_quote(source, quote):
+    """Recover the exact source excerpt, allowing only spacing, case and terminal punctuation differences."""
+    # Keep offsets into GEO's original text so returned evidence is never model-generated.
+    parts, spans = [], []
+    previous_end = None
+    for match in re.finditer(r'\S+', source):
+        if previous_end is not None:
+            parts.append(' ')
+            spans.append((previous_end, match.start()))
+        for offset, char in enumerate(match.group()):
+            folded = char.casefold()
+            parts.append(folded)
+            start = match.start() + offset
+            spans.extend([(start, start + 1)] * len(folded))
+        previous_end = match.end()
+    normalized = ''.join(parts)
+    candidate = normalize_quote(quote).casefold()
+    if not any(char.isalnum() for char in candidate):
+        return None
+    position = normalized.find(candidate)
+    if position >= 0:
+        return source[spans[position][0]:spans[position + len(candidate) - 1][1]]
+    # A model may turn an excerpt ending mid-sentence into a sentence, e.g. ',' into '.'.
+    # Only remove trailing punctuation; require a word boundary at the end of the repaired match.
+    repaired = candidate.rstrip('.,;:!?').rstrip()
+    if repaired == candidate or not repaired:
+        return None
+    for match in re.finditer(re.escape(repaired), normalized):
+        end = match.end()
+        if end == len(normalized) or not normalized[end].isalnum():
+            return source[spans[match.start()][0]:spans[end - 1][1]]
+    return None
+
+
 def validate_actual_strategy_check(check, payload, samples):
     """Verify provenance and enforce the expected match from inferred methods."""
     strategies = set(check['strategies'])
@@ -230,12 +281,15 @@ def validate_actual_strategy_check(check, payload, samples):
         raise LLMClassificationError('Actual strategy decision conflicts with the inferred strategies or coverage.')
     supported = set()
     for item in check['evidence']:
-        gsm, field, quote = item['gsm'], item['field'], normalize_quote(item['quote'])
+        gsm, field = item['gsm'], item['field']
         source = samples.get(gsm) if gsm else payload
         fields = METHOD_SAMPLE_FIELDS if gsm else STUDY_FIELDS
-        if (item['strategy'] not in strategies or source is None or field not in fields or
-                not quote or quote.casefold() not in normalize_quote(source[field]).casefold()):
+        if item['strategy'] not in strategies or source is None or field not in fields:
             raise LLMClassificationError('Actual strategy evidence must quote an existing independent GEO metadata field.')
+        quote = source_evidence_quote(source[field], item['quote'])
+        if quote is None:
+            raise LLMClassificationError('Actual strategy evidence must quote an existing independent GEO metadata field.')
+        item['quote'] = quote
         supported.add(item['strategy'])
     if supported != strategies:
         raise LLMClassificationError('Each inferred actual strategy requires independent methodological evidence.')
@@ -348,6 +402,38 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
     def __init__(self, api_key, model=DEFAULT_MODEL, cache_dir=DEFAULT_CACHE, **kwargs):
         super().__init__(api_key, model, cache_dir, **kwargs)
 
+    def record_validation_failure(self, payload, fingerprint, version, attempt, error, response, raw_result):
+        """Record the failed model output and its cited GEO fields without logging credentials."""
+        folder = self.cache_dir / 'validation_failures'
+        LOGGER.warning('Screening validation failed for %s (attempt %s): %s', payload['gse'], attempt, error)
+        cited_fields = []
+        samples = {sample['gsm']: sample for sample in payload['samples']}
+        actual = raw_result.get('actual_strategy_check', {}) if isinstance(raw_result, dict) else {}
+        evidence = actual.get('evidence', []) if isinstance(actual, dict) else []
+        for item in evidence if isinstance(evidence, list) else []:
+            if not isinstance(item, dict):
+                continue
+            gsm, field = item.get('gsm'), item.get('field')
+            if not isinstance(gsm, str) or not isinstance(field, str):
+                continue
+            source = samples.get(gsm) if gsm else payload
+            if source is not None and field in (METHOD_SAMPLE_FIELDS if gsm else STUDY_FIELDS):
+                cited_fields.append({'gsm': gsm, 'field': field, 'source_text': source[field]})
+        saved = {'gse': payload['gse'], 'fingerprint': fingerprint, 'model': self.model,
+                 'prompt_version': version, 'attempt': attempt, 'error': str(error),
+                 'response_id': response.get('id') if isinstance(response, dict) else None,
+                 'usage': response.get('usage') if isinstance(response, dict) else None,
+                 'raw_result': raw_result, 'cited_source_fields': cited_fields}
+        if raw_result is None and isinstance(response, dict):
+            saved['response_output'] = response.get('output')
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile('w', encoding='utf-8', dir=folder, delete=False, suffix='.json',
+                                    prefix=f"{payload['gse']}_{fingerprint[:12]}_attempt{attempt}_") as stream:
+                json.dump(saved, stream, ensure_ascii=False, indent=2)
+        except (OSError, ValueError, TypeError):
+            LOGGER.warning('Unable to save screening validation diagnostic for %s.', payload['gse'], exc_info=True)
+
     def review_count_preview(self, preview):
         serialized = json_text(preview)
         if len(serialized) > self.max_input_chars:
@@ -396,11 +482,25 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 'max_output_tokens': min(self.max_output_tokens, 4000),
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_crc_relevance',
                                     'strict': True, 'schema': schema}}}
-        response = self.transport(body)
-        try:
-            result = validate_result(decode_response(response), payload)
-        except LLMClassificationError as error:
-            raise CRCRelevanceValidationError(str(error)) from error
+        # One corrective request at most for a structured result that fails validation.
+        # Transport errors and refused/incomplete/non-JSON responses are not retried here.
+        max_attempts = 2 if library_strategies else 1
+        for attempt in range(1, max_attempts + 1):
+            response = self.transport(body)
+            raw_result = None
+            try:
+                raw_result = decode_response(response)
+            except LLMClassificationError as error:
+                self.record_validation_failure(payload, fingerprint, version, attempt, error, response, raw_result)
+                raise CRCRelevanceValidationError(str(error)) from error
+            try:
+                result = validate_result(copy.deepcopy(raw_result), payload)
+                break
+            except LLMClassificationError as error:
+                self.record_validation_failure(payload, fingerprint, version, attempt, error, response, raw_result)
+                if attempt == max_attempts:
+                    raise CRCRelevanceValidationError(str(error)) from error
+                body = {**body, 'instructions': instructions + input_hint + STRATEGY_RETRY_INSTRUCTIONS.format(error=error)}
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
                  'prompt_version': version, 'response_id': response.get('id'),

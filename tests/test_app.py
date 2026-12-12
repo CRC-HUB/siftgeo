@@ -1082,21 +1082,21 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(table.loc['GSE1007', 'actual_strategies'], 'scRNA-seq')
                 self.assertEqual(table.loc['GSE1008', 'actual_strategy_match'], 'uncertain')
                 self.assertEqual(table.loc['GSE1009', 'actual_strategies'], 'RNA-Seq; miRNA-Seq')
-                self.assertEqual(transport.call_count, 8)
+                self.assertEqual(transport.call_count, 9)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['DNA methylation']).run()
                 self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
                 self.assertFalse(test.dataframe)
                 test.button(key='run_search').click().run()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], [])
-                self.assertEqual(transport.call_count, 8)
+                self.assertEqual(transport.call_count, 9)
 
                 test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
                 test.button(key='run_search').click().run()
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
-                # The invalid response for GSE1003 was never cached.
-                self.assertEqual(transport.call_count, 9)
+                # The invalid response and its one retry for GSE1003 were never cached.
+                self.assertEqual(transport.call_count, 11)
                 self.assertEqual(search.call_count, 3)
 
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
