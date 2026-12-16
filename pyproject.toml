@@ -1,0 +1,37 @@
+[project]
+name = "siftgeo"
+version = "0.1.0"
+description = "Reproducible GEO study screening and annotation"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "streamlit==1.56.0",
+    "altair==6.1.0",
+    "pandas==2.3.1",
+    "jinja2>=3.1.2,<4",
+    "pyyaml>=6.0.2,<7",
+    "jsonschema>=4.18,<5",
+    "python-dotenv>=1.0,<2",
+    "psycopg[binary]>=3.2,<4",
+    "openpyxl>=3.1,<4",
+    "xlrd>=2.0.2,<3",
+    "pydantic>=2.11,<3",
+    "httpx>=0.28,<0.29",
+    "openai>=2,<3",
+    "pandera[pandas]>=0.25,<0.31",
+    "tenacity>=9,<10",
+    "biopython>=1.85,<2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1", "pre-commit>=4,<5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

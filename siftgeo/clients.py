@@ -1,0 +1,154 @@
+"""Narrow adapters for external I/O. All callers can inject test transports."""
+
+from functools import lru_cache
+from http.client import HTTPException
+from io import BytesIO
+import os
+from threading import Lock
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, build_opener
+
+import httpx
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
+
+
+def transient(exc):
+    if isinstance(exc, HTTPError):
+        return exc.code in (429, 500, 502, 503, 504)
+    return isinstance(exc, (OSError, HTTPException, httpx.TransportError))
+
+
+class GEOClient:
+    """Keep streamed file handles, range reads, and the restricted GEO redirect policy."""
+
+    def __init__(self, validate):
+        self.validate = validate
+
+        class Redirect(HTTPRedirectHandler):
+            def redirect_request(handler, req, fp, code, msg, headers, newurl):
+                self.check(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        self.opener = build_opener(Redirect())
+
+    def check(self, url):
+        if urlparse(url).scheme.lower() != "https":
+            raise ValueError("Non-HTTPS GEO metadata request or redirect")
+        self.validate(url)
+
+    def open(self, request, *, timeout):
+        self.check(request.full_url)
+        return self.opener.open(request, timeout=timeout)
+
+
+class EntrezClient:
+    """Pool E-utilities connections. Preserve the response reader used by GEO and SRA."""
+
+    def __init__(self, client=None):
+        self.client = client or httpx.Client(
+            timeout=30, follow_redirects=False, limits=httpx.Limits(max_connections=8)
+        )
+        self._bio_lock = Lock()
+
+    def request(self, endpoint, params, read, *, before_request=None, post=False):
+        if endpoint not in ("esearch", "efetch", "esummary"):
+            raise ValueError("Unsupported Entrez endpoint")
+        if os.getenv("SIFTGEO_ENTREZ_BACKEND", "httpx") == "biopython":
+            # Bio.Entrez owns retries on this path. It also chooses POST for long queries.
+            from Bio import Entrez
+
+            with self._bio_lock:
+                if before_request:
+                    before_request()
+                options = dict(params)
+                if email := os.getenv("NCBI_EMAIL"):
+                    options["email"] = email
+                if key := os.getenv("NCBI_API_KEY"):
+                    options["api_key"] = key
+                with getattr(Entrez, endpoint)(**options) as handle:
+                    content = handle.read()
+                return read(BytesIO(content.encode() if isinstance(content, str) else content))
+
+        url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/{endpoint}.fcgi"
+
+        def attempt():
+            if before_request:
+                before_request()
+            response = self.client.post(url, data=params) if post else self.client.get(url, params=params)
+            if not response.is_success:
+                raise HTTPError(url, response.status_code, response.reason_phrase, response.headers, None)
+            return read(BytesIO(response.content))
+
+        try:
+            return Retrying(
+                retry=retry_if_exception(transient),
+                stop=stop_after_attempt(3),
+                wait=wait_exponential(min=1, max=4),
+                reraise=True,
+            )(attempt)
+        except httpx.HTTPError as exc:
+            raise OSError("Entrez transport failed") from exc
+
+
+@lru_cache(maxsize=1)
+def entrez_client():
+    return EntrezClient()
+
+
+class OpenAIClient:
+    """One SDK client per classifier, shared by workers. SDK owns transport retries."""
+
+    def __init__(self, key):
+        self._key = key
+        self._client = None
+        self._lock = Lock()
+
+    def request(self, body, max_attempts=3):
+        from openai import APIError, APIStatusError, OpenAI
+
+        with self._lock:
+            if self._client is None:
+                self._client = OpenAI(
+                    api_key=self._key,
+                    base_url="https://api.openai.com/v1",
+                    http_client=httpx.Client(follow_redirects=False, timeout=180),
+                    max_retries=max_attempts - 1,
+                    timeout=180,
+                )
+        try:
+            response = self._client.with_options(max_retries=max_attempts - 1).responses.create(**body)
+            return response.model_dump(mode="json", exclude_none=True)
+        except APIStatusError as error:
+            raise OSError(f"OpenAI API returned HTTP {error.status_code}.") from None
+        except APIError:
+            raise OSError(
+                "OpenAI API request failed. Check network access and model configuration."
+            ) from None
+
+
+class AtlasRepository:
+    """Keep discovery and overlap reads injectable and independent of Streamlit."""
+
+    def __init__(self, catalog):
+        self.catalog = catalog
+
+    def saved(self):
+        return self.catalog.saved_studies()
+
+    def overlap(self):
+        return self.catalog.read_overlap_catalog()
+
+    def preview(self, included, samples):
+        return self.catalog.preview_inputs(included, samples)
+
+
+class SRAClient:
+    def __init__(self, overlap):
+        self.overlap = overlap
+
+    def enrich(self, metadata, pace, lookup):
+        return self.overlap.enrich_candidate_records(metadata, pace, lookup)
+
+    def compare(self, metadata, catalog):
+        return self.overlap.compare_candidates(metadata, catalog)

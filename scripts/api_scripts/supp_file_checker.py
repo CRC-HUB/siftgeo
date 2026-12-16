@@ -23,6 +23,7 @@ from html import unescape
 from html.parser import HTMLParser
 from http.client import HTTPException
 from io import BufferedReader, BytesIO
+from datetime import datetime, timezone
 from itertools import chain, islice, tee
 from pathlib import Path
 import re
@@ -35,6 +36,7 @@ from zipfile import BadZipFile, ZipFile
 import zlib
 
 import fetch_geo_data as geo
+from siftgeo.matrix import inspect_matrix
 
 
 BULK_REVIEW_EXCLUSION = "Excluded from bulk RNA-seq count review"
@@ -174,6 +176,7 @@ class Check:
     detail: str
     url: str = ""
     kind: str = "raw"
+    columns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -357,7 +360,8 @@ def inspect_series_matrix(stream, accession, *, include_normalized=False):
     if normalized:
         return Check(True, f"Normalized expression is documented and {rows} table rows were inspected", kind="normalized")
     unit = "RSEM expected counts" if rsem else "Raw RNA-seq counts"
-    return Check(True, f"{unit} are documented and {rows} table rows were inspected", kind="rsem" if rsem else "raw")
+    return Check(True, f"{unit} are documented and {rows} table rows were inspected", kind="rsem" if rsem else "raw",
+                 columns=tuple(columns[1:]))
 
 
 def submitter_counts(accession, pace, *, include_normalized=False):
@@ -382,7 +386,7 @@ def submitter_counts(accession, pace, *, include_normalized=False):
         except LOOKUP_ERRORS as error:
             result = Check(None, f"Could not check matrix ({error})")
         if result.available is True:
-            found.setdefault(result.kind, Check(True, result.detail, entry["url"]))
+            found.setdefault(result.kind, Check(True, result.detail, entry["url"], columns=result.columns))
             for kind, checks in checked.items():
                 if kind != result.kind:
                     checks.append(Check(False, result.detail))
@@ -653,7 +657,8 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
     if len(populated) > 6:
         column_names += f" | (+{len(populated) - 6} additional columns)"
     columns_label = "column" if len(populated) == 1 else "columns"
-    return Check(True, f"Streamed {rows_seen} feature rows and verified {unit} in {len(populated)} {columns_label} ({column_names})")
+    return Check(True, f"Streamed {rows_seen} feature rows and verified {unit} in {len(populated)} {columns_label} ({column_names})",
+                 columns=tuple(columns[i] for i in sorted(populated)))
 
 
 def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_column=False, sample_labels=()):
@@ -702,7 +707,10 @@ def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_
     # Give each selected sample the same count label so all selected values are checked.
     count_header = ["gene_id", *(f"sample {index} count" for index in count_columns)]
     projected_rows = ([row[index] for index in indices] for row in data)
-    return verify_count_rows(chain((count_header,), projected_rows), rsem=rsem)
+    checked = verify_count_rows(chain((count_header,), projected_rows), rsem=rsem)
+    if checked.available is True:
+        return Check(True, checked.detail, kind="rsem" if rsem else "raw", columns=tuple(columns))
+    return checked
 
 
 def inspect_sparse_counts(stream):
@@ -761,7 +769,7 @@ def inspect_workbook_sheets(names, read_rows, *, rsem=False, **options):
                 sheet_options["require_count_columns"] = False
         result = inspect_count_rows(rows, rsem=rsem, **sheet_options)
         if result.available:
-            return Check(True, f"Excel worksheet {name!r}. {result.detail}")
+            return Check(True, f"Excel worksheet {name!r}. {result.detail}", columns=result.columns)
         findings = ruled_out if result.available is False else issues
         findings.append(f"{name!r} ({result.detail})")
     detail = geo.summarize_filenames([*issues, *ruled_out]) or "no worksheets"
@@ -865,7 +873,7 @@ def inspect_supplementary_attachment(entry, pace, **options):
                 issues.append(f"{filename} ({error})")
                 continue
             if result.available is True:
-                return Check(True, f"ZIP member {filename}. {result.detail}")
+                return Check(True, f"ZIP member {filename}. {result.detail}", columns=result.columns)
             findings = ruled_out if result.available is False else issues
             findings.append(f"{filename} ({result.detail})")
     detail = geo.summarize_filenames([*issues, *ruled_out]) or "no supported count tables"
@@ -991,7 +999,7 @@ def normalized_attachment(entry, pace, detail):
 
 
 def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need_normalized=False,
-                         verify_rsem=False, review_preview=None, series_metadata=None, sample_records=None,
+                         verify_rsem=True, review_preview=None, series_metadata=None, sample_records=None,
                          infer_sample_counts=False):
     series = series_metadata
     if series is None:
@@ -1211,7 +1219,7 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             issues[kind].append(f"{name} (could not preview file: {error}){description}")
             continue
         if result.available is True:
-            found[kind] = Check(True, f"{name}. {result.detail}{description}", entry["url"])
+            found[kind] = Check(True, f"{name}. {result.detail}{description}", entry["url"], columns=result.columns)
             if needed <= found.keys():
                 break
         elif result.available is False:
@@ -1237,7 +1245,7 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
         verified = verify_reviewed_count_rows(rows, selection, rsem=kind == "rsem",
                                               require_expected_column=expected_column, sample_labels=review_samples)
         if verified.available is True:
-            found[kind] = Check(True, f"{entry['filename']}. {verified.detail}", entry["url"], kind=kind)
+            found[kind] = Check(True, f"{entry['filename']}. {verified.detail}", entry["url"], kind=kind, columns=verified.columns)
     labels = {"raw": "integer raw RNA-seq", "rsem": "RSEM expected counts", "normalized": "normalized RNA-seq expression"}
     for kind, label in labels.items():
         if kind not in found:
@@ -1260,12 +1268,11 @@ def availability_fields(checks, *, binary_label=None):
         if not absent:
             detail = (f"No downloadable {binary_label} verified. "
                       "Some files or their count units could not be validated. " + detail)
-        return False, "", "", "not_available", detail
     return False if absent else None, "", "", "not_available" if absent else "unverified", detail
 
 
 def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matrix=False,
-                  verify_rsem=False, review_preview=None, series_metadata=None, sample_records=None,
+                  verify_rsem=True, review_preview=None, series_metadata=None, sample_records=None,
                   infer_sample_counts=False):
     """Check file availability for one RNA-Seq candidate GSE, including unsaved studies."""
     series_options = {"include_normalized": True} if include_normalized else {}
@@ -1284,6 +1291,17 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
             normalized.append(("NCBI", "ncbi_generated", ncbi["normalized"]))
     elif series.raw.available is not True:
         raw.append(("NCBI", "ncbi_generated", ncbi_counts(accession, pace)))
+    coverage = {}
+    if raw[-1][1] == "ncbi_generated" and raw[-1][2].available is True:
+        # The two-byte probe establishes reachability only. Validate actual bytes separately.
+        link = raw[-1][2]
+        try:
+            with open_download(link.url, pace) as stream:
+                coverage = inspect_matrix(stream, sample_records, preview_rows=PREVIEW_ROWS)
+            proof = Check(True, "NCBI header and integer count preview validated", link.url)
+        except LOOKUP_ERRORS as error:
+            proof = Check(None, f"NCBI count preview unavailable ({error})", link.url)
+        raw[-1] = ("NCBI", "ncbi_generated", proof)
     need_raw = raw[-1][2].available is not True
     need_rsem = series.rsem.available is not True
     need_normalized = include_normalized and normalized[-1][2].available is not True
@@ -1307,11 +1325,36 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
             rsem.append(("Supplementary", "submitter_supplementary", supplement.rsem))
         if need_normalized:
             normalized.append(("Supplementary", "submitter_supplementary", supplement.normalized))
+    if sample_records is not None:
+        for group in (raw, rsem):
+            for i, (label, source, check) in enumerate(group):
+                if check.available is not True:
+                    continue
+                if check.columns:
+                    ids = [c.strip().upper() for c in check.columns]
+                    unmapped = [c for c in check.columns if not re.fullmatch(r"GSM[0-9]+", c.strip(), re.I)]
+                    if not unmapped and (len(ids) != len(set(ids)) or
+                            (sample_records and set(ids).isdisjoint(sample_records))):
+                        group[i] = (label, source, Check(None, "Duplicate or unrelated GSM columns", check.url))
+                        continue
+                    coverage = {"expected_samples":len(sample_records), "observed_samples":len(ids),
+                                "unresolved_columns":unmapped}
+                    if not unmapped:
+                        coverage.update(missing_samples=sorted(set(sample_records)-set(ids)),
+                                        extra_samples=sorted(set(ids)-set(sample_records)))
+                break
+            else:
+                continue
+            break
     result = dict(zip(OUTPUT_FIELDS, (
         accession,
         *availability_fields(raw, binary_label="raw counts"),
         *availability_fields(rsem, binary_label="RSEM expected counts"),
     )))
+    if sample_records is not None:
+        result["checked_at"] = datetime.now(timezone.utc).isoformat()
+    if coverage and sample_records is not None:
+        result["coverage"] = coverage
     if include_normalized:
         result.update(zip(NORMALIZED_FIELDS, availability_fields(normalized)))
     return result

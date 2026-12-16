@@ -1,0 +1,46 @@
+"""Recover contiguous GEO excerpts for the screening and annotation validators."""
+
+import re
+
+
+def normalize_quote(text):
+    return " ".join(text.split())
+
+
+def source_evidence_quote(source, quote, *, allow_terminal_edit=True):
+    """Recover the exact source excerpt, allowing only spacing, case and terminal punctuation differences."""
+    # Prioritize a literal match if similar labels differ in case.
+    if quote in source and any(c.isalnum() for c in quote):
+        return quote
+    # Keep offsets into GEO's original text so returned evidence is never model-generated.
+    parts, spans = [], []
+    previous_end = None
+    for match in re.finditer(r"\S+", source):
+        if previous_end is not None:
+            parts.append(" ")
+            spans.append((previous_end, match.start()))
+        for offset, char in enumerate(match.group()):
+            folded = char.casefold()
+            parts.append(folded)
+            start = match.start() + offset
+            spans.extend([(start, start + 1)] * len(folded))
+        previous_end = match.end()
+    normalized = "".join(parts)
+    candidate = normalize_quote(quote).casefold()
+    if not any(char.isalnum() for char in candidate):
+        return None
+    position = normalized.find(candidate)
+    if position >= 0:
+        return source[spans[position][0] : spans[position + len(candidate) - 1][1]]
+    if not allow_terminal_edit:
+        return None
+    # A model may turn an excerpt ending mid-sentence into a sentence, e.g. ',' into '.'.
+    # Only remove trailing punctuation; require a word boundary at the end of the repaired match.
+    repaired = candidate.rstrip(".,;:!?").rstrip()
+    if repaired == candidate or not repaired:
+        return None
+    for match in re.finditer(re.escape(repaired), normalized):
+        end = match.end()
+        if end == len(normalized) or not normalized[end].isalnum():
+            return source[spans[match.start()][0] : spans[end - 1][1]]
+    return None

@@ -1,0 +1,340 @@
+"""Synthetic, deterministic contract checks. Never contact a hosted service."""
+
+import csv
+import gzip
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import zipfile
+
+import httpx
+from app import main as app
+from scripts import import_atlas_catalog as importer
+from siftgeo import catalog, cli, matrix, runs, screening
+from siftgeo.clients import EntrezClient, OpenAIClient
+from siftgeo.policy import CountEvidence
+
+geo = app.geo
+
+
+class RunContracts(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(runs, "RUNS", self.folder))
+        self.enterContext(patch.object(app.supp_file_checker, "COUNT_CACHE_DIR", self.folder / "counts"))
+        self.enterContext(patch.object(app, "st", Mock(session_state={})))
+        self.enterContext(patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {})))
+        self.records = {g: {"GSM20": {"title": ["Public specimen"]}} for g in ("GSE1", "GSE2", "GSE3")}
+        self.metadata = {
+            g: {
+                "series": g,
+                "records": r,
+                "study": {"gse": g, "sample_count": 1, "contain_cell_lines": False},
+            }
+            for g, r in self.records.items()
+        }
+        self.discovery = {
+            "query": "test",
+            "candidates": list(self.records),
+            "metadata": self.metadata,
+            "visited": [(g, "candidate") for g in self.records],
+            "library_strategies": (),
+            "library_sources": (),
+            "limit": 3,
+            "saved": [],
+        }
+        runs.begin(self.discovery)
+        self.classifier = Mock()
+
+        def annotation(study, samples):
+            if study["gse"] == "GSE1":
+                return {"condition_status": "review", "conditions": "", "n_of_conditions": None}, {}
+            return {"condition_status": "resolved", "conditions": '["Control"]', "n_of_conditions": 1}, {
+                "GSM20": "Control"
+            }
+
+        self.classifier.classify_with_samples.side_effect = annotation
+
+    def test_clarification_survives_other_decisions_restart_and_replay(self):
+        state = {
+            "rows": {g: dict(gse=g, decision="include", reason="Verified") for g in self.records},
+            "metadata": self.metadata,
+        }
+        first = app.prepare_catalog_preview(("GSE1", "GSE2"), self.metadata, self.classifier)
+        clarification = dict(status="clarified", source="Figure 2", conditions_by_gsm={"GSM20": "Tumor"})
+        first.update(app.condition_review_tables(first, self.metadata, {"GSE1": clarification}))
+        runs.record(state, "conditions", "GSE1", None, clarification, reviewer="reviewer01")
+        state["rows"]["GSE2"].update(decision="uncertain", raw_counts="Available")
+        state["manual_decisions"] = {"GSE2": "exclude"}
+        runs.record(state, "eligibility", "GSE2", "uncertain", "exclude", reason="Ineligible design")
+        second = app.prepare_catalog_preview(("GSE1", "GSE3"), self.metadata, self.classifier, previous=first)
+        state["catalog_preview"] = second
+        self.discovery["cohort_metadata"] = {"restricted_index": {"private_marker": True}}
+        path = runs.save(self.discovery, state)
+        with (
+            patch("socket.socket.connect", side_effect=AssertionError("Replay attempted network I/O")),
+            patch.object(app.supabase_catalog, "preview_inputs", side_effect=AssertionError("live query")),
+        ):
+            frozen, resumed = runs.replay(path, self.folder / "out")
+            app.restore_workspace(path)
+            self.assertEqual(
+                app.st.session_state[app.DISCOVERY_RESULT_KEY]["run"]["parent_id"], frozen["run"]["run_id"]
+            )
+        self.assertEqual(resumed["catalog_preview"]["condition_decisions"]["GSE1"], clarification)
+        self.assertEqual(resumed["history"][0]["reviewer"], "reviewer01")
+        with (self.folder / "out/memberships.csv").open() as f:
+            mapping = [(r["gse"], r["gsm"], r["condition"]) for r in csv.DictReader(f)]
+        self.assertEqual(mapping, [("GSE1", "GSM20", "Tumor"), ("GSE3", "GSM20", "Control")])
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["status"], "complete")
+            for k in archive.namelist():
+                self.assertNotIn(b"private_marker", archive.read(k))
+            for table in (self.folder / "out").iterdir():
+                self.assertEqual(table.read_bytes(), archive.read("results/" + table.name))
+        studies, samples = importer.load_catalog(self.folder / "out/studies.csv")
+        self.assertEqual((len(studies), len(samples)), (2, 1))
+        self.records["GSE1"]["GSM20"]["title"] = ["Different record"]
+        changed = app.prepare_catalog_preview(
+            ("GSE1", "GSE3"), self.metadata, self.classifier, previous=second
+        )
+        self.assertEqual(changed["unresolved"], ["GSE1"])
+        self.assertEqual(changed["condition_decisions"], {})
+
+    def test_tamper_missing_files_and_unsafe_output(self):
+        archive = runs.save(self.discovery, {})
+        with self.assertRaisesRegex(ValueError, "empty"):
+            runs.replay(archive, self.folder)
+        for action in ("tamper", "missing"):
+            altered = self.folder / (action + ".zip")
+            with zipfile.ZipFile(archive) as src, zipfile.ZipFile(altered, "w") as dest:
+                for name in src.namelist():
+                    if name == "inputs/records.json":
+                        if action == "tamper":
+                            dest.writestr(name, b"{}")
+                    else:
+                        dest.writestr(name, src.read(name))
+            with self.assertRaises(ValueError):
+                runs.replay(altered)
+
+    def test_paired_cli_round_trip_and_bad_vocabulary(self):
+        studies = [
+            dict(
+                gse=g,
+                sample_count=1,
+                conditions=json.dumps([label]),
+                n_of_conditions=1,
+                conditions_by_gsm={"GSM20": label},
+            )
+            for g, label in (("GSE1", "Tumor"), ("GSE2", "Normal"))
+        ]
+        path = self.folder / "example.csv"
+        geo.save_accepted_results(
+            path,
+            self.folder / "example_samples.csv",
+            studies,
+            {s["gse"]: self.records[s["gse"]] for s in studies},
+            merge=False,
+        )
+        imported, samples = importer.load_catalog(path)
+        self.assertEqual((len(imported), len(samples)), (2, 1))
+        with (self.folder / "example_samples.csv").open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        studies[0]["conditions"] = '["Other"]'
+        with self.assertRaisesRegex(ValueError, "vocabulary"):
+            catalog.validate_frames(studies, rows)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            catalog.validate_frames(studies, rows + rows)
+
+    def test_discovery_cli_parity_refresh_and_retry(self):
+        config = geo.validate_search_config(
+            {
+                "species": "Homo sapiens",
+                "assay": "Expression profiling by high throughput sequencing",
+                "search_terms": ["colon"],
+                "limit": 2,
+                "library_strategy": ["RNA-Seq"],
+            }
+        )
+
+        def fetch(g, pace):
+            samples = {"GSM1": {"library_strategy": ["RNA-Seq"]}}
+            if g == "GSE3":
+                samples["GSM2"] = {"library_strategy": ["ATAC-seq"]}
+            if g == "GSE4":
+                samples["GSM2"] = {}
+            return "", samples
+
+        with (
+            patch.object(app.supabase_catalog, "saved_studies", return_value={"GSE2"}),
+            patch.object(
+                geo,
+                "search_accessions",
+                side_effect=lambda q: iter(["GSE2", "GSE3", "GSE4", "GSE1", "GSE1", "GSE5"]),
+            ),
+            patch.object(geo, "fetch_series_and_samples", side_effect=fetch),
+            patch.object(app.metadata_cache, "refresh_overlap"),
+        ):
+            ui = app.discover_candidates(
+                geo.build_search_query(config), limit=2, library_strategies=("RNA-Seq",)
+            )
+            path = cli.discover(config)
+            frozen, _ = runs.replay(path)
+            refreshed = cli.discover(config, previous=frozen, parent=frozen["run"]["run_id"])
+        refreshed, _ = runs.replay(refreshed)
+        self.assertEqual(refreshed["changes"]["added"], [])
+        self.assertEqual(frozen["candidates"], ["GSE1", "GSE5"])
+        self.assertEqual(frozen["candidates"], ui["candidates"])
+        self.assertEqual(frozen["visited"], [list(item) for item in ui["visited"]])
+        self.assertEqual(frozen["library_skipped"], {"mismatch": 1, "unverified": 1})
+        classifier = Mock(model="test-model")
+        classifier.classify_relevance.return_value = {"decision": "include", "reason": "Evidence in study"}
+        good = {"has_rna_seq_counts": True, "source": "ncbi_generated"}
+        with (
+            patch.object(app.relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=classifier),
+            patch.object(
+                app.relevance, "candidate_study_and_samples", side_effect=lambda g, s, r: ({"gse": g}, [])
+            ),
+            patch.object(
+                app.supp_file_checker, "check_rna_seq", side_effect=[TimeoutError("offline"), good, good]
+            ),
+        ):
+            failed = cli.screen(path, 1)
+            _, first = runs.replay(failed)
+            self.assertEqual(first["rows"]["GSE1"]["decision"], "unverified")
+            recovered = cli.screen(failed, 1, retry=True)
+            _, final = runs.replay(recovered)
+            direct = {"rows": {}, "metadata": {}}
+            app.screen_relevance_candidates(
+                ["GSE1"], classifier, direct, library_strategies=("RNA-Seq",), discovery=ui
+            )
+        self.assertEqual(final["rows"], direct["rows"])
+        self.assertEqual(final["rows"]["GSE1"]["decision"], "include")
+        self.assertEqual([e["after"]["decision"] for e in final["history"]], ["unverified", "include"])
+        self.assertEqual(
+            classifier.classify_relevance.call_args.kwargs,
+            {"check_raw_counts": True, "library_strategies": ("RNA-Seq",)},
+        )
+
+    def test_matrix_coverage_integer_validation_and_truncation(self):
+        ids = [f"GSM{i}" for i in range(42)]
+        data = ("GeneID\t" + "\t".join(ids[:39]) + "\n1" + "\t2" * 39 + "\n").encode()
+        file = self.folder / "raw.gz"
+        file.write_bytes(gzip.compress(data))
+        result = matrix.verify_file(file, "GSE1", ids)
+        self.assertEqual(result.missing_samples, ids[39:])
+        self.assertEqual(result.observed_samples, 39)
+        self.assertEqual(result.sha256, runs.digest(file.read_bytes()))
+        for invalid in (
+            gzip.compress(data)[:-4],
+            gzip.compress(data.replace(b"\t2", b"\t0.1")),
+            gzip.compress(data.replace(b"GSM2\t", b"GSM1\t")),
+            b"\x1f\x8b",
+        ):
+            with self.assertRaises((EOFError, ValueError, OSError)):
+                matrix.inspect_matrix(io.BytesIO(invalid), ids)
+        checker = app.supp_file_checker
+        absent = checker.CountChecks.shared(False, "absent")
+        with (
+            patch.object(checker, "submitter_counts", return_value=absent),
+            patch.object(
+                checker,
+                "ncbi_counts",
+                return_value=checker.Check(True, "responded", "https://ftp.ncbi.nlm.nih.gov/file"),
+            ),
+            patch.object(checker, "open_download", return_value=io.BytesIO(b"\x1f\x8b")),
+            patch.object(checker, "supplementary_counts", return_value=absent),
+        ):
+            result = checker.check_rna_seq("GSE1", Mock(), sample_records={g: {} for g in ids})
+        self.assertEqual(CountEvidence.from_checks("GSE1", result).status, "inconclusive")
+
+    def test_rsem_only_does_not_become_raw(self):
+        checker = Mock()
+        checker.check_rna_seq.return_value = {
+            "has_rna_seq_counts": False,
+            "has_rsem_expected_counts": True,
+            "rsem_source": "submitter_supplementary",
+        }
+        out = screening.verify_counts(checker, "GSE1", Mock(), series="", records={}, review_preview=None)
+        self.assertEqual((out["count_terms"], out["count_status"]), ("RSEM", "estimated_count_candidate"))
+
+    def test_injected_entrez_and_model_clients(self):
+        def handle(request):
+            self.assertEqual(request.url.path, "/entrez/eutils/esearch.fcgi")
+            self.assertEqual(request.method, "POST")
+            return httpx.Response(200, content=b'{"ok":1}')
+
+        with (
+            patch.dict("os.environ", SIFTGEO_ENTREZ_BACKEND="httpx"),
+            httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        ):
+            pace = Mock()
+            self.assertEqual(
+                EntrezClient(client).request(
+                    "esearch", {"term": "test"}, json.load, before_request=pace, post=True
+                ),
+                {"ok": 1},
+            )
+            pace.assert_called_once_with()
+        with (
+            patch.dict("os.environ", SIFTGEO_ENTREZ_BACKEND="biopython"),
+            patch("Bio.Entrez.esearch", return_value=io.BytesIO(b'{"ok":2}')),
+        ):
+            self.assertEqual(EntrezClient(client).request("esearch", {"term": "test"}, json.load), {"ok": 2})
+        sdk = Mock()
+        model = OpenAIClient("fake-key")
+        model._client = sdk
+        sdk.with_options.return_value.responses.create.return_value.model_dump.return_value = {"id": "1"}
+        self.assertEqual(model.request({"input": "test"}, max_attempts=1), {"id": "1"})
+        sdk.with_options.assert_called_once_with(max_retries=0)
+
+    def test_exported_yaml_runs_in_the_legacy_cli_without_model_calls(self):
+        config = self.folder / "geo_search.yaml"
+        output = self.folder / "hits.csv"
+        draft, _ = app.draft_configuration(app.widget_defaults())
+        config.write_text(app.configuration_yaml(draft, 1), encoding="utf8")
+        argv = ["fetch_geo_data.py", "search", "--config", str(config), "--output", str(output)]
+        with (
+            patch("sys.argv", argv),
+            patch.object(app.supabase_catalog, "saved_studies", return_value={"GSE1"}),
+            patch.object(geo, "search_accessions", return_value=iter(["GSE1", "GSE2", "GSE3"])),
+            patch.object(geo, "fetch_series_and_samples", return_value=("", self.records["GSE2"])),
+            patch.object(app.metadata_cache, "refresh_overlap"),
+            patch.object(geo, "make_condition_classifier") as model,
+        ):
+            self.assertEqual(geo.main(), 0)
+            model.assert_not_called()
+        self.assertEqual(output.read_text().splitlines(), ["gse", "GSE2"])
+        (archive,) = self.folder.glob("*/run.zip")
+        frozen, _ = runs.replay(archive)
+        self.assertEqual(frozen["run"]["config"]["limit"], 1)
+        self.assertEqual(frozen["stop_reason"], "limit")
+        self.assertEqual(frozen["excluded"], ["GSE1"])
+
+    def test_retry_does_not_rebill_verified_counts_after_classifier_error(self):
+        classifier = Mock(model="fixture")
+        classifier.classify_relevance.side_effect = [
+            ValueError("service error"),
+            {"decision": "include", "reason": "verified"},
+        ]
+        state = {"rows": {}, "metadata": {}}
+        with (
+            patch.object(app.relevance, "candidate_study_and_samples", return_value=({"gse": "GSE1"}, [])),
+            patch.object(
+                app.supp_file_checker,
+                "check_rna_seq",
+                return_value={
+                    "has_rna_seq_counts": True,
+                    "source": "ncbi_generated",
+                    "download_url": "https://www.ncbi.nlm.nih.gov/geo/download/?file=GSE1.tsv.gz",
+                },
+            ) as check,
+        ):
+            for _ in range(2):
+                app.screen_relevance_candidates(["GSE1"], classifier, state, discovery=self.discovery)
+        check.assert_called_once()
+        self.assertEqual(state["attempts"]["GSE1"], 2)
+        self.assertEqual(state["rows"]["GSE1"]["decision"], "include")
+        self.assertEqual(state["rows"]["GSE1"]["count_verification"]["filename"], "GSE1.tsv.gz")

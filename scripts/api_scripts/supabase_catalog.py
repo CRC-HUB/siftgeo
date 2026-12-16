@@ -8,19 +8,7 @@ from psycopg import Error, IsolationLevel, connect, sql
 from psycopg.rows import dict_row
 
 
-STUDY_FIELDS = (
-    "gse", "title", "geo_release_status", "sample_count", "geo_experiment_type",
-    "geo_overall_design", "geo_species", "count_status", "count_terms", "count_evidence",
-    "seq_type", "contain_treatment", "contain_cell_lines", "sample_types",
-    "same_condition", "comparisons", "treatment_type",
-)
-SAMPLE_FIELDS = (
-    "gsm", "gse_ids", "queried_gse_ids", "title", "characteristics", "organism",
-    "source_name", "library_strategy", "platform_id", "instrument_model", "description",
-    "data_processing", "submission_date", "library_source", "library_selection", "molecule",
-    "sample_class", "cohort_group", "biosample", "biological_material", "condition",
-)
-MEMBERSHIP_FIELDS = ("gse_ids", "queried_gse_ids")
+from siftgeo.catalog import MEMBERSHIP_FIELDS, SAMPLE_FIELDS, STUDY_FIELDS  # noqa: F401
 
 
 @contextmanager

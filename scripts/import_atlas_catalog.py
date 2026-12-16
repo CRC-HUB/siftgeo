@@ -12,14 +12,21 @@ import sys
 from psycopg import Error, connect, sql
 from psycopg.types.json import Jsonb
 
-from api_scripts.supabase_catalog import MEMBERSHIP_FIELDS, SAMPLE_FIELDS, STUDY_FIELDS
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from siftgeo.catalog import (  # noqa: E402
+    MEMBERSHIP_FIELDS, SAMPLE_FIELDS, STUDY_FIELDS, LEGACY_STUDY_FIELDS,
+    EXTENDED_FIELDS, CLI_FIELDS, ATLAS_FIELDS, validate_frames,
+)
 
 
 def read_rows(path, fields, accession_pattern, *, optional=()):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         names = reader.fieldnames or []
-        if not set(fields).difference(optional) <= set(names) <= set(fields) or len(names) != len(set(names)):
+        valid = set(fields).difference(optional) <= set(names) <= set(fields)
+        if fields == STUDY_FIELDS:
+            valid = set(names) in (set(LEGACY_STUDY_FIELDS), set(STUDY_FIELDS), CLI_FIELDS, ATLAS_FIELDS)
+        if not valid or len(names) != len(set(names)):
             raise ValueError(f"{path.name} columns do not match the Atlas import schema.")
         rows = []
         for row in reader:
@@ -33,8 +40,15 @@ def read_rows(path, fields, accession_pattern, *, optional=()):
 
 
 def load_catalog(directory):
-    studies, study_ids = read_rows(directory / "Geo_studies_metadata.csv", STUDY_FIELDS, r"GSE[0-9]+")
-    samples, _ = read_rows(directory / "geo_sample_metadata.csv", SAMPLE_FIELDS, r"GSM[0-9]+", optional=('condition',))
+    if directory.is_file():
+        study_path = directory
+        sample_path = directory.with_name(f"{directory.stem}_samples.csv")
+    else:
+        study_path, sample_path = directory / "Geo_studies_metadata.csv", directory / "geo_sample_metadata.csv"
+    studies, study_ids = read_rows(study_path, STUDY_FIELDS, r"GSE[0-9]+")
+    samples, _ = read_rows(sample_path, SAMPLE_FIELDS, r"GSM[0-9]+", optional=('condition','sample_class','cohort_group'))
+    validate_frames([dict(zip(STUDY_FIELDS,row)) for row in studies],
+                    [dict(zip(SAMPLE_FIELDS,row)) for row in samples])
     columns = [SAMPLE_FIELDS.index(field) for field in MEMBERSHIP_FIELDS]
     prepared_samples = []
     for row in samples:
@@ -105,6 +119,8 @@ def import_catalog(dsn, studies, samples, reader_password=None):
         if already_loaded:
             raise ValueError("The target catalog already contains rows. The seed import requires empty tables.")
         connection.execute("""ALTER TABLE crc_catalog.samples ADD COLUMN IF NOT EXISTS "condition" text NOT NULL DEFAULT ''""")
+        for field in EXTENDED_FIELDS:
+            connection.execute(sql.SQL("ALTER TABLE crc_catalog.studies ADD COLUMN IF NOT EXISTS {} text NOT NULL DEFAULT ''").format(sql.Identifier(field)))
         import_table(connection, "studies", STUDY_FIELDS, studies)
         import_table(connection, "samples", SAMPLE_FIELDS, samples)
         if reader_password is not None:
@@ -113,7 +129,7 @@ def import_catalog(dsn, studies, samples, reader_password=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="CRC_platform directory with the reviewed catalog CSVs")
+    parser.add_argument("directory", type=Path, help="Atlas directory or the study CSV from a paired SiftGeo export")
     parser.add_argument("--check", action="store_true", help="Validate the source catalog without connecting")
     parser.add_argument("--create-reader", action="store_true", help="Create a login with SELECT on the imported tables")
     args = parser.parse_args()

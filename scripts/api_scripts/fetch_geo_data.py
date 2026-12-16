@@ -100,6 +100,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext
 from html.parser import HTMLParser
@@ -111,11 +112,15 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 import zlib
 
 APP_ROOT = Path(__file__).resolve().parents[2]
+if str(APP_ROOT) not in sys.path:  # Direct invocation of the legacy script
+    sys.path.insert(0, str(APP_ROOT))
+from siftgeo.clients import GEOClient, entrez_client  # noqa: E402
+from siftgeo.policy import CountEvidence, SearchSpec, classify_candidate, library_match, library_value  # noqa: E402
 GEO_URL = 'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi'
 USER_AGENT = 'CRC-GEO-supplement-fetch/1.0'
 TRUSTED_HOSTS = {'ftp.ncbi.nlm.nih.gov', 'www.ncbi.nlm.nih.gov'}
@@ -372,9 +377,11 @@ def series_matrices(accession, *, refresh=False, timeout=45):
 
     class Links(HTMLParser):
         def __init__(self):
-            super().__init__(); self.names = set()
+            super().__init__()
+            self.names = set()
         def handle_starttag(self, tag, attrs):
-            if tag.lower() != 'a': return
+            if tag.lower() != 'a':
+                return
             href = dict(attrs).get('href', '')
             if re.fullmatch(re.escape(accession) + r'(?:-GPL\d+)?_series_matrix\.txt\.gz', href, re.I):
                 self.names.add(href)
@@ -387,10 +394,13 @@ def series_matrices(accession, *, refresh=False, timeout=45):
             secure_url(response.geturl())
             listing = response.read(1024 * 1024 + 1)
     except HTTPError as exc:
-        if exc.code == 404: return []
+        if exc.code == 404:
+            return []
         raise
-    if len(listing) > 1024 * 1024: raise ValueError('GEO matrix directory listing is too large')
-    parser = Links(); parser.feed(listing.decode('utf-8', errors='replace'))
+    if len(listing) > 1024 * 1024:
+        raise ValueError('GEO matrix directory listing is too large')
+    parser = Links()
+    parser.feed(listing.decode('utf-8', errors='replace'))
     return [{'level': 'series matrix', 'accession': accession, 'filename': name,
              'url': base + name, 'count_candidate': False, 'issue': ''}
             for name in sorted(parser.names)]
@@ -409,8 +419,10 @@ def request_geo_text(accession, target, timeout, before_request=None, *, attempt
                     body = gzip.decompress(body)
                 return body.decode('utf-8', errors='replace')
         except (HTTPError, URLError, TimeoutError) as exc:
-            if isinstance(exc, HTTPError) and exc.code not in (429, 500, 502, 503, 504): raise
-            if attempt == attempts - 1: raise
+            if isinstance(exc, HTTPError) and exc.code not in (429, 500, 502, 503, 504):
+                raise
+            if attempt == attempts - 1:
+                raise
             time.sleep(2 ** attempt)
 
 
@@ -430,20 +442,11 @@ def secure_url(value):
     return urlunparse(('https', parsed.netloc, parsed.path, '', parsed.query, ''))
 
 
-class GeoMetadataRedirect(HTTPRedirectHandler):
-    """Do not permit metadata requests to follow a redirect off GEO's hosts."""
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlparse(newurl).scheme.lower() != 'https':
-            raise ValueError('Non-HTTPS GEO metadata redirect')
-        secure_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+_geo_client = GEOClient(secure_url)
 
 
 def open_geo_metadata(request, *, timeout):
-    if urlparse(request.full_url).scheme.lower() != 'https':
-        raise ValueError('Non-HTTPS GEO metadata request')
-    secure_url(request.full_url)
-    return build_opener(GeoMetadataRedirect()).open(request, timeout=timeout)
+    return _geo_client.open(request, timeout=timeout)
 
 
 def extract_files(text, accession):
@@ -457,15 +460,20 @@ def extract_files(text, accession):
         if current_type == 'series' and re.match(r'^!Series_relation\s*=', line, re.I):
             relations.append(line.split('=', 1)[1].strip())
         field = re.match(r'^!(Series|Sample)_supplementary_file(?:_\d+)?\s*=\s*(.*?)\s*$', line, re.I)
-        if not field or field.group(2).upper() in ('', 'NONE', 'N/A'): continue
-        if field.group(1).lower() != current_type: continue
+        if not field or field.group(2).upper() in ('', 'NONE', 'N/A'):
+            continue
+        if field.group(1).lower() != current_type:
+            continue
         raw = field.group(2)
         try:
-            url = secure_url(raw); issue = ''
+            url = secure_url(raw)
+            issue = ''
         except ValueError as exc:
-            url = raw; issue = str(exc)
+            url = raw
+            issue = str(exc)
         key = (current_accession, url)
-        if key in seen: continue
+        if key in seen:
+            continue
         seen.add(key)
         filename = unquote(Path(urlparse(url).path).name)
         entries.append({'level': current_type, 'accession': current_accession or accession, 'filename': filename,
@@ -771,7 +779,8 @@ def classify_csv(path, output=None, *, refresh_evidence=False, refresh_all=False
 
 
 def download_file(entry, root):
-    if entry['issue']: raise ValueError(entry['issue'])
+    if entry['issue']:
+        raise ValueError(entry['issue'])
     url = secure_url(entry['url'])
     name = entry['filename']
     if not name or name in ('.', '..') or '/' in name or '\\' in name or ':' in name or any(ord(c) < 32 for c in name):
@@ -779,7 +788,8 @@ def download_file(entry, root):
     directory = root / entry['level'] / entry['accession']
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / name
-    if target.exists(): raise FileExistsError(f'Already exists, not overwritten: {target}')
+    if target.exists():
+        raise FileExistsError(f'Already exists, not overwritten: {target}')
     request = Request(url, headers={'User-Agent': USER_AGENT})
     with urlopen(request, timeout=90) as response:
         secure_url(response.geturl())
@@ -792,12 +802,16 @@ def download_file(entry, root):
                 written = 0
                 while True:
                     block = response.read(1024 * 1024)
-                    if not block: break
-                    out.write(block); written += len(block)
+                    if not block:
+                        break
+                    out.write(block)
+                    written += len(block)
                 if expected is not None and written != expected:
                     raise IOError(f'Incomplete download: received {written} of {expected} bytes')
             except BaseException:
-                out.close(); target.unlink(missing_ok=True); raise
+                out.close()
+                target.unlink(missing_ok=True)
+                raise
     return target
 
 
@@ -1550,7 +1564,8 @@ def run_files(args, parser):
     if not args.accession:
         parser.error('Provide a GEO accession or --classify-csv')
     accession = args.accession.strip().upper()
-    if not re.fullmatch(r'GSE\d+', accession): parser.error('Accession must be a GSE followed by digits')
+    if not re.fullmatch(r'GSE\d+', accession):
+        parser.error('Accession must be a GSE followed by digits')
     if args.classify_counts:
         if args.series_only or args.output:
             parser.error('--classify-counts uses sample metadata and prints the result')
@@ -1564,7 +1579,8 @@ def run_files(args, parser):
         metadata = geo_metadata(accession, args.series_only)
         entries, relations = extract_files(metadata, accession)
     except (ValueError, HTTPError, URLError, TimeoutError) as exc:
-        print(f'GEO lookup failed: {exc}', file=sys.stderr); return 1
+        print(f'GEO lookup failed: {exc}', file=sys.stderr)
+        return 1
     matrix_error = None
     try:
         matrices = series_matrices(accession)
@@ -1585,14 +1601,17 @@ def run_files(args, parser):
         print('  No series matrix files found.')
     if relations:
         print('\nRelated records (raw reads may be in SRA):')
-        for relation in relations: print('  ' + relation)
+        for relation in relations:
+            print('  ' + relation)
     if not args.download_counts and not args.download_all:
         print('\nListing only. Use --download-counts or --download-all to download.')
         return 1 if matrix_error else 0
     selected = [e for e in entries if args.download_all or e['count_candidate']]
-    if args.download_all: selected += matrices
+    if args.download_all:
+        selected += matrices
     if not selected:
-        print('\nNo matching files found. Check the complete listing and GEO record.'); return 1 if matrix_error else 0
+        print('\nNo matching files found. Check the complete listing and GEO record.')
+        return 1 if matrix_error else 0
     root = args.output if args.output else DEFAULT_COUNT_FILES / accession
     failures = 0
     for entry in selected:
@@ -1601,7 +1620,8 @@ def run_files(args, parser):
             saved = download_file(entry, root)
             print(f'  Saved: {saved}')
         except (ValueError, OSError, HTTPError, URLError, TimeoutError) as exc:
-            failures += 1; print(f'  Failed: {exc}', file=sys.stderr)
+            failures += 1
+            print(f'  Failed: {exc}', file=sys.stderr)
     print(f'\nSelected {len(selected)} files; failures: {failures}')
     print('Inspect the data format before analysis; count-like names can refer to normalized data.')
     return 1 if failures or matrix_error else 0
@@ -1738,8 +1758,8 @@ def load_search_config(path):
         import yaml
     except ImportError as exc:
         raise ValueError(
-            'YAML discovery settings require PyYAML. From CRC_platform, run '
-            'python -m pip install -r scripts/api_scripts/requirements.txt'
+            'YAML discovery settings require PyYAML. From SiftGeo, run '
+            'python -m pip install -r requirements.txt'
         ) from exc
 
     with path.open(encoding='utf-8-sig') as stream:
@@ -1753,10 +1773,10 @@ def load_search_config(path):
 def validate_search_config(config, path='Search configuration'):
     """Validate and resolve a discovery configuration without reading a file."""
     required = {'species', 'assay', 'search_terms'}
-    optional = set(LIBRARY_FILTER_FIELDS)
+    optional = set(SearchSpec.model_fields) - required
     if not isinstance(config, dict) or not required <= config.keys() or config.keys() - required - optional:
         raise ValueError(f'{path} must define species, assay, and search_terms; optional fields are '
-                         'library_source and library_strategy.')
+                         'library_source, library_strategy, limit, mode, library_policy and policy_version.')
 
     terms = config['search_terms']
     if not isinstance(terms, list) or not terms:
@@ -1774,7 +1794,10 @@ def validate_search_config(config, path='Search configuration'):
     for field in LIBRARY_FILTER_FIELDS:
         if resolved := resolve_library_filter(path, field, config.get(field)):
             validated[field] = resolved
-    return validated
+    for name in ('mode', 'limit', 'library_policy', 'policy_version'):
+        if name in config:
+            validated[name] = config[name]
+    return SearchSpec.model_validate(validated).model_dump(exclude_defaults=False, exclude_unset=False)
 
 
 def build_search_query(config):
@@ -1809,19 +1832,7 @@ def series_values(record, field):
 
 
 def request_entrez(endpoint, params, read, *, before_request=None, post=False):
-    url = f'{ENTREZ_URL}/{endpoint}.fcgi'
-    query = urlencode(params)
-    request = Request(url, data=query.encode('ascii')) if post else f'{url}?{query}'
-    for attempt in range(3):
-        try:
-            if before_request:
-                before_request()
-            with urlopen(request, timeout=30) as response:
-                return read(response)
-        except (URLError, TimeoutError, HTTPException) as exc:
-            if attempt == 2 or (isinstance(exc, HTTPError) and exc.code not in (429, 500, 502, 503, 504)):
-                raise
-            time.sleep(2 ** attempt)
+    return entrez_client().request(endpoint, params, read, before_request=before_request, post=post)
 
 
 def entrez_json(endpoint, *, before_request=None, post=False, **params):
@@ -1832,12 +1843,16 @@ def entrez_json(endpoint, *, before_request=None, post=False, **params):
     return result
 
 
+SEARCH_TOTAL = ContextVar("geo_total", default=None)
+
+
 def search_accessions(query):
     """Page through a single GEO search, resolving each hit to a GSE accession."""
     search = entrez_json('esearch', term=query, retmax=0, usehistory='y')['esearchresult']
     if search.get('errorlist'):
         raise ValueError(f'GEO query contains unrecognized terms: {search["errorlist"]}')
     total = int(search['count'])
+    SEARCH_TOTAL.set(total)
     print(f'GEO search matched {total} series before excluding saved accessions.', flush=True)
     for start in range(0, total, 200):
         time.sleep(0.4)
@@ -2549,36 +2564,17 @@ def crc_gsm_evidence(sample, phrase):
 
 
 def screen_library_filters(samples, config):
-    """Require at least one GSM to match all active library filters.
-
-    Values within a field are alternatives; fields must match on the same
-    GSM. Missing annotations are not equivalent to the reported value OTHER.
-    """
-    filters = {field: {normalize_seq_text(value) for value in config.get(field, ())}
-               for field in LIBRARY_FILTER_FIELDS if config.get(field)} if config is not None else {}
+    """Use the same all-sample policy as interactive discovery."""
+    filters = {field: {library_value(v) for v in config[field]}
+               for field in LIBRARY_FILTER_FIELDS if config and config.get(field)}
     if not filters:
         return None
-    possible_unknown = not samples
-    for sample in samples.values():
-        missing = False
-        for field, allowed in filters.items():
-            observed = {normalize_seq_text(value) for value in field_values(sample, EXPORT_FIELDS[field]).splitlines()}
-            observed -= MISSING_MATERIAL | {'not reported'}
-            if not observed:
-                missing = True
-            elif observed.isdisjoint(allowed):
-                break
-        else:
-            if not missing:
-                return None
-            possible_unknown = True
-    criteria = '; '.join(f'{field}: {", ".join(config[field])}' for field in filters)
-    if possible_unknown:
-        return ('unverified', 'library_metadata_unavailable', '',
-                f'No GSM could be confirmed against the configured library filters ({criteria}); '
-                'potentially matching GSM metadata is missing.')
-    return ('excluded', 'library_filter_mismatch', '',
-            f'No GSM matches all configured library filters ({criteria}).')
+    match = library_match(samples, filters, field_values, EXPORT_FIELDS, MISSING_MATERIAL)
+    if match == "mismatch":
+        return "excluded", "library_filter_mismatch", "", "At least one GSM is outside the selected library filters."
+    if match == "unverified":
+        return "unverified", "library_metadata_unavailable", "", "Incomplete GSM library metadata."
+    return None
 
 
 def screen_study(row, config, phrases, load_samples, *, load_summary=None, relevance_classifier=None):
@@ -2628,11 +2624,14 @@ def screen_study(row, config, phrases, load_samples, *, load_summary=None, relev
         # The opt-in semantic gate replaces CRC-specific keyword and cohort
         # rules only; species, assay, GSM retrieval and library checks above
         # remain deterministic. API/validation errors propagate (no fallback).
-        from llm_crc_relevance import SAMPLE_FIELDS
+        from llm_crc_relevance import METHOD_SAMPLE_FIELDS
         summary = load_summary() if load_summary is not None else row.get('geo_summary', '')
-        records = [{'gsm': gsm, **{field: field_values(record, EXPORT_FIELDS[field])
-                                  for field in SAMPLE_FIELDS}} for gsm, record in samples.items()]
-        result = relevance_classifier.classify_relevance({**row, 'geo_summary': summary}, records)
+        fields = (*METHOD_SAMPLE_FIELDS, 'library_strategy')
+        records = [{'gsm': gsm, **{field: field_values(record, EXTRACT_PROTOCOLS if field == 'extract_protocol'
+                                                       else EXPORT_FIELDS[field]) for field in fields}}
+                   for gsm, record in samples.items()]
+        result = classify_candidate(relevance_classifier, {**row, 'geo_summary': summary}, records,
+                                    tuple(sorted((config or {}).get('library_strategy', ()))))
         status = {'include': 'eligible', 'exclude': 'excluded', 'uncertain': 'unverified'}[result['decision']]
         return status, 'llm_crc_' + result['decision'], '', result['reason']
     # Cohort exclusion is independent of positive relevance. Never skip this
@@ -2773,23 +2772,10 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
     """Fill the requested quota after exclusions, lookup failures, and eligibility checks."""
     if accepted_samples is not None and condition_classifier is None:
         raise ValueError('Publishing accepted studies requires the LLM annotation classifier.')
-    # A selected strategy must have a supplementary-file checker before it
-    # can qualify for file-gated discovery. RNA-Seq is the first implementation.
-    # Explicit accession-file metadata imports (config=None) are a separate
-    # pathway, not a configured study-acceptance search.
     count_checker = None
     if config is not None:
-        strategies = config.get('library_strategy') or []
-        if 'rna seq' not in {normalize_seq_text(value) for value in strategies}:
-            raise ValueError('Supplementary-file discovery currently supports only RNA-Seq. Select RNA-Seq to run this search.')
-        # Import lazily: the checker uses the shared GEO metadata utilities.
         from supp_file_checker import check_rna_seq, LOOKUP_ERRORS
         count_checker = check_rna_seq
-        unsupported = [value for value in strategies if normalize_seq_text(value) != 'rna seq']
-        if unsupported:
-            print('Only RNA-Seq has a supplementary-file checker; other selected strategies are not yet eligible: '
-                  + ', '.join(unsupported), flush=True)
-        config = {**config, 'library_strategy': ['RNA-Seq']}
 
     def new_accessions():
         seen = set(excluded)
@@ -2802,37 +2788,12 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
     phrases = study_search_phrases(config)
 
     def fetch(accession):
-        # File availability is the first acceptance gate, before evaluating
-        # CRC relevance. Call the single-study checker directly: a new GSE is
-        # not yet in the catalog and must not be subject to its CLI bulk review.
-        if count_checker is not None:
-            try:
-                counts = count_checker(accession, pace_requests)
-            except LOOKUP_ERRORS as exc:
-                print(f'{accession}: supplementary-file check could not be verified: {exc}', file=sys.stderr, flush=True)
-                return None
-            if not (counts.get('has_rna_seq_counts') is True or counts.get('has_rsem_expected_counts') is True):
-                print(f'{accession}: no verified raw integer or RSEM expected count file; CRC screening skipped.',
-                      file=sys.stderr, flush=True)
-                return None
         try:
             series = fetch_geo_series(accession, before_request=pace_requests)
             row = study_row(accession, series, use_summary=False)
         except (OSError, HTTPException, ValueError) as exc:
             print(f'{accession}: could not retrieve the Series record: {exc}', file=sys.stderr, flush=True)
             return None
-        if count_checker is not None and accepted_samples is not None:
-            # Retain the verification in the catalog's existing count evidence fields.
-            raw = counts.get('has_rna_seq_counts') is True
-            rsem = counts.get('has_rsem_expected_counts') is True
-            row['count_status'] = 'raw_counts_reported'
-            row['count_terms'] = 'RAW; RSEM' if rsem else 'RAW'
-            evidence = []
-            if raw:
-                evidence.append('Verified integer raw counts: ' + (counts.get('download_url') or counts.get('detail') or 'available'))
-            if rsem:
-                evidence.append('Verified RSEM expected counts: ' + (counts.get('rsem_download_url') or counts.get('rsem_detail') or 'available'))
-            row['count_evidence'] = '\n'.join(evidence)
         samples = None
 
         def load_samples():
@@ -2841,10 +2802,34 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
                 samples, _ = fetch_study(accession, pace_requests, series=series)
             return samples
 
+        if count_checker is not None:
+            from supp_file_checker import reported_raw_count_files
+            try:
+                records = load_samples()
+                if screen_library_filters(records, config):
+                    return None
+                counts = count_checker(accession, pace_requests, verify_rsem=True,
+                                       review_preview=getattr(relevance_classifier, 'review_count_preview', None),
+                                       infer_sample_counts=True, series_metadata=series, sample_records=records)
+            except LOOKUP_ERRORS as exc:
+                print(f'{accession}: verification failed, needs review: {exc}', file=sys.stderr)
+                return None
+            evidence = CountEvidence.from_checks(accession, counts)
+            if evidence.status != 'present':
+                print(f'{accession}: counts {evidence.status}: {evidence.detail}', file=sys.stderr)
+                return None
+            if accepted_samples is not None:
+                fields = evidence.as_row()
+                row.update({f: fields[f] for f in COUNT_FIELDS})
+                row['count_evidence'] = evidence.model_dump_json()
+            if relevance_classifier is not None:
+                row['raw_count_reports'] = reported_raw_count_files(accession, series, records)
+
         summary = '\n'.join(series_values(series, 'summary'))
         relevance_options = {'relevance_classifier': relevance_classifier} if relevance_classifier is not None else {}
         status, reason, _, detail = screen_study(row, config, phrases, load_samples, load_summary=lambda: summary,
                                                 **relevance_options)
+        row.pop('raw_count_reports', None)
         if detail and reason not in {'species_mismatch', 'assay_mismatch', 'library_filter_mismatch'}:
             print(f'{accession}: {detail}', file=sys.stderr, flush=True)
         if status != 'eligible':
@@ -3755,9 +3740,35 @@ def run_search(args, parser):
 
     if args.input:
         parser.error('--input requires --audit, --overall-design, --experiment-types, or a study label backfill option')
-    limit = 10 if args.limit is None else args.limit
-    # A configured search writes standalone study and sample exports.
     configured = args.accession_file is None
+    if configured:
+        try:
+            import yaml
+            from siftgeo.cli import discover
+            path = args.config or DEFAULT_SEARCH_CONFIG
+            raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+            config = validate_search_config(raw, path)
+            # Historical YAML without a mode selects the paired catalog pipeline.
+            mode = args.mode or raw.get("mode", "screening")
+            if args.limit is not None:
+                config = validate_search_config({**raw, "limit": args.limit}, path)
+            config["mode"] = mode
+            if mode == "screening" and config["assay"].casefold() != "expression profiling by high throughput sequencing":
+                parser.error("This assay supports --mode discovery only. RNA-Seq count verification is unavailable.")
+            if mode == "discovery":
+                if args.merge:
+                    parser.error("Discovery records are immutable. Use --exclude-csv to skip previous hits.")
+                if args.crc_relevance == "llm":
+                    parser.error("Use python -m siftgeo screen on a discovery checkpoint to run the LLM.")
+                excluded = None
+                if args.exclude_csv:
+                    _, existing = read_catalog_rows(args.exclude_csv)
+                    excluded = {row["gse"].strip().upper() for row in existing}
+                print(discover(config, original=raw, output=args.output, exclude=excluded))
+                return 0
+        except (OSError, HTTPException, KeyError, ValueError, csv.Error, yaml.YAMLError) as error:
+            parser.error(str(error))
+    limit = config["limit"] if configured else (10 if args.limit is None else args.limit)
     output = args.output or DEFAULT_CATALOG
     sample_output = output.with_name(f'{output.stem}_samples.csv') if configured else None
     merge = args.merge
@@ -3766,7 +3777,8 @@ def run_search(args, parser):
         if existing_studies != existing_samples:
             parser.error('To merge a configured search, both study and companion sample CSVs must exist. '
                          f'Expected {output} and {sample_output}.')
-        merge = merge or existing_studies
+        if existing_studies and not merge:
+            parser.error('Paired output files already exist. Specify --merge or choose a new --output.')
     if not 1 <= limit <= 10000:
         parser.error('--limit must be between 1 and 10000')
     if args.exclude_csv and args.exclude_csv.resolve() == output.resolve() and not merge:
@@ -3795,7 +3807,6 @@ def run_search(args, parser):
             classifier = make_condition_classifier(args.condition_classifier)
             rows = retrieve_studies(accessions, excluded, limit=None, condition_classifier=classifier)
         else:
-            config = load_search_config(args.config or DEFAULT_SEARCH_CONFIG)
             classifier = make_condition_classifier(args.condition_classifier)
             query = build_search_query(config)
             print(f'Query: {query}\nExcluding {len(excluded)} saved accessions.', flush=True)
@@ -4160,6 +4171,8 @@ def main():
     search_parser.add_argument('--audit-snapshot', type=Path,
                                help='Optional GEOmetadb SQLite for accession audits, checked against current GEO listings.')
     search_parser.add_argument('--limit', type=int, help='Target eligible new studies (default: 10) or condition review studies (default: 5)')
+    search_parser.add_argument('--mode', choices=('discovery', 'screening'),
+                               help='Record candidates only or run the paired catalog pipeline')
     search_parser.add_argument('--condition-classifier', choices=('llm',), default='llm',
                                help='Study annotation classifier (OpenAI LLM)')
     search_parser.add_argument('--crc-relevance', choices=('rules', 'llm'), default='rules',
@@ -4169,7 +4182,7 @@ def main():
     search_parser.add_argument('--output', type=Path,
                         help=f'Study export CSV (default: {DEFAULT_CATALOG}). Configured searches also write a companion _samples.csv.')
     search_parser.add_argument('--exclude-csv', type=Path, help='Skip every GSE already listed in this CSV')
-    search_parser.add_argument('--merge', action='store_true', help='Add new accessions to existing output; configured searches merge the paired CSVs automatically')
+    search_parser.add_argument('--merge', action='store_true', help='Add new accessions to existing output; required when the paired CSVs already exist')
     search_parser.set_defaults(handler=run_search, command_parser=search_parser)
 
     download_parser = commands.add_parser(

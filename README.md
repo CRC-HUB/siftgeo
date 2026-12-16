@@ -12,7 +12,7 @@
 
 SiftGeo uses a large language model (LLM) to screen GEO Series (GSE) records from the NCBI Gene Expression Omnibus for relevance to the disease under study. The current workflow focuses on colorectal cancer.
 
-**Run GEO search** uses NCBI metadata only. It searches GEO DataSets by organism, experiment type, and terms, skips studies already in the catalog, and verifies selected library fields against every GSM before returning a GSE. Every sample must report an allowed value in each selected field. For example, selecting only `TRANSCRIPTOMIC` excludes a study containing a sample reported as `TRANSCRIPTOMIC SINGLE CELL`. Specific strategy selections narrow their parent groups. The search continues until it reaches the requested number of matches or exhausts the GEO results.
+**Run GEO search** reads GEO, SRA and the configured Atlas catalog. Model screening is a separate action. It searches GEO DataSets by organism, experiment type, and terms, skips studies already in the catalog, and verifies selected library fields against every GSM before returning a GSE. Every sample must report an allowed value in each selected field. For example, selecting only `TRANSCRIPTOMIC` excludes a study containing a sample reported as `TRANSCRIPTOMIC SINGLE CELL`. Specific strategy selections narrow their parent groups. The search continues until it reaches the requested number of matches or exhausts the GEO results.
 
 When a library strategy filter is selected, Study eligibility screening checks both the reported GEO strategy and the actual sequencing method in the same LLM request. The actual assessment uses study and sample descriptions, extraction and processing notes, and other independent method metadata rather than trusting the reported strategy alone. A confidently identified method outside the selected strategies excludes the study, even if its reported strategy matched. Missing or ambiguous methodological evidence is marked uncertain for manual review. The screening table and CSV retain the reported match, inferred strategies, actual match, rationale and supporting evidence. Without a selected strategy filter, no actual-method restriction is applied.
 
@@ -37,6 +37,7 @@ SiftGeo reads the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_a
 ## Repository layout
 
 - `app/` — Streamlit application, pages, styles, progress UI, and library strategy recommendations.
+- `siftgeo/` — shared policy, discovery, screening, clients, matrix validation, catalog schema, checkpoints and CLI.
 - `tests/` — offline regression tests for the app, condition classification, progress, and SRA overlap.
 - `scripts/` — GEO, SRA, LLM, and Supabase backend modules and catalog utilities.
 - `knowledge_base/` — study categories and supporting knowledge.
@@ -45,20 +46,55 @@ SiftGeo reads the [CRC Study Atlas (CRC_atlas)](https://github.com/CRC-HUB/CRC_a
 
 ## Run locally
 
-Set `SUPABASE_DATABASE_URL` to the read-only CRC Atlas Postgres connection string in the environment or in `.streamlit/secrets.toml`. Set `OPENAI_API_KEY` in the environment or in the app's `.env` file to enable AI screening. SiftGeo stores screening and count-verification caches under `local_rebuild_inputs/` in this checkout.
-
-Run these commands from the SiftGeo checkout.
+The tested runtime is Python 3.13.5. Install the dependencies from the lock file in the checkout.
 
 ```powershell
-python -m pip install -r requirements.txt
-python -m streamlit run app.py
+uv python install 3.13.5
+uv sync --locked
+uv run --locked python -m streamlit run app.py
 ```
+
+Set `SUPABASE_DATABASE_URL` to a read-only Atlas connection in the environment or Streamlit secrets. For the CLI use the environment. To enable model calls, set `OPENAI_API_KEY` and choose a structured-output model available to your account in `GEO_LLM_MODEL` in the environment or a private local `.env`. The existing default is preserved for compatibility. Confirm access before running a billable screen. HTTPX is the default Entrez transport. To opt into Bio.Entrez set `SIFTGEO_ENTREZ_BACKEND=biopython` and supply `NCBI_EMAIL`. An optional `NCBI_API_KEY` is supported on that backend.
+
+For pip-only hosts, `python -m pip install -r requirements.txt` installs the exported runtime dependencies. Regenerate this file after updating `uv.lock` with `uv export --locked --no-dev --no-hashes --no-emit-project --output-file requirements.txt --quiet`.
 
 Open [the local app](http://127.0.0.1:8501/).
 
+## Record, replay and resume a search
+
+Streamlit saves a private checkpoint under `local_rebuild_inputs/runs/<run-id>/run.zip` after discovery, screening batches and curator actions. Use **Run record and reviewer** to set the optional reviewer ID and download a copy before leaving a hosted session. A checkpoint contains retained GEO/SRA records, catalog exclusions and relevant existing samples, screening decisions, model exchanges, review history, overlap coverage and derived CSVs. It omits the full private Atlas overlap index and records a digest when available. The manifest identifies the parent, code, lock, versions and file hashes. Treat the archive like the source data. Use protected local storage, keep it out of Git, and open only trusted copies. Checksums detect changes but do not authenticate a sender. A hosted filesystem may be ephemeral.
+
+To run a YAML file downloaded from the app, use the following commands. The first command prints the checkpoint path. Replace `RUN.zip` with that path. Each child command prints its own path. Screening, retries and annotation can incur model charges.
+
+```powershell
+uv run --locked python scripts/api_scripts/fetch_geo_data.py search --config geo_search.yaml --output hits.csv
+uv run --locked python -m siftgeo screen RUN.zip --limit 10
+uv run --locked python -m siftgeo screen RUN.zip --retry --limit 5
+uv run --locked python -m siftgeo replay RUN.zip --output rebuilt
+uv run --locked python -m siftgeo resume RUN.zip
+uv run --locked python -m siftgeo refresh RUN.zip
+```
+
+- Exported YAML uses `mode: discovery` and an explicit candidate limit. All reported GSM library values must match the enabled filters. Missing information stays unverified. Discovery retains the visited order, skipped identifiers and original exclusions. Use `--exclude-csv` to substitute a local GSE list for hosted exclusions.
+- **Screen** retains the frozen search and recorded GEO metadata, then checks count sources and runs the same classifier as the app for pending candidates. Transport or validation failures are unverified. A retry preserves earlier attempts. Missing frozen GEO records require a refresh.
+- **Replay** validates every file, reapplies recorded decisions and rebuilds the scientific tables offline. It verifies byte equality with the original tables before writing to an empty directory. It uses the recorded overlap results and model decisions. It does not call models, fetch remote files or rerun scientific inference.
+- **Resume** starts a private loopback Streamlit server and opens a child of a trusted checkpoint. The original file remains unchanged. Continued screening can fetch count evidence and new annotation requests can read Atlas. **Refresh** runs discovery again and records changes in hits, order, exclusions and retained metadata. It keeps explicitly supplied exclusion lists fixed. Review new evidence before carrying over any decisions.
+- The legacy paired catalog pipeline remains available through `--mode screening` or historical YAML without a mode. It targets accepted studies, supports the existing optional rules-based CRC gate and requires `--merge` to extend existing paired files. Use the discovery checkpoint path above for comparable app and CLI screening runs.
+
+## Check evidence and interchange files
+
+An available preview supports eligibility screening only. Count evidence distinguishes integer counts and estimated RSEM expected counts. Exact GSM columns are compared with the roster. Author labels that cannot be mapped directly need review. For a complete NCBI gzip, supply a CSV with one unique `gsm` per expected sample in that study.
+
+```powershell
+uv run --locked python -m siftgeo verify-matrix GSE12345 raw.tsv.gz --roster roster.csv
+uv run --locked python scripts/import_atlas_catalog.py rebuilt/studies.csv --check
+```
+
+The matrix command checks the entire gzip, identifiers, row widths and integer values and reports missing and extra samples plus the file SHA-256. Keep this result with the downstream analysis. The Atlas validator accepts the legacy seed, the current Atlas directory or a complete paired export (`studies.csv` and `studies_samples.csv`). Schema v2 in `siftgeo/catalog.py` validates sample counts, memberships and per-study conditions. A draft with links to prior Atlas studies must be merged with those studies before a full seed check. The importer seeds empty tables only. The optional `crc_catalog.sample_sra_metadata` index must be populated and readable separately for hosted overlap comparisons. If unavailable, catalog coverage remains unknown.
+
 ## Run tests
 
-From the repository root, after installing the requirements:
+Run the offline suite and static checks with `uv run --locked python -m pytest -q` and `uv run --locked ruff check .`. To enable local hooks use `uv run --locked pre-commit install`. The existing unittest entry point remains available.
 
 ```powershell
 python -m unittest discover -v

@@ -27,6 +27,7 @@ class SearchBuilderTests(unittest.TestCase):
     def setUp(self):
         cache = TemporaryDirectory()
         self.addCleanup(cache.cleanup)
+        self.enterContext(patch.object(app.runs, "RUNS", Path(cache.name) / "runs"))
         patcher = patch.object(app.supp_file_checker, 'COUNT_CACHE_DIR', Path(cache.name))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -117,6 +118,25 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(test.number_input(key="search_limit").value, defaults["search_limit"])
         self.assertEqual(before, geo.DEFAULT_SEARCH_CONFIG.read_bytes())
         self.saved_studies.assert_not_called()
+
+    def test_resume_cli_assay_capitalization_preserves_query_and_detects_real_edits(self):
+        config = geo.load_search_config(geo.DEFAULT_SEARCH_CONFIG)
+        candidates = ["GSE900000001", "GSE900000002"]
+        config.update(assay=app.GEO_SERIES_TYPES[0].lower(), search_terms=candidates,
+                      library_source=["TRANSCRIPTOMIC"], library_strategy=["RNA-Seq"], limit=2)
+        query = geo.build_search_query(config)
+        discovery = dict(query=query, candidates=candidates, excluded=[],
+                         library_sources=("TRANSCRIPTOMIC",), library_strategies=("RNA-Seq",), limit=2)
+        app.runs.begin(discovery, config=config)
+        path = app.runs.save(discovery, {})
+        with patch.dict(os.environ, SIFTGEO_RESUME=str(path)), patch.object(geo, "search_accessions") as search:
+            test = self.make_app()
+            self.assertFalse(test.error)
+            self.assertFalse(test.button(key="check_crc_relevance").disabled)
+            self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]["query"], query)
+            test.selectbox(key="search_experiment_type").set_value(app.GEO_SERIES_TYPES[1]).run()
+            self.assertTrue(any("parameters have changed" in i.value for i in test.info))
+            search.assert_not_called()
 
     def test_empty_search_terms_do_not_produce_an_exportable_draft(self):
         test = self.make_app()
@@ -568,21 +588,21 @@ class SearchBuilderTests(unittest.TestCase):
                 table = test.dataframe[1].value.set_index('gse')
                 self.assertEqual(table['decision'].to_dict(), {
                     'GSE2000': 'exclude', 'GSE2001': 'include', 'GSE2002': 'include',
-                    'GSE2003': 'exclude', 'GSE2004': 'exclude', 'GSE2005': 'include',
+                    'GSE2003': 'exclude', 'GSE2004': 'unverified', 'GSE2005': 'include',
                     'GSE2006': 'include',
                 })
                 self.assertEqual(table['raw_counts'].to_dict(), {
                     'GSE2000': 'Not available', 'GSE2001': 'Available', 'GSE2002': 'Available',
-                    'GSE2003': 'Not available', 'GSE2004': 'Not available', 'GSE2005': 'Available',
+                    'GSE2003': 'Not available', 'GSE2004': 'Unverified', 'GSE2005': 'Available',
                     'GSE2006': 'Available',
                 })
                 self.assertEqual(table['count_evidence'].to_dict(), {
                     'GSE2000': '', 'GSE2001': 'Supplementary file', 'GSE2002': 'RSEM supplementary file',
-                    'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI', 'GSE2006': 'NCBI',
+                    'GSE2003': '', 'GSE2004': '', 'GSE2005': 'NCBI', 'GSE2006': 'Submitter Series Matrix',
                 })
                 self.assertEqual(table.loc['GSE2000', 'reason'],
                                  'Reason for exclusion: No raw integer counts or RSEM expected counts were verified.')
-                self.assertEqual(table.loc['GSE2004', 'reason'], 'Reason for exclusion: Count verification failed.')
+                self.assertEqual(table.loc['GSE2004', 'reason'], 'Reason unverified: Count verification failed.')
                 self.assertEqual(set(state['metadata']), {'GSE2001', 'GSE2002', 'GSE2005', 'GSE2006'})
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
@@ -833,7 +853,7 @@ class SearchBuilderTests(unittest.TestCase):
             {'has_rna_seq_counts': True, 'source': 'ncbi_generated'},
             {'has_rna_seq_counts': True, 'source': 'ncbi_generated'},
         ]
-        for expected in ('Not available', 'Not available', 'Available'):
+        for expected in ('Unverified', 'Not available', 'Available'):
             result = app.screen_raw_counts(gse, pace, series=series, records={})
             self.assertEqual(result['raw_counts'], expected)
         cached = app.supp_file_checker.COUNT_CACHE_DIR / f'{gse}.json'
@@ -1262,6 +1282,16 @@ class SearchBuilderTests(unittest.TestCase):
             draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
             self.assertEqual(draft['unresolved'], [])
             self.assertEqual(draft['condition_reviews'][0]['Status'], 'excluded')
+            with patch.dict(os.environ, SIFTGEO_RESUME=str(test.session_state["checkpoint_path"])):
+                reopened = self.make_app()
+                self.assertFalse(reopened.error)
+                restored = reopened.session_state[app.RELEVANCE_RESULT_KEY]
+                self.assertEqual(restored["catalog_preview"]["condition_decisions"],draft["condition_decisions"])
+                self.assertEqual(restored["history"][-1]["stage"], "conditions")
+                self.assertEqual(reopened.dataframe[-2].value["gse"].tolist(), ["GSE10","GSE11"])
+                self.assertEqual(fetch.call_count,len(candidates))
+                self.assertEqual(self.count_checker.call_count,count_checks)
+                inputs.assert_called_once()
             self.assertEqual([row['gse'] for row in draft['studies']], ['GSE10', 'GSE11'])
             test.button(key='reset_condition_GSE13').click().run()
             test.toggle(key='clarify_conditions_GSE13').set_value(True).run()

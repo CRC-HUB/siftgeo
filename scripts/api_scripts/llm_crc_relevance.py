@@ -12,10 +12,11 @@ from tempfile import NamedTemporaryFile
 from jsonschema import Draft202012Validator
 
 from fetch_geo_data import GEO_REPORTED_STRATEGIES
+from siftgeo.evidence import normalize_quote, source_evidence_quote
 
 from llm_condition_classifier import (
     CACHE_ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
-    json_text, normalize_quote, object_schema, serialize_study_input,
+    json_text, object_schema, serialize_study_input,
 )
 
 
@@ -33,7 +34,7 @@ whole numbers supports raw counts if the headers and any GEO notes give no indic
 estimation. GEO does not have to label those counts as raw. Use the supplied sample labels when present.
 Exclude normalized values, annotation columns, and differential statistics.
 When the evidence is insufficient or the table lacks the requested count units, return an empty count_columns list."""
-PROMPT_VERSION = 'geo-crc-relevance-v6'
+PROMPT_VERSION = 'geo-crc-relevance-v7'
 STUDY_FIELDS = ('title', 'summary', 'overall_design')
 SAMPLE_FIELDS = ('title', 'characteristics', 'source_name')
 # Keep these independent method descriptions separate from the reported strategy.
@@ -233,40 +234,6 @@ def validate_strategy_check(check, payload, samples):
         raise LLMClassificationError('A library strategy match is required to cite a GSM.')
 
 
-def source_evidence_quote(source, quote):
-    """Recover the exact source excerpt, allowing only spacing, case and terminal punctuation differences."""
-    # Keep offsets into GEO's original text so returned evidence is never model-generated.
-    parts, spans = [], []
-    previous_end = None
-    for match in re.finditer(r'\S+', source):
-        if previous_end is not None:
-            parts.append(' ')
-            spans.append((previous_end, match.start()))
-        for offset, char in enumerate(match.group()):
-            folded = char.casefold()
-            parts.append(folded)
-            start = match.start() + offset
-            spans.extend([(start, start + 1)] * len(folded))
-        previous_end = match.end()
-    normalized = ''.join(parts)
-    candidate = normalize_quote(quote).casefold()
-    if not any(char.isalnum() for char in candidate):
-        return None
-    position = normalized.find(candidate)
-    if position >= 0:
-        return source[spans[position][0]:spans[position + len(candidate) - 1][1]]
-    # A model may turn an excerpt ending mid-sentence into a sentence, e.g. ',' into '.'.
-    # Only remove trailing punctuation; require a word boundary at the end of the repaired match.
-    repaired = candidate.rstrip('.,;:!?').rstrip()
-    if repaired == candidate or not repaired:
-        return None
-    for match in re.finditer(re.escape(repaired), normalized):
-        end = match.end()
-        if end == len(normalized) or not normalized[end].isalnum():
-            return source[spans[match.start()][0]:spans[end - 1][1]]
-    return None
-
-
 def validate_actual_strategy_check(check, payload, samples):
     """Verify provenance and enforce the expected match from inferred methods."""
     strategies = set(check['strategies'])
@@ -316,7 +283,7 @@ def apply_strategy_check(result):
 
 
 def validate_result(result, payload):
-    """Verify response structure and metadata references without rejecting paraphrased evidence."""
+    """Require independently recoverable source spans for decisive evidence."""
     _, _, schema = prompt_configuration(payload)
     if not Draft202012Validator(schema).is_valid(result):
         raise LLMClassificationError('CRC relevance response does not match the schema.')
@@ -335,10 +302,10 @@ def validate_result(result, payload):
         fields = SAMPLE_FIELDS if gsm else STUDY_FIELDS
         if source is None or field not in fields or not normalize_quote(source[field]):
             raise LLMClassificationError('CRC relevance evidence references an unavailable metadata field.')
-        # A valid reference is sufficient. If the LLM paraphrases the source,
-        # retain the original metadata instead of rejecting its classification.
-        if not quote or quote not in normalize_quote(source[field]):
-            item['quote'] = source[field]
+        excerpt = source_evidence_quote(source[field], quote)
+        if excerpt is None:
+            raise LLMClassificationError('CRC relevance evidence must quote the cited GEO field.')
+        item['quote'] = excerpt
         roles.add(item['role'])
     crc = result['crc_samples_present']
     healthy = result['healthy_colorectal_samples_present']
@@ -403,6 +370,8 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
         super().__init__(api_key, model, cache_dir, **kwargs)
 
     def record_validation_failure(self, payload, fingerprint, version, attempt, error, response, raw_result):
+        self.provenance.append({'gse':payload['gse'], 'fingerprint':fingerprint, 'attempt':attempt,
+                                'validation_error':str(error), 'prompt_version':version})
         """Record the failed model output and its cited GEO fields without logging credentials."""
         folder = self.cache_dir / 'validation_failures'
         LOGGER.warning('Screening validation failed for %s (attempt %s): %s', payload['gse'], attempt, error)
@@ -443,7 +412,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_count_preview',
                                     'strict': True, 'schema': COUNT_PREVIEW_SCHEMA}}}
         try:
-            result = decode_response(self.transport(body))
+            result = decode_response(self.traced_request(body))
         except (OSError, ValueError):
             return {}
         return result if Draft202012Validator(COUNT_PREVIEW_SCHEMA).is_valid(result) else {}
@@ -474,6 +443,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 saved = json.loads(cache_path.read_text(encoding='utf-8'))
                 if saved['fingerprint'] != fingerprint or saved['model'] != self.model:
                     raise ValueError('Mismatched cache provenance.')
+                self.provenance.append({'cache': True, 'input':payload, 'record':saved})
                 return apply_strategy_check(validate_result(saved['classification'], payload))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise LLMClassificationError('Cached CRC relevance result failed validation.') from exc
@@ -486,7 +456,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
         # Transport errors and refused/incomplete/non-JSON responses are not retried here.
         max_attempts = 2 if library_strategies else 1
         for attempt in range(1, max_attempts + 1):
-            response = self.transport(body)
+            response = self.traced_request(body)
             raw_result = None
             try:
                 raw_result = decode_response(response)
@@ -503,7 +473,7 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 body = {**body, 'instructions': instructions + input_hint + STRATEGY_RETRY_INSTRUCTIONS.format(error=error)}
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
-                 'prompt_version': version, 'response_id': response.get('id'),
+                 'prompt_version': version, 'response_id': response.get('id'), 'response_model': response.get('model'),
                  'usage': response.get('usage'), 'classification': result,
                  'sample_input_format': 'field_defaults_v1' if input_hint else 'records'}
         with NamedTemporaryFile('w', encoding='utf-8', dir=self.cache_dir, suffix='.tmp', delete=False) as stream:

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
-from app import main as app
+from app import main as app  # noqa: F401 - configure legacy script imports
 import llm_crc_relevance as relevance
 
 

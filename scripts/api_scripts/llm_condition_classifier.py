@@ -9,17 +9,16 @@ import hashlib
 import json
 import os
 import re
-import time
 from collections import Counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dotenv import dotenv_values
 from jsonschema import Draft202012Validator
 
 from fetch_geo_data import CELL_LINE_FIELDS, GEO_REPORTED_STRATEGIES, normalize_seq_text
+from siftgeo.clients import OpenAIClient
+from siftgeo.evidence import normalize_quote, source_evidence_quote
 
 APP_ROOT = Path(__file__).resolve().parents[2]
 CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
@@ -159,12 +158,6 @@ class LLMClassificationError(ValueError):
     """An API or validation failure; callers must not silently switch classifiers."""
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Keep the Authorization header restricted to the official API host.
-        return None
-
-
 def json_text(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -240,10 +233,6 @@ def prepare_payload(study, samples):
             'samples': sorted(records, key=lambda row: int(row['gsm'][3:]))}
 
 
-def normalize_quote(text):
-    return ' '.join(text.split())
-
-
 def validate_result(result, payload):
     """Check schema, provenance, non-hallucinated GSMs and assignment invariants."""
     errors = list(VALIDATOR.iter_errors(result))
@@ -270,8 +259,11 @@ def validate_result(result, payload):
                 source = payload[field]
                 has_design |= field == 'overall_design'
             normalized = normalize_quote(quote)
-            if not normalized or len(normalized) > 500 or normalized not in normalize_quote(source):
+            excerpt = (source_evidence_quote(source, normalized, allow_terminal_edit=False)
+                       if 0 < len(normalized) <= 500 else None)
+            if excerpt is None:
                 raise LLMClassificationError('LLM evidence quote is not present in the supplied metadata.')
+            evidence['quote'] = excerpt
         return has_design, has_member
 
     def check_labels(field, *, sentinel=('unknown',), require_sentinel_evidence=False,
@@ -540,6 +532,8 @@ class OpenAIConditionClassifier:
         self.api_key = api_key
         self.model = model.strip()
         self.cache_dir = Path(cache_dir)
+        self.client = OpenAIClient(api_key)
+        self.provenance = []
         self.transport = transport or self.request
         self.max_input_chars = max_input_chars
         self.max_output_tokens = max_output_tokens
@@ -552,20 +546,10 @@ class OpenAIConditionClassifier:
         return cls(api_key, model)
 
     def request(self, body, *, max_attempts=3):
-        request = Request(ENDPOINT, data=json_text(body).encode('utf-8'), method='POST',
-                          headers={'Authorization': 'Bearer ' + self.api_key, 'Content-Type': 'application/json'})
-        for attempt in range(max_attempts):
-            try:
-                with build_opener(NoRedirect()).open(request, timeout=180) as response:
-                    return json.load(response)
-            except HTTPError as exc:
-                if exc.code in {429, 500, 502, 503, 504} and attempt + 1 < max_attempts:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise LLMClassificationError(f'OpenAI API returned HTTP {exc.code}. No rules fallback was applied.') from None
-            except (URLError, TimeoutError, OSError) as exc:
-                raise LLMClassificationError('OpenAI API request failed. Check network access; no rules fallback was applied.') from exc
-        raise LLMClassificationError('OpenAI API request failed.')
+        try:
+            return self.client.request(body, max_attempts)
+        except OSError as exc:
+            raise LLMClassificationError(str(exc)) from exc
 
     def classify(self, study, samples):
         """Compatibility view of the two original condition fields."""
@@ -580,6 +564,20 @@ class OpenAIConditionClassifier:
         result, payload = self._classify_result(study, samples)
         return format_study_and_samples(result, payload)
 
+    def traced_request(self, body):
+        """Keep only the model exchange. Transport credentials never enter this log."""
+        entry = {"request": body, "cache": False,
+                 "prompt_sha256": hashlib.sha256(body["instructions"].encode()).hexdigest(),
+                 "schema_sha256": hashlib.sha256(json.dumps(body["text"], sort_keys=True).encode()).hexdigest()}
+        self.provenance.append(entry)
+        try:
+            response = self.transport(body)
+        except (OSError, ValueError) as error:
+            entry["error"] = type(error).__name__
+            raise
+        entry["response"] = response
+        return response
+
     def _classify_result(self, study, samples):
         payload = prepare_payload(study, samples)
         serialized, input_hint = serialize_study_input(payload)
@@ -592,6 +590,7 @@ class OpenAIConditionClassifier:
                 saved = json.loads(cache_path.read_text(encoding='utf-8'))
                 if saved['fingerprint'] != fingerprint or saved['model'] != self.model:
                     raise LLMClassificationError('Cached LLM classification has mismatched provenance.')
+                self.provenance.append({'cache': True, 'input':payload, 'record':saved})
                 return validate_result(saved['classification'], payload), payload
             except (ValueError, KeyError, OSError) as exc:
                 raise LLMClassificationError(f'{payload["gse"]}: cached LLM classification failed validation.') from exc
@@ -599,7 +598,7 @@ class OpenAIConditionClassifier:
                 'store': False, 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_study_annotations', 'strict': True,
                                     'schema': RESULT_SCHEMA}}}
-        response = self.transport(body)
+        response = self.traced_request(body)
         if not isinstance(response, dict) or response.get('status') != 'completed':
             raise LLMClassificationError(f'{payload["gse"]}: OpenAI response was not completed. No rules fallback was applied.')
         texts = []

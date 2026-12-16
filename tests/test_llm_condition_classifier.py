@@ -106,6 +106,20 @@ class ConditionCountTests(unittest.TestCase):
             study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'We compare drug response after gene knockdown.'}
             self.assertEqual(classifier.classify_study(study, self.samples)['study_category'], 'Molecular Genetics; Treatments')
 
+    def test_condition_quote_recovers_only_source_text_from_the_cited_field(self):
+        self.payload['series_summary'] = 'We compared the two\nsample groups at baseline.'
+        result = self.result([], [])
+        evidence = {'field': 'series_summary', 'gsm': '', 'quote': 'we compared the two sample groups'}
+        result['study_category'][0]['evidence'] = [evidence]
+        validated = validate_result(result, self.payload)
+        self.assertEqual(validated['study_category'][0]['evidence'][0]['quote'],
+                         'We compared the two\nsample groups')
+        for field, gsm, quote in [('series_summary', '', 'we compared the three sample groups'),
+                                  ('title', 'GSM1', 'tumor biopsy')]:
+            evidence.update(field=field, gsm=gsm, quote=quote)
+            with self.assertRaisesRegex(LLMClassificationError, 'quote is not present'):
+                validate_result(result, self.payload)
+
     def test_study_categories_require_distinct_known_ids_and_evidence_for_each(self):
         result = self.result([], [])
         valid = result['study_category'][0]

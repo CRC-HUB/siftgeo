@@ -5,6 +5,7 @@ from threading import Event
 
 import sra_overlap
 import supabase_catalog
+from siftgeo.clients import SRAClient, AtlasRepository
 
 
 def populate(result, pace, report, fetch_records, completed_studies):
@@ -31,12 +32,14 @@ def populate(result, pace, report, fetch_records, completed_studies):
 def refresh_overlap(discovery, pace):
     """Reuse run lookups and the hosted catalog snapshot throughout this search."""
     metadata = discovery['metadata']
-    changed = sra_overlap.enrich_candidate_records(metadata, pace, discovery['sra_lookup'])
-    if not changed and 'read_overlap' in discovery:
+    sra = SRAClient(sra_overlap)
+    changed = sra.enrich(metadata, pace, discovery['sra_lookup'])
+    if not changed and 'read_overlap' in discovery and 'cohort_metadata' in discovery:
         return
     if 'cohort_metadata' not in discovery:
         try:
-            discovery['cohort_metadata'] = supabase_catalog.read_overlap_catalog()
+            discovery['cohort_metadata'] = AtlasRepository(supabase_catalog).overlap()
         except OSError:
-            discovery['cohort_metadata'] = None
-    discovery['read_overlap'] = sra_overlap.compare_candidates(metadata, discovery['cohort_metadata'])
+            discovery['read_overlap'] = sra.compare(metadata, None)
+            return
+    discovery['read_overlap'] = sra.compare(metadata, discovery['cohort_metadata'])

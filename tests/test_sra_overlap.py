@@ -167,6 +167,10 @@ class RunInfoTests(unittest.TestCase):
 
 
 class MetadataCacheTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(app.runs, "RUNS", Path(folder)))
+
     def test_all_fifty_filtered_candidates_are_retained_and_screened_without_refetch(self):
         accessions = [f'GSE{i}' for i in range(1, 51)]
         classifier = Mock()
