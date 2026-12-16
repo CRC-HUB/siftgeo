@@ -1,12 +1,20 @@
 """Headless discovery and deterministic review operations shared by Streamlit and CLI."""
 
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from itertools import islice
+from threading import Event
 import json
 from http.client import HTTPException
 from datetime import datetime, timezone
+from .execution import process_study
 from .policy import library_match, library_value
+
+
+def read_geo_records(geo, gse, pace):
+    """Retain only the agreed Series and Sample fields for both clients."""
+    series, records = geo.fetch_series_and_samples(gse, pace)
+    return geo.retain_series_metadata(series), records
 
 
 def discover(
@@ -23,6 +31,11 @@ def discover(
     workers=6,
     on_progress=None,
     excluded_ids=None,
+    defer_overlap=False,
+    cancel=None,
+    on_candidates=None,
+    run_options=None,
+    reuse=None,
 ):
     """Collect unique, unsaved GEO studies that satisfy the active sample filters."""
     started = datetime.now(timezone.utc).isoformat()
@@ -44,66 +57,17 @@ def discover(
     if any(not geo.GSE.fullmatch(value) for value in saved):
         raise ValueError("The existing catalog contains an invalid GSE accession.")
 
-    def unsaved_accessions():
-        for accession in geo.search_accessions(query):
-            if accession in seen:
-                continue
-            seen.add(accession)
-            visited[accession] = "saved" if accession in saved else "candidate"
-            if accession in saved:
-                excluded.append(accession)
-                report("geo")
-            else:
-                yield accession
+    from . import runs
+    from .progress import Journal
 
-    pending = unsaved_accessions()
-    filters = {
-        field: {library_value(value) for value in values}
-        for field, values in (("library_source", library_sources), ("library_strategy", library_strategies))
-        if values
-    }
+    cancel = cancel or Event()
     skipped = Counter()
-    report("geo")
-    pace = geo.sample_request_pacer()
-    if filters:
-
-        def check(gse):
-            try:
-                series, records = read_records(gse, pace)
-            except (OSError, HTTPException, ValueError, KeyError) as error:
-                return "unverified", {"error": str(error), "records": {}}
-            return library_match(
-                records, filters, geo.field_values, geo.EXPORT_FIELDS, geo.MISSING_MATERIAL
-            ), {"series": series, "records": records}
-
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            while len(candidates) < limit:
-                report("geo")
-                batch = list(islice(pending, min(workers, limit - len(candidates))))
-                if not batch:
-                    break
-                report("libraries")
-                for gse, (status, retained) in zip(batch, pool.map(check, batch)):
-                    checked += 1
-                    if status == "matched":
-                        candidates.append(gse)
-                        metadata[gse] = retained
-                    else:
-                        skipped[status] += 1
-                        visited[gse] = status
-                        rejected[gse] = retained
-                    report("libraries")
-    else:
-        for accession in islice(pending, limit):
-            candidates.append(accession)
-            report("geo")
     result = {
         "retrieved_at": started,
-        "total": geo.SEARCH_TOTAL.get(),
-        "visited": list(visited.items()),
+        "visited": [],
         "rejected_metadata": rejected,
         "saved": sorted(saved),
-        "stop_reason": "limit" if len(candidates) == limit else "exhausted",
+        "exclusion_source": "atlas" if excluded_ids is None else "provided",
         "query": query,
         "limit": limit,
         "excluded": excluded,
@@ -113,11 +77,180 @@ def discover(
         "library_skipped": skipped,
         "metadata": metadata,
         "sra_lookup": {},
+        "pending_stage": "selection",
+        "defer_overlap": defer_overlap,
     }
-    if candidates:
-        populate(result, pace, report, read_records, complete)
-    report("results")
+    if run_options is not None:
+        runs.begin(result, **run_options)
+    journal = Journal(result, {})
+    previous = {}
+    if reuse:
+        result["exclusion_source"] = reuse.get("exclusion_source", "atlas")
+        result["continued_from"] = reuse["run"]["run_id"]
+        if any(
+            reuse.get(key) != result[key]
+            for key in ("query", "library_sources", "library_strategies", "limit")
+        ):
+            raise ValueError("Cannot continue a different search")
+        previous = {**reuse.get("rejected_metadata", {}), **reuse.get("metadata", {})}
+
+    def unsaved_accessions():
+        for accession in geo.search_accessions(query):
+            if cancel.is_set():
+                break
+            if accession in seen:
+                continue
+            seen.add(accession)
+            rank = len(seen)
+            visited[accession] = "saved" if accession in saved else "pending"
+            if accession in saved:
+                excluded.append(accession)
+                journal.append("visit", rank, accession, "saved", None)
+                report("geo")
+            else:
+                yield rank, accession
+
+    pending = unsaved_accessions()
+    filters = {
+        field: {library_value(value) for value in values}
+        for field, values in (("library_source", library_sources), ("library_strategy", library_strategies))
+        if values
+    }
+    report("geo")
+    pace = geo.sample_request_pacer()
+
+    def check(gse):
+        if previous.get(gse, {}).get("records"):
+            retained = previous[gse]
+        else:
+            try:
+                series, records = read_records(gse, pace)
+            except (OSError, HTTPException, ValueError, KeyError) as error:
+                return "unverified", {"error": str(error), "records": {}}
+            retained = {"series": series, "records": records}
+        return library_match(
+            retained["records"], filters, geo.field_values, geo.EXPORT_FIELDS, geo.MISSING_MATERIAL
+        ), retained
+
+    if workers < 1:
+        raise ValueError("At least one retrieval worker is required")
+    if filters:
+        # Reserve one possible match for each active task. A rejected study releases
+        # its slot immediately, even when an earlier-ranked study is still running.
+        active = {}
+        exhausted = False
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while active or (not exhausted and not cancel.is_set() and len(candidates) < limit):
+                capacity = min(workers, limit - len(candidates)) - len(active)
+                if capacity and not exhausted and not cancel.is_set():
+                    report("geo")
+                    batch = list(islice(pending, capacity))
+                    exhausted = len(batch) < capacity
+                    if batch:
+                        report("libraries")
+                        for rank, gse in batch:
+                            active[pool.submit(check, gse)] = (rank, gse)
+                if not active:
+                    break
+                finished, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    rank, gse = active.pop(future)
+                    status, retained = future.result()
+                    checked += 1
+                    if status == "matched":
+                        status = "candidate"
+                        candidates.append(gse)
+                        metadata[gse] = retained
+                    else:
+                        skipped[status] += 1
+                        rejected[gse] = retained
+                    visited[gse] = status
+                    journal.append("visit", rank, gse, status, retained)
+                    report("libraries")
+        candidates[:] = [g for g in visited if visited[g] == "candidate"]
+    else:
+        if not cancel.is_set():
+            for rank, accession in islice(pending, limit):
+                candidates.append(accession)
+                visited[accession] = "candidate"
+                record = previous.get(accession)
+                if record and record.get("records"):
+                    metadata[accession] = record
+                else:
+                    record = None
+                journal.append("visit", rank, accession, "candidate", record)
+                report("geo")
+                if cancel.is_set():
+                    break
+
+    selection = dict(
+        total=geo.SEARCH_TOTAL.get(),
+        visited=list(visited.items()),
+        stop_reason="cancelled" if cancel.is_set() else "limit" if len(candidates) == limit else "exhausted",
+        pending_stage="selection" if cancel.is_set() else "metadata",
+        candidates=candidates,
+        excluded=excluded,
+        library_skipped=skipped,
+    )
+    journal.append("selection", selection)
+    result.update(selection)
+    result["metadata"] = {g: metadata[g] for g in candidates if g in metadata}
+    if candidates and on_candidates:
+        on_candidates(tuple(candidates))
+    if not cancel.is_set():
+        if candidates:
+            populate(result, pace, report, read_records, complete, cancel=cancel, journal=journal)
+        if not cancel.is_set():
+            result.pop("pending_stage", None)
+            report("results")
     return result
+
+
+def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=None, on_progress=None):
+    """Continue interrupted retrieval or explicitly request a pending overlap comparison."""
+    from .progress import Journal
+
+    cancel = cancel or Event()
+    if search.get("pending_stage") == "selection":
+        old = search["run"]
+        return discover(
+            search["query"],
+            geo=geo,
+            atlas=atlas,
+            read_records=read_records,
+            populate=cache.populate,
+            complete=completed_studies,
+            limit=search["limit"],
+            library_sources=search["library_sources"],
+            library_strategies=search["library_strategies"],
+            cancel=cancel,
+            on_progress=on_progress,
+            excluded_ids=search["saved"],
+            reuse=search,
+            defer_overlap=search.get("defer_overlap", False),
+            run_options=dict(
+                config=old["config"], original=old["original"], widgets=old["widgets"], parent=old["run_id"]
+            ),
+        )
+    if search.get("pending_stage") == "metadata":
+        cache.populate(
+            search,
+            geo.sample_request_pacer(),
+            lambda stage: None,
+            read_records,
+            completed_studies,
+            cancel=cancel,
+            journal=Journal(search, state),
+        )
+    else:
+        search["overlap_status"] = "pending"
+        search.pop("read_overlap", None)
+        search.pop("atlas_index_sha256", None)
+        search.setdefault("sra_lookup", {})
+        cache.refresh_overlap(
+            search, geo.sample_request_pacer(), retry=True, cancel=cancel, journal=Journal(search, state)
+        )
+    return search
 
 
 def completed_studies(items, process, stop, workers=6):
@@ -129,14 +262,24 @@ def completed_studies(items, process, stop, workers=6):
             while True:
                 if not stop.is_set():
                     for item in islice(pending, workers - len(active)):
-                        active[pool.submit(process, item)] = item
+                        active[pool.submit(process_study, stop, process, item)] = item
                 if not active:
                     break
                 finished, _ = wait(active, return_when=FIRST_COMPLETED)
                 for future in finished:
-                    yield active.pop(future), future.result()
+                    item = active.pop(future)
+                    try:
+                        result = future.result()
+                    except CancelledError:
+                        if not stop.is_set():
+                            raise
+                        continue
+                    yield item, result
         finally:
-            stop.set()
+            if active:
+                stop.set()
+                for future in active:
+                    future.cancel()
 
 
 def effective_screening_row(state, gse):

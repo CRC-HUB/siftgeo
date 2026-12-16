@@ -17,7 +17,9 @@ DISCOVER = """
     <p>Search GEO by term, organism, and experiment type. SiftGeo checks the matches against CRC Atlas
       and returns the studies missing from the catalog.</p>
     <p>Watch the live tracker as SiftGeo finds studies, checks selected sample libraries and retrieves
-      metadata. Its read-overlap summary counts studies with missing read hashes and studies sharing hashes with CRC Atlas.</p>
+      metadata. In Execution options, choose Run in background to monitor or cancel long searches.</p>
+    <p>Check read overlap now or later to see studies with missing read hashes and studies sharing hashes
+      with CRC Atlas. Complete the check before downloading accepted studies.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example search results</figcaption>

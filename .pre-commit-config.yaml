@@ -10,7 +10,7 @@ repos:
         name: Format new workflow modules
         language: system
         entry: uv run --locked ruff format --check
-        files: '^(siftgeo/.*|tests/test_(policy|run_records))\.py$'
+        files: '^(siftgeo/.*|app/jobs|tests/test_(policy|run_records|performance))\.py$'
       - id: locked-environment
         name: Check dependency lock
         language: system

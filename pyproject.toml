@@ -20,6 +20,7 @@ dependencies = [
     "pandera[pandas]>=0.25,<0.31",
     "tenacity>=9,<10",
     "biopython>=1.85,<2",
+    "typer>=0.16,<1",
 ]
 
 [dependency-groups]

@@ -6,12 +6,23 @@ from http.client import HTTPException
 from threading import Event
 from time import perf_counter
 
-from . import runs
+from . import runs, workflow
+from .progress import Journal
 from .policy import CountEvidence, classify_candidate
 
 
 SCREENING_RESULT_VERSION = 4
 RAW_COUNT_RESULT_VERSION = 7
+
+
+def policy_versions(relevance, strategies):
+    prompt = relevance.STRATEGY_PROMPT_VERSION if strategies else relevance.PROMPT_VERSION
+    return {
+        "screening_result_version": SCREENING_RESULT_VERSION,
+        "raw_count_result_version": RAW_COUNT_RESULT_VERSION,
+        "library_strategies": strategies,
+        "prompt_version": prompt + relevance.RAW_COUNT_PROMPT_SUFFIX,
+    }
 
 
 def supports_screening(discovery):
@@ -68,6 +79,7 @@ def screen(
     library_strategies=(),
     library_sources=(),
     discovery=None,
+    cancel=None,
 ):
     if not supports_screening(discovery):
         raise ValueError(
@@ -84,7 +96,7 @@ def screen(
         }
     )
     pace = geo.sample_request_pacer()
-    stop = Event()
+    stop = cancel or Event()
     started = perf_counter()
     study_timings = {gse: {} for gse in selected}
     if isinstance(getattr(classifier, "model", None), str):
@@ -93,6 +105,8 @@ def screen(
     prepare_cached = getattr(relevance, "candidate_study_and_samples", None)
     cached = discovery.setdefault("metadata", {}) if discovery is not None else {}
 
+    journal = Journal(discovery, state)
+    model_cursor = 0
     verified = {}
     for attempt in state.get("history", []):
         if attempt["stage"] != "screening":
@@ -207,6 +221,19 @@ def screen(
             )
             if metadata != previous and previous is not None:
                 state.setdefault("changed_studies", set()).add(gse)
+            calls = getattr(classifier, "provenance", None)
+            recent = calls[model_cursor:] if isinstance(calls, list) else []
+            model_cursor += len(recent)
+            journal.append(
+                "screen",
+                gse,
+                cached.get(gse),
+                state["rows"][gse],
+                metadata,
+                event,
+                recent,
+                gse in state.get("changed_studies", ()),
+            )
             completed += 1
             report(completed, f"{gse} - {warning}" if warning else None)
     finally:
@@ -215,5 +242,91 @@ def screen(
     for timings in study_timings.values():
         totals.update(timings)
     state["screen_timing"] = {"elapsed": perf_counter() - started, "stages": totals, "completed": completed}
-    if discovery is not None and "read_overlap" in discovery and not discovery.get("frozen"):
+    state["batches"][-1].update(completed=completed, interrupted=completed < len(selected))
+    if (
+        not stop.is_set()
+        and discovery is not None
+        and "read_overlap" in discovery
+        and not discovery.get("frozen")
+    ):
         refresh(discovery, pace)
+
+
+def prepare_catalog_preview(
+    included, retained, classifier, *, geo, catalog, atlas, report, previous=None, cancel=None, workers=6
+):
+    """Build the proposed study and sample rows from the retained GEO records."""
+    started = perf_counter()
+    timings = {}
+    records_by_study = {gse: retained[gse]["records"] for gse in included}
+    included_samples = {gsm for records in records_by_study.values() for gsm in records}
+    with measure_stage(timings, "catalog"):
+        saved, existing_samples = atlas.preview(included, included_samples)
+    already_saved = saved.intersection(included)
+    if already_saved:
+        raise ValueError(
+            f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again."
+        )
+
+    catalog_fields = [
+        field
+        for field in catalog.STUDY_FIELDS
+        if field != "comparisons" and field not in geo.RETIRED_STUDY_FIELDS
+    ]
+    study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
+
+    def annotate(gse):
+        study = dict(retained[gse]["study"])
+        sample_metadata = [
+            {
+                "gsm": gsm,
+                **{field: geo.field_values(record, keys) for field, keys in geo.EXPORT_FIELDS.items()},
+            }
+            for gsm, record in records_by_study[gse].items()
+        ]
+        study["contain_cell_lines"] = study["contain_cell_lines"] or any(
+            map(geo.sample_has_cell_line, sample_metadata)
+        )
+        annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
+        study.update(annotation)
+        return {**{field: study.get(field, "") for field in study_fields}, "conditions_by_gsm": by_gsm}
+
+    by_gse = {}
+    cancel = cancel or Event()
+    with measure_stage(timings, "annotation"):
+        for gse, study in workflow.completed_studies(included, annotate, cancel, workers):
+            by_gse[gse] = study
+            report(len(by_gse))
+    if len(by_gse) != len(included):
+        return None
+
+    merge_started = perf_counter()
+    fingerprints = {gse: runs.source_id(retained[gse]) for gse in included}
+    archive = dict((previous or {}).get("archived_reviews", {}))
+    if previous:
+        for gse, decision in previous.get("condition_decisions", {}).items():
+            archive[gse] = {
+                "decision": decision,
+                "annotation": previous["annotations"][gse],
+                "source": previous.get("fingerprints", {}).get(gse),
+            }
+    preview = {
+        "fingerprints": fingerprints,
+        "archived_reviews": archive,
+        "accessions": included,
+        "annotations": by_gse,
+        "existing_samples": existing_samples,
+        "timings": timings,
+    }
+    decisions = {}
+    for gse, saved_review in archive.items():
+        if (
+            gse in by_gse
+            and saved_review["annotation"] == by_gse[gse]
+            and saved_review["source"] == fingerprints[gse]
+        ):
+            decisions[gse] = saved_review["decision"]
+    preview.update(workflow.review_tables(preview, retained, decisions, geo, catalog.SAMPLE_FIELDS))
+    timings["tables"] = perf_counter() - merge_started
+    timings["elapsed"] = perf_counter() - started
+    return preview

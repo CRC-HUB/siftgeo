@@ -22,7 +22,7 @@ jobs:
       - run: uv sync --locked
       - run: uv pip check
       - run: uv run --locked ruff check .
-      - run: uv run --locked ruff format --check siftgeo tests/test_policy.py tests/test_run_records.py
+      - run: uv run --locked ruff format --check siftgeo app/jobs.py tests/test_policy.py tests/test_run_records.py tests/test_performance.py
       - run: uv export --locked --no-dev --no-hashes --no-emit-project --output-file requirements.txt --quiet
       - run: git diff --exit-code --ignore-space-at-eol -- requirements.txt
       - run: uv run --locked python -m pytest -q

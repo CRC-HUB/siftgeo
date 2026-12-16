@@ -3,16 +3,12 @@
 import csv
 import os
 import zipfile
-from contextlib import suppress
-from hashlib import sha256
 from http.client import HTTPException
 from io import StringIO
 import json
 from pathlib import Path
 import sys
-from tempfile import NamedTemporaryFile
-from threading import Event
-from time import perf_counter, time
+from time import time
 
 import pandas as pd
 import streamlit as st
@@ -28,11 +24,11 @@ import supabase_catalog  # noqa: E402
 import supp_file_checker  # noqa: E402
 import metadata_cache  # noqa: E402
 from siftgeo import workflow, runs, screening  # noqa: E402
-from siftgeo.screening import measure_stage, SCREENING_RESULT_VERSION, RAW_COUNT_RESULT_VERSION  # noqa: E402
 from siftgeo.workflow import effective_screening_row  # noqa: E402
 from siftgeo.clients import AtlasRepository  # noqa: E402
-from siftgeo.policy import CountEvidence, library_match  # noqa: E402
-from . import landing, how_it_works  # noqa: E402
+from siftgeo.cache import CacheRepository, COUNT_CACHE_MAX_AGE  # noqa: E402, F401
+from siftgeo.policy import library_match  # noqa: E402
+from . import landing, how_it_works, jobs  # noqa: E402
 from .search_progress import SearchProgress  # noqa: E402
 from .screening_results import (  # noqa: E402
     SELECTION_NAME, filter_outcome, outcome_chart, selected_outcome,
@@ -102,25 +98,24 @@ DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 RELEVANCE_WORKERS = 6
-COUNT_CACHE_MAX_AGE = 24 * 60 * 60
-COUNT_METADATA_FIELDS = ("supplementary_file", "data_processing", "library_strategy", "title", "description")
 
 
 def discovery_geo_records(gse, _pace):
     """Read only the Series and Sample attributes retained for this search session."""
-    series, records = geo.fetch_series_and_samples(gse, _pace)
-    return geo.retain_series_metadata(series), records
+    return workflow.read_geo_records(geo, gse, _pace)
 
 
 def study_library_match(records, filters):
     return library_match(records, filters, geo.field_values, geo.EXPORT_FIELDS, geo.MISSING_MATERIAL)
 
 
-def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), library_strategies=(), on_progress=None):
+def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), library_strategies=(),
+                        on_progress=None, on_candidates=None, defer_overlap=False, run_options=None, cancel=None):
     return workflow.discover(query, geo=geo, atlas=AtlasRepository(supabase_catalog),
         read_records=discovery_geo_records, populate=metadata_cache.populate, complete=completed_studies,
         limit=limit, library_sources=library_sources, library_strategies=library_strategies,
-        workers=RELEVANCE_WORKERS, on_progress=on_progress)
+        workers=RELEVANCE_WORKERS, on_progress=on_progress, on_candidates=on_candidates,
+        defer_overlap=defer_overlap, run_options=run_options, cancel=cancel)
 
 
 def read_overlap_counts(result, candidate_count):
@@ -129,6 +124,38 @@ def read_overlap_counts(result, candidate_count):
     overlapping = (len({pair['gse'] for pair in result['pairs'] if pair['scope'] == 'CRC Atlas'})
                    if result['cohort_available'] else None)
     return missing, overlapping
+
+
+def retrieval_controls(discovery):
+    pending = discovery.get("pending_stage")
+    status = discovery.get("overlap_status")
+    if pending:
+        st.warning("Discovery paused. Continue retrieval before screening. Completed records will be reused.")
+        label = "Continue discovery"
+    elif status == "pending":
+        st.info("Read overlap is pending. Screening can proceed. Check overlap before exporting accepted studies.")
+        label = "Check read overlap"
+    elif status in ("failed", "unavailable") or any(v.get("reason") for v in discovery.get("sra_lookup", {}).values()):
+        label = "Retry read overlap"
+    else:
+        return
+    if st.button(label, key="finish_retrieval"):
+        state = st.session_state.get(RELEVANCE_RESULT_KEY, {})
+        def finish(job=None):
+            if job:
+                job.update("Retrieving missing records" if pending else "Checking read overlap")
+            found = workflow.finish_retrieval(discovery, state, geo=geo, atlas=AtlasRepository(supabase_catalog),
+                read_records=discovery_geo_records, cache=metadata_cache, cancel=job.cancel if job else None)
+            return found, state
+        if st.session_state.get("search_background"):
+            jobs.start(finish)
+        try:
+            with st.spinner(label):
+                st.session_state[DISCOVERY_RESULT_KEY], _ = finish()
+            checkpoint(state)
+            st.rerun()
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+            st.error(f"Retrieval could not finish. {error}")
 
 
 def render_read_overlap(discovery):
@@ -147,7 +174,10 @@ def render_read_overlap(discovery):
         st.caption(f'Among {total:,} new studies. A study can count in both categories. '
                    'Overlap is based on available exact run hashes, not individual reads.')
         if overlapping is None:
-            st.info('CRC Atlas comparison is unavailable because the stored SRA metadata index could not be read.')
+            if discovery.get('overlap_status') == 'failed':
+                st.warning("The Atlas read failed. Retry to complete the comparison.")
+            else:
+                st.info("The Atlas SRA index is unavailable. Atlas overlap remains unknown.")
         else:
             st.caption(f"Atlas metadata coverage: {result['cohort_verified']:,}/{result['cohort_studies']:,} studies fully verified. "
                        'Zero detected matches does not guarantee that missing hashes do not overlap.')
@@ -181,60 +211,9 @@ def clear_relevance_state():
         st.session_state.pop(key, None)
 
 
-def count_metadata_fingerprint(gse, series, records, preview_model=None):
-    samples = {gsm: {field: record.get(field, []) for field in COUNT_METADATA_FIELDS}
-               for gsm, record in records.items()}
-    content = json.dumps((RAW_COUNT_RESULT_VERSION, gse, series, samples, preview_model,
-                          getattr(relevance, "COUNT_PREVIEW_INSTRUCTIONS", ""), getattr(relevance, "COUNT_PREVIEW_SCHEMA", {})), sort_keys=True)
-    return sha256(content.encode("utf-8")).hexdigest()
-
-
-def read_verified_count_cache(path, fingerprint):
-    try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        age = time() - saved["verified_at"]
-        counts = saved["counts"]
-        if (saved["fingerprint"] == fingerprint and 0 <= age < COUNT_CACHE_MAX_AGE
-                and counts["raw_counts"] == "Available" and counts["count_evidence"]
-                and all(isinstance(counts[field], str) for field in geo.COUNT_FIELDS)):
-            evidence = CountEvidence.model_validate(counts["count_verification"])
-            if evidence.status == "present" and evidence.gse == path.stem:
-                return evidence.as_row()
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return None
-
-
-def save_verified_count_cache(path, fingerprint, counts):
-    staged = None
-    with suppress(OSError):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-                staged = Path(stream.name)
-                json.dump({"fingerprint": fingerprint, "verified_at": time(), "counts": counts}, stream)
-            staged.replace(path)
-        finally:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
-
-
 def screen_raw_counts(gse, pace, *, series=None, records=None, review_preview=None):
-    cache_path = None
-    fingerprint = None
-    if series is not None and records is not None and geo.GSE.fullmatch(gse):
-        cache_path = supp_file_checker.COUNT_CACHE_DIR / f"{gse}.json"
-        model = getattr(getattr(review_preview, "__self__", None), "model", None)
-        fingerprint = count_metadata_fingerprint(gse, series, records, model if isinstance(model, str) else None)
-        cached = read_verified_count_cache(cache_path, fingerprint)
-        if cached is not None:
-            return cached
-
-    counts = screening.verify_counts(supp_file_checker, gse, pace, series=series, records=records,
-                                     review_preview=review_preview)
-    if cache_path is not None and counts['count_evidence']:
-        save_verified_count_cache(cache_path, fingerprint, counts)
-    return counts
+    return CacheRepository(supp_file_checker, relevance, clock=time).verify(
+        gse, pace, series=series, records=records, review_preview=review_preview)
 
 
 def completed_studies(items, process, stop):
@@ -255,6 +234,21 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
     if state.get("model") and state["model"] != classifier.model:
         st.error("The screening model changed. Restore the previous GEO_LLM_MODEL or start a new run.")
         return
+    def execute(report, cancel=None):
+        screening.screen(selected, classifier, state, geo=geo, relevance=relevance,
+                         discovery_geo_records=discovery_geo_records, screen_raw_counts=screen_raw_counts,
+                         library_strategies=library_strategies, library_sources=library_sources,
+                         discovery=discovery, completed_studies=completed_studies, report=report,
+                         refresh=metadata_cache.refresh_overlap, cancel=cancel)
+        return discovery, state
+
+    if discovery and st.session_state.get("search_background") is True:
+        def background(job):
+            def update(n, warning):
+                job.update(f"Screened {n:,} of {len(selected):,} studies", warning=warning)
+            return execute(update, job.cancel)
+        jobs.start(background)
+
     progress = st.progress(0, text="Checking study eligibility and count availability...")
     def report(completed, warning):
         st.session_state[RELEVANCE_RESULT_KEY] = state
@@ -262,11 +256,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
             st.warning(warning)
         progress.progress(completed / len(selected), text=f"Screened {completed:,} of {len(selected):,} selected studies")
     try:
-        screening.screen(selected, classifier, state, geo=geo, relevance=relevance,
-                         discovery_geo_records=discovery_geo_records, screen_raw_counts=screen_raw_counts,
-                         library_strategies=library_strategies, library_sources=library_sources,
-                         discovery=discovery, completed_studies=completed_studies, report=report,
-                         refresh=metadata_cache.refresh_overlap)
+        execute(report)
     finally:
         progress.empty()
         checkpoint(state)
@@ -329,19 +319,13 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         st.info("Discovery is available for this assay. The current count verifier supports expression profiling by high throughput sequencing only.")
         return
     # Incompatible results must not be reused under a different selection policy.
-    prompt_version = relevance.STRATEGY_PROMPT_VERSION if library_strategies else relevance.PROMPT_VERSION
-    prompt_version += relevance.RAW_COUNT_PROMPT_SUFFIX
+    policy = screening.policy_versions(relevance, library_strategies)
     state = st.session_state.get(RELEVANCE_RESULT_KEY)
-    if (state is None or state.get('prompt_version') != prompt_version
-            or state.get('library_strategies', ()) != library_strategies
-            or state.get('screening_result_version') != SCREENING_RESULT_VERSION
-            or state.get('raw_count_result_version') != RAW_COUNT_RESULT_VERSION):
+    if state is None or any(state.get(key) != value for key, value in policy.items()):
         if state and discovery.get("frozen"):
             st.error("This checkpoint uses a different screening policy. Review its offline results or refresh discovery.")
             return
-        state = {'prompt_version': prompt_version, 'library_strategies': library_strategies,
-                 'screening_result_version': SCREENING_RESULT_VERSION, 'raw_count_result_version': RAW_COUNT_RESULT_VERSION,
-                 'rows': {}, 'metadata': {}, 'manual_decisions': {}}
+        state = {**policy, 'rows': {}, 'metadata': {}, 'manual_decisions': {}}
         st.session_state[RELEVANCE_RESULT_KEY] = state
     rows = state['rows']
     with st.container(key="crc_relevance_panel"):
@@ -477,7 +461,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             render_uncertain_review(candidates, state, expanded=outcome == 'Needs review')
             accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
             if accepted:
-                st.download_button("Download accepted accessions (CSV)",
+                st.download_button("Download accepted accessions (CSV)", disabled=runs.overlap_pending(discovery),
                                    data="gse\n" + "\n".join(accepted) + "\n", file_name="geo_crc_relevant_candidates.csv",
                                    mime="text/csv", on_click="ignore")
             audit = StringIO(newline='')
@@ -500,58 +484,15 @@ def render_relevance_screen(discovery, *, library_strategies=()):
 
 
 def prepare_catalog_preview(included, retained, classifier, *, previous=None):
-    """Build the proposed study and sample rows from the retained GEO records."""
-    started = perf_counter()
-    timings = {}
-    records_by_study = {gse: retained[gse]['records'] for gse in included}
-    included_samples = {gsm for records in records_by_study.values() for gsm in records}
-    with measure_stage(timings, 'catalog'):
-        saved, existing_samples = AtlasRepository(supabase_catalog).preview(included, included_samples)
-    already_saved = saved.intersection(included)
-    if already_saved:
-        raise ValueError(f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again.")
-
-    catalog_fields = [field for field in supabase_catalog.STUDY_FIELDS if field != 'comparisons' and field not in geo.RETIRED_STUDY_FIELDS]
-    study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
-
-    def annotate(gse):
-        study = dict(retained[gse]['study'])
-        sample_metadata = [
-            {'gsm': gsm, **{field: geo.field_values(record, keys) for field, keys in geo.EXPORT_FIELDS.items()}}
-            for gsm, record in records_by_study[gse].items()
-        ]
-        study['contain_cell_lines'] = study['contain_cell_lines'] or any(map(geo.sample_has_cell_line, sample_metadata))
-        annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
-        study.update(annotation)
-        return {**{field: study.get(field, '') for field in study_fields}, 'conditions_by_gsm': by_gsm}
-
-    by_gse = {}
-    progress = st.progress(0, text="Preparing study annotations and sample rows…")
+    progress = st.progress(0, text="Preparing study annotations and sample rows...")
+    def report(n):
+        progress.progress(n / len(included), text=f"Annotated {n:,} of {len(included):,} studies")
     try:
-        with measure_stage(timings, 'annotation'):
-            for gse, study in completed_studies(included, annotate, Event()):
-                by_gse[gse] = study
-                completed = len(by_gse)
-                progress.progress(completed / len(included), text=f"Annotated {completed:,} of {len(included):,} studies")
+        return screening.prepare_catalog_preview(included, retained, classifier, previous=previous,
+            geo=geo, catalog=supabase_catalog, atlas=AtlasRepository(supabase_catalog), report=report,
+            workers=RELEVANCE_WORKERS)
     finally:
         progress.empty()
-
-    merge_started = perf_counter()
-    fingerprints = {gse: runs.source_id(retained[gse]) for gse in included}
-    archive = dict((previous or {}).get("archived_reviews", {}))
-    if previous:
-        for gse, decision in previous.get("condition_decisions", {}).items():
-            archive[gse] = {"decision": decision, "annotation": previous["annotations"][gse],
-                            "source": previous.get("fingerprints", {}).get(gse)}
-    preview = {'fingerprints': fingerprints, 'archived_reviews': archive, 'accessions': included, 'annotations': by_gse, 'existing_samples': existing_samples, 'timings': timings}
-    decisions = {}
-    for gse, saved_review in archive.items():
-        if gse in by_gse and saved_review["annotation"] == by_gse[gse] and saved_review["source"] == fingerprints[gse]:
-            decisions[gse] = saved_review["decision"]
-    preview.update(condition_review_tables(preview, retained, decisions))
-    timings['tables'] = perf_counter() - merge_started
-    timings['elapsed'] = perf_counter() - started
-    return preview
 
 
 def condition_review_tables(preview, retained, decisions):
@@ -619,6 +560,23 @@ def render_catalog_preview(candidates, state):
             classifier = None
             try:
                 classifier = geo.make_condition_classifier('llm')
+                if st.session_state.get("search_background") is True:
+                    discovery = st.session_state[DISCOVERY_RESULT_KEY]
+                    def background(job):
+                        try:
+                            prepared = screening.prepare_catalog_preview(
+                                included, state["metadata"], classifier, geo=geo, catalog=supabase_catalog,
+                                atlas=AtlasRepository(supabase_catalog), workers=RELEVANCE_WORKERS,
+                                previous=preview or state.get("previous_preview"), cancel=job.cancel,
+                                report=lambda n: job.update(f"Annotated {n:,} of {len(included):,} studies"))
+                            if prepared is not None:
+                                state["catalog_preview"] = prepared
+                                state.pop("changed_studies", None)
+                                state.pop("previous_preview", None)
+                        finally:
+                            screening.collect_provenance(state, classifier)
+                        return discovery, state
+                    jobs.start(background)
                 with st.spinner("Preparing review tables", show_time=True):
                     preview = prepare_catalog_preview(included, state['metadata'], classifier, previous=preview or state.get("previous_preview"))
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
@@ -836,6 +794,8 @@ def restore_workspace(path):
 
 
 def render_workspace():
+    if jobs.active(DISCOVERY_RESULT_KEY, RELEVANCE_RESULT_KEY):
+        return
     if (path := os.getenv("SIFTGEO_RESUME")) and not st.session_state.get("resume_loaded"):
         try:
             restore_workspace(path)
@@ -875,6 +835,8 @@ def render_search_form():
         st.stop()
 
     def reset_defaults():
+        st.session_state["search_background"] = False
+        st.session_state["search_defer_overlap"] = False
         for key, value in defaults.items():
             st.session_state[key] = list(value) if isinstance(value, list) else value
         st.session_state.pop(DISCOVERY_RESULT_KEY, None)
@@ -992,6 +954,11 @@ def render_search_form():
 
     if search_error is not None:
         st.warning(search_error)
+    with st.expander("Execution options"):
+        st.checkbox("Run in background", key="search_background",
+                    help="Monitor or cancel discovery, read checks, screening and annotation while they run.")
+        st.checkbox("Check read overlap later", key="search_defer_overlap",
+                    help="Skip SRA and the Atlas read index during discovery. Check them from the results.")
     with st.container(horizontal=True, vertical_alignment="center", key="sift_search_actions"):
         run_search = st.button("Run GEO search", key="run_search", type="primary",
                                icon=":material/search:", disabled=query is None)
@@ -1011,13 +978,28 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
         st.session_state.pop(DISCOVERY_ERROR_KEY, None)
         clear_relevance_state()
         try:
-            st.session_state[DISCOVERY_RESULT_KEY] = discover_candidates(
-                query, limit=limit, library_sources=library_sources, library_strategies=library_strategies,
-                on_progress=progress.update)
             draft, resolved = draft_configuration(st.session_state)
-            runs.begin(st.session_state[DISCOVERY_RESULT_KEY], config={**resolved, "limit": limit},
-                       original={**draft, "limit": limit},
-                       widgets={k:v for k,v in st.session_state.items() if k.startswith("search_")})
+            settings = dict(config={**resolved, "limit": limit}, original={**draft, "limit": limit},
+                            widgets={k:v for k,v in st.session_state.items() if k.startswith("search_")})
+            options = dict(limit=limit, library_sources=library_sources, library_strategies=library_strategies,
+                           run_options=settings, defer_overlap=st.session_state.get("search_defer_overlap", False))
+            if st.session_state.get("search_background"):
+                def background(job):
+                    def update(stage, **counts):
+                        job.update(f"{stage.capitalize()} - {counts['matched']:,} candidates, {counts['checked']:,} checked")
+                    def show(ids):
+                        job.update("Candidate list available", candidates=ids)
+                    return discover_candidates(query, **options, on_progress=update,
+                                               on_candidates=show, cancel=job.cancel), {}
+                jobs.start(background)
+            early = st.empty()
+            def show_candidates(ids):
+                early.dataframe({"gse": ids}, hide_index=True, width="stretch", height="auto")
+            try:
+                st.session_state[DISCOVERY_RESULT_KEY] = discover_candidates(
+                    query, **options, on_progress=progress.update, on_candidates=show_candidates)
+            finally:
+                early.empty()
             checkpoint({})
         except (OSError, HTTPException, ValueError, KeyError, TypeError, csv.Error) as error:
             progress.stop()
@@ -1039,8 +1021,10 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
                 st.text_input("Reviewer ID (optional)", key="reviewer")
                 st.caption("Keep the checkpoint private. It includes retained metadata, model responses and curator evidence.")
                 download = st.empty()
+            retrieval_controls(result)
             overlap_panel = st.container()
-            render_relevance_screen(result, library_strategies=library_strategies)
+            if not result.get("pending_stage"):
+                render_relevance_screen(result, library_strategies=library_strategies)
             with overlap_panel:
                 render_read_overlap(result)
             if (path := st.session_state.get("checkpoint_path")) and path.is_file():

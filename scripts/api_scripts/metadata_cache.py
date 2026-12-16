@@ -1,5 +1,6 @@
 """Build the search-session GEO/SRA cache before screening begins."""
 
+from concurrent.futures import CancelledError
 from http.client import HTTPException
 from threading import Event
 
@@ -8,38 +9,101 @@ import supabase_catalog
 from siftgeo.clients import SRAClient, AtlasRepository
 
 
-def populate(result, pace, report, fetch_records, completed_studies):
-    """Keep metadata for every candidate, including incomplete retrieval results."""
-    metadata = result['metadata']
-    pending = [gse for gse in result['candidates'] if gse not in metadata]
+def populate(result, pace, report, fetch_records, completed_studies, *, cancel=None, journal=None):
+    """Preserve GEO results independently of the optional read-overlap operation."""
+    cancel = cancel or Event()
+    metadata = result["metadata"]
+    pending = [gse for gse in result["candidates"] if gse not in metadata]
     if pending:
-        report('metadata')
+        report("metadata")
 
         def fetch(gse):
             try:
                 series, records = fetch_records(gse, pace)
-                return {'series': series, 'records': records}
+                return {"series": series, "records": records}
             except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
-                return {'records': {}, 'error': str(error)}
+                return {"records": {}, "error": str(error)}
 
-        for gse, record in completed_studies(pending, fetch, Event()):
+        for gse, record in completed_studies(pending, fetch, cancel):
             metadata[gse] = record
-    result['metadata'] = {gse: metadata[gse] for gse in result['candidates']}
-    report('sra')
-    refresh_overlap(result, pace)
-
-
-def refresh_overlap(discovery, pace):
-    """Reuse run lookups and the hosted catalog snapshot throughout this search."""
-    metadata = discovery['metadata']
-    sra = SRAClient(sra_overlap)
-    changed = sra.enrich(metadata, pace, discovery['sra_lookup'])
-    if not changed and 'read_overlap' in discovery and 'cohort_metadata' in discovery:
+            if journal:
+                journal.append("metadata", gse, record)
+    result["metadata"] = {g: metadata[g] for g in result["candidates"] if g in metadata}
+    result["overlap_status"] = "pending"
+    if cancel.is_set():
         return
-    if 'cohort_metadata' not in discovery:
-        try:
-            discovery['cohort_metadata'] = AtlasRepository(supabase_catalog).overlap()
-        except OSError:
-            discovery['read_overlap'] = sra.compare(metadata, None)
+    result.pop("pending_stage", None)
+    if not result.get("defer_overlap"):
+        report("sra")
+        refresh_overlap(result, pace, cancel=cancel, journal=journal)
+
+
+def refresh_overlap(discovery, pace, *, retry=False, cancel=None, journal=None):
+    """Use bounded SRA batches and retain only the comparison and Atlas revision in a run."""
+
+    def before_request():
+        if cancel and cancel.is_set():
+            raise CancelledError()
+        pace()
+
+    try:
+        return _compare(discovery, before_request, retry, cancel, journal)
+    except CancelledError:
+        if not cancel or not cancel.is_set():
+            raise
+        discovery["overlap_status"] = "pending"
+
+
+def _compare(discovery, pace, retry, cancel, journal):
+    metadata = discovery["metadata"]
+    lookup = discovery["sra_lookup"]
+    sra = SRAClient(sra_overlap)
+    if retry:
+        # Retry failed lookups, keeping known partial matches if the service is still down.
+        failed = {key: value for key, value in lookup.items() if value.get("reason")}
+        if failed:
+            updates = sra_overlap.lookup_runinfo(set(failed), pace)
+            for key, value in updates.items():
+                if not value["reason"] or not failed[key]["runs"]:
+                    lookup[key] = value
+            for study in metadata.values():
+                for record in study.get("records", {}).values():
+                    if sra_overlap.linked_accessions(record).intersection(failed):
+                        record.pop("sra", None)
+    changed = False
+    for group in sra_overlap.batches(list(metadata), 100):
+        if cancel and cancel.is_set():
+            discovery["overlap_status"] = "pending"
             return
-    discovery['read_overlap'] = sra.compare(metadata, discovery['cohort_metadata'])
+        batch = {g: metadata[g] for g in group}
+        if sra.enrich(batch, pace, lookup):
+            changed = True
+            if journal:
+                links = {
+                    link
+                    for entry in batch.values()
+                    for record in entry.get("records", {}).values()
+                    for link in sra_overlap.linked_accessions(record)
+                }
+                journal.append("sra", batch, {k: lookup[k] for k in links if k in lookup})
+    if (
+        not changed
+        and not retry
+        and discovery.get("overlap_status") in ("ready", "unavailable")
+        and "read_overlap" in discovery
+    ):
+        return
+    if cancel and cancel.is_set():
+        discovery["overlap_status"] = "pending"
+        return
+    discovery.pop("atlas_index_sha256", None)
+    try:
+        cohort = AtlasRepository(supabase_catalog).overlap()
+    except OSError:
+        cohort = None
+        discovery["overlap_status"] = "failed"
+    else:
+        discovery["overlap_status"] = "ready" if cohort is not None else "unavailable"
+        if isinstance(cohort, sra_overlap.AtlasIndex):
+            discovery["atlas_index_sha256"] = cohort.revision
+    discovery["read_overlap"] = sra.compare(metadata, cohort)

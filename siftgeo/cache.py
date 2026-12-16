@@ -1,0 +1,75 @@
+"""Versioned, positive-only cache shared by the web and CLI screening paths."""
+
+from contextlib import suppress
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import time
+
+from . import runs, screening
+from .policy import CountEvidence
+
+COUNT_CACHE_MAX_AGE = 24 * 60 * 60
+
+
+class CacheRepository:
+    def __init__(self, checker, relevance, *, clock=time):
+        self.checker = checker
+        self.relevance = relevance
+        self.clock = clock
+
+    def fingerprint(self, gse, series, records, model):
+        return runs.fingerprint(
+            [
+                screening.RAW_COUNT_RESULT_VERSION,
+                gse,
+                runs.source_id({"series": series, "records": records}),
+                model,
+                getattr(self.relevance, "COUNT_PREVIEW_INSTRUCTIONS", ""),
+                getattr(self.relevance, "COUNT_PREVIEW_SCHEMA", {}),
+            ]
+        )
+
+    def read(self, path, key):
+        try:
+            saved = json.loads(path.read_bytes())
+            age = self.clock() - saved["verified_at"]
+            if saved["fingerprint"] == key and 0 <= age < COUNT_CACHE_MAX_AGE:
+                counts = saved["counts"]
+                evidence = CountEvidence.model_validate(counts["count_verification"])
+                if evidence.status == "present" and evidence.gse == path.stem:
+                    row = evidence.as_row()
+                    if row["count_evidence"] and all(
+                        counts.get(k) == row[k] for k in self.checker.geo.COUNT_FIELDS
+                    ):
+                        return row
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None
+
+    def save(self, path, key, counts):
+        with suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = runs.encode({"fingerprint": key, "verified_at": self.clock(), "counts": counts})
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temp = Path(stream.name)
+            try:
+                temp.write_bytes(data)
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+
+    def verify(self, gse, pace, *, series=None, records=None, review_preview=None):
+        path = None
+        if series is not None and records is not None and self.checker.geo.GSE.fullmatch(gse):
+            path = self.checker.COUNT_CACHE_DIR / f"{gse}.json"
+            model = getattr(getattr(review_preview, "__self__", None), "model", None)
+            key = self.fingerprint(gse, series, records, model if isinstance(model, str) else None)
+            if cached := self.read(path, key):
+                return cached
+        result = screening.verify_counts(
+            self.checker, gse, pace, series=series, records=records, review_preview=review_preview
+        )
+        if path and result["raw_counts"] == "Available" and result["count_evidence"]:
+            self.save(path, key, result)
+        return result

@@ -138,6 +138,10 @@ def csv_bytes(rows, keys):
     return out.getvalue().encode("utf-8")
 
 
+def overlap_pending(search):
+    return bool(search.get("pending_stage")) or search.get("overlap_status") in ("pending", "failed")
+
+
 def results(search, state):
     """Derive scientific exports from the retained inputs, never from downloaded CSVs."""
     rows, counts, included = [], [], []
@@ -167,6 +171,11 @@ def results(search, state):
         status = "complete" if ready and not tables["unresolved"] else "review"
     elif ready and rows and not included:
         status = "complete"
+    if overlap_pending(search):
+        # Keep the private draft and audit trail. Release final tables after the comparison.
+        studies, samples = [], []
+        if status == "complete":
+            status = "partial"
     mappings = catalog.memberships(studies, samples, subset=True)
     overlap = search.get("read_overlap", {})
     summary = {
@@ -178,6 +187,17 @@ def results(search, state):
         "samples": len(samples),
         "memberships": len(mappings),
     }
+    if "overlap_status" in search:
+        summary["overlap_status"] = search["overlap_status"]
+    if search.get("pending_stage"):
+        summary["pending_stage"] = search["pending_stage"]
+    coverage = overlap.get("summaries", [])
+    if search.get("overlap_status") == "pending":
+        coverage = [
+            {"gse": g, "scope": scope, "status": "Pending"}
+            for g in search["candidates"]
+            for scope in ("New studies", "CRC Atlas")
+        ]
     return status, {
         "results/screening.csv": csv_bytes(rows, ["gse", "decision", "reason"]),
         "results/counts.csv": csv_bytes(counts, ["gse", "unit", "level", "status"]),
@@ -186,7 +206,7 @@ def results(search, state):
         "results/memberships.csv": csv_bytes(mappings, ["gse", "gsm", "condition", "queried"]),
         "results/conditions.csv": csv_bytes(reviews, ["GEO accession", "Status", "Reason"]),
         "results/overlap.csv": csv_bytes(overlap.get("pairs", []), ["gse", "matching_gse"]),
-        "results/coverage.csv": csv_bytes(overlap.get("summaries", []), ["gse", "scope", "status"]),
+        "results/coverage.csv": csv_bytes(coverage, ["gse", "scope", "status"]),
         "results/reconciliation.json": encode(summary),
     }
 
@@ -269,6 +289,7 @@ def save(discovery, state, root=None):
             for key, data in files.items():
                 archive.writestr(key, data)
         os.replace(tmp, target)
+        (folder / "progress.jsonl").unlink(missing_ok=True)
     finally:
         tmp.unlink(missing_ok=True)
     return target

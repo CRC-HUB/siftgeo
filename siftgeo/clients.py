@@ -1,5 +1,6 @@
 """Narrow adapters for external I/O. All callers can inject test transports."""
 
+from contextlib import contextmanager
 from functools import lru_cache
 from http.client import HTTPException
 from io import BytesIO
@@ -11,6 +12,8 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 import httpx
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
+
+from .execution import check_cancelled, model_slots, ncbi_pace, network_slots
 
 
 def transient(exc):
@@ -39,7 +42,12 @@ class GEOClient:
 
     def open(self, request, *, timeout):
         self.check(request.full_url)
-        return self.opener.open(request, timeout=timeout)
+        return self._stream(request, timeout)
+
+    @contextmanager
+    def _stream(self, request, timeout):
+        with network_slots, self.opener.open(request, timeout=timeout) as response:
+            yield response
 
 
 class EntrezClient:
@@ -52,15 +60,15 @@ class EntrezClient:
         self._bio_lock = Lock()
 
     def request(self, endpoint, params, read, *, before_request=None, post=False):
+        before_request = before_request or ncbi_pace
         if endpoint not in ("esearch", "efetch", "esummary"):
             raise ValueError("Unsupported Entrez endpoint")
         if os.getenv("SIFTGEO_ENTREZ_BACKEND", "httpx") == "biopython":
             # Bio.Entrez owns retries on this path. It also chooses POST for long queries.
             from Bio import Entrez
 
-            with self._bio_lock:
-                if before_request:
-                    before_request()
+            with self._bio_lock, network_slots:
+                before_request()
                 options = dict(params)
                 if email := os.getenv("NCBI_EMAIL"):
                     options["email"] = email
@@ -73,9 +81,9 @@ class EntrezClient:
         url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/{endpoint}.fcgi"
 
         def attempt():
-            if before_request:
+            with network_slots:
                 before_request()
-            response = self.client.post(url, data=params) if post else self.client.get(url, params=params)
+                response = self.client.post(url, data=params) if post else self.client.get(url, params=params)
             if not response.is_success:
                 raise HTTPError(url, response.status_code, response.reason_phrase, response.headers, None)
             return read(BytesIO(response.content))
@@ -117,7 +125,9 @@ class OpenAIClient:
                     timeout=180,
                 )
         try:
-            response = self._client.with_options(max_retries=max_attempts - 1).responses.create(**body)
+            with model_slots:
+                check_cancelled()
+                response = self._client.with_options(max_retries=max_attempts - 1).responses.create(**body)
             return response.model_dump(mode="json", exclude_none=True)
         except APIStatusError as error:
             raise OSError(f"OpenAI API returned HTTP {error.status_code}.") from None
@@ -137,7 +147,7 @@ class AtlasRepository:
         return self.catalog.saved_studies()
 
     def overlap(self):
-        return self.catalog.read_overlap_catalog()
+        return self.catalog.read_overlap_catalog(compact=True)
 
     def preview(self, included, samples):
         return self.catalog.preview_inputs(included, samples)

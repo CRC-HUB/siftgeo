@@ -172,6 +172,20 @@ def enrich_candidate_records(metadata, pace, lookup):
     return bool(linked)
 
 
+def sample_hits(gsm, status, runs):
+    """Keep known hits even when another run prevents full verification."""
+    runs = runs if isinstance(runs, list) else []
+    valid = bool(runs) and status == 'verified'
+    hits = []
+    for run in runs:
+        if (isinstance(run, dict) and (value := read_hash(run))
+                and RUN_ACCESSION.fullmatch(str(run.get('Run') or ''))):
+            hits.append((value, (gsm, run['Run'])))
+        else:
+            valid = False
+    return valid, hits
+
+
 def study_profiles(metadata):
     """Index distinct nonempty read hashes and their sample/run memberships."""
     profiles = {}
@@ -182,17 +196,9 @@ def study_profiles(metadata):
         verified_samples = 0
         for gsm, record in records.items():
             sra = record.get('sra', {})
-            runs = sra.get('runs', [])
-            sample_verified = bool(sra.get('status') == 'verified' and runs)
-            for run in runs:
-                if not isinstance(run, dict):
-                    sample_verified = False
-                    continue
-                value = read_hash(run)
-                if value and RUN_ACCESSION.fullmatch(str(run.get('Run') or '')):
-                    hashes[value].add((gsm, run['Run']))
-                else:
-                    sample_verified = False
+            sample_verified, hits = sample_hits(gsm, sra.get("status"), sra.get("runs"))
+            for value, member in hits:
+                hashes[value].add(member)
             verified = verified and sample_verified
             verified_samples += int(sample_verified)
         profiles[gse] = {'hashes': hashes, 'verified': bool(verified and hashes),
@@ -206,6 +212,38 @@ def inverted_hashes(profiles):
         for value in profile['hashes']:
             index[value].add(gse)
     return index
+
+
+class AtlasIndex:
+    """Shared, read-only index. No sample records, model data or connection details."""
+
+    def __init__(self, profiles, revision):
+        self.revision = revision
+        self.profiles = profiles
+        self.hashes = inverted_hashes(profiles)
+        self.verified = frozenset(gse for gse, profile in profiles.items() if profile["verified"])
+
+    @classmethod
+    def from_rows(cls, studies, samples, revision):
+        profiles = {row['gse']: {'hashes': defaultdict(set), 'samples': 0, 'verified_samples': 0}
+                    for row in studies}
+        for row in samples:
+            valid, hits = sample_hits(row["gsm"], row["status"], row["runs"])
+            for gse in set(row["gse_ids"]):
+                if gse in profiles:
+                    profile = profiles[gse]
+                    profile["samples"] += 1
+                    profile["verified_samples"] += int(valid)
+                    for value, member in hits:
+                        profile["hashes"][value].add(member)
+        for row in studies:
+            profile = profiles[row["gse"]]
+            try:
+                expected = int(row["sample_count"])
+            except (TypeError, ValueError):
+                expected = -1
+            profile["verified"] = 0 < expected == profile["samples"] == profile["verified_samples"]
+        return cls(profiles, revision)
 
 
 def overlap_pair(gse, other, left, right, scope):
@@ -231,13 +269,13 @@ def overlap_pair(gse, other, left, right, scope):
 def compare_candidates(metadata, cohort):
     """Flag exact nonempty hash matches and distinguish incomplete comparison coverage."""
     candidates = study_profiles(metadata)
-    atlas = study_profiles(cohort or {})
+    atlas = cohort if isinstance(cohort, AtlasIndex) else AtlasIndex(study_profiles(cohort or {}), None)
     candidate_index = inverted_hashes(candidates)
-    atlas_index = inverted_hashes(atlas)
     pairs = []
     summaries = []
-    for scope, others, index in [('New studies', candidates, candidate_index), ('CRC Atlas', atlas, atlas_index)]:
-        verified_others = {gse for gse, profile in others.items() if profile['verified']}
+    for scope, others, index in [('New studies', candidates, candidate_index), ('CRC Atlas', atlas.profiles, atlas.hashes)]:
+        verified_others = (atlas.verified if others is atlas.profiles else
+                           {gse for gse, profile in others.items() if profile['verified']})
         for gse, profile in candidates.items():
             matched = {other for value in profile['hashes'] for other in index.get(value, ()) if other != gse}
             matches = [overlap_pair(gse, other, profile, others[other], scope) for other in sorted(matched)]
@@ -258,5 +296,5 @@ def compare_candidates(metadata, cohort):
                               'known_hashes': len(profile['hashes']), 'coverage_verified': coverage,
                               'verified_samples': f"{profile['verified_samples']}/{profile['samples']}"})
     return {'summaries': summaries, 'pairs': pairs, 'cohort_available': cohort is not None,
-            'cohort_studies': len(atlas), 'cohort_verified': sum(p['verified'] for p in atlas.values()),
+            'cohort_studies': len(atlas.profiles), 'cohort_verified': len(atlas.verified),
             'candidate_verified': sum(p['verified'] for p in candidates.values())}

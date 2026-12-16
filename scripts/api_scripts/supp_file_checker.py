@@ -13,7 +13,6 @@ Use --include-normalized to also check for downloadable normalized expression.
 import argparse
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, getincrementaldecoder
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext
 import csv
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from pathlib import Path
 import re
 from struct import error as StructError
 import sys
+from threading import Event
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import Request
@@ -37,6 +37,7 @@ import zlib
 
 import fetch_geo_data as geo
 from siftgeo.matrix import inspect_matrix
+from siftgeo.workflow import completed_studies
 
 
 BULK_REVIEW_EXCLUSION = "Excluded from bulk RNA-seq count review"
@@ -1000,7 +1001,7 @@ def normalized_attachment(entry, pace, detail):
 
 def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need_normalized=False,
                          verify_rsem=True, review_preview=None, series_metadata=None, sample_records=None,
-                         infer_sample_counts=False):
+                         infer_sample_counts=False, inventory=True):
     series = series_metadata
     if series is None:
         try:
@@ -1220,7 +1221,8 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             continue
         if result.available is True:
             found[kind] = Check(True, f"{name}. {result.detail}{description}", entry["url"], columns=result.columns)
-            if needed <= found.keys():
+            if needed <= found.keys() or (not inventory and kind == "raw" and
+                                         valid_study_columns(result, sample_records)):
                 break
         elif result.available is False:
             reason = "documented as normalized or without raw counts. " if declared_nonraw else ""
@@ -1271,13 +1273,32 @@ def availability_fields(checks, *, binary_label=None):
     return False if absent else None, "", "", "not_available" if absent else "unverified", detail
 
 
+def valid_study_columns(check, records):
+    if records is None or not check.columns:
+        return True
+    ids = [c.strip().upper() for c in check.columns]
+    if not all(re.fullmatch(r"GSM[0-9]+", c) for c in ids):
+        return True  # Keep non-GSM labels explicitly unresolved, as in inventory mode.
+    return len(set(ids)) == len(ids) and (not records or not set(ids).isdisjoint(records))
+
+
 def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matrix=False,
                   verify_rsem=True, review_preview=None, series_metadata=None, sample_records=None,
-                  infer_sample_counts=False):
-    """Check file availability for one RNA-Seq candidate GSE, including unsaved studies."""
+                  infer_sample_counts=False, inventory=None):
+    """Screen for usable counts or inventory all requested count types.
+
+    Sample inference is used by the eligibility workflow. Standalone file checks
+    retain exhaustive reporting, as do requests for normalized files.
+    """
+    if inventory is None:
+        inventory = not infer_sample_counts
+    inventory = inventory or include_normalized
     series_options = {"include_normalized": True} if include_normalized else {}
     series = (CountChecks.shared(False, "Check skipped")
               if skip_series_matrix else submitter_counts(accession, pace, **series_options))
+    if series.raw.available is True and not valid_study_columns(series.raw, sample_records):
+        series = CountChecks(Check(None, "Duplicate or unrelated GSM columns", series.raw.url),
+                             series.rsem, series.normalized)
     raw = [("Series Matrix", "submitter_series_matrix", series.raw)]
     rsem = [("Series Matrix", "submitter_series_matrix", series.rsem)]
     normalized = [("Series Matrix", "submitter_series_matrix", series.normalized)]
@@ -1303,10 +1324,10 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
             proof = Check(None, f"NCBI count preview unavailable ({error})", link.url)
         raw[-1] = ("NCBI", "ncbi_generated", proof)
     need_raw = raw[-1][2].available is not True
-    need_rsem = series.rsem.available is not True
+    need_rsem = series.rsem.available is not True and (inventory or need_raw)
     need_normalized = include_normalized and normalized[-1][2].available is not True
     if need_raw or need_rsem or need_normalized:
-        supplement_options = {}
+        supplement_options = {} if inventory else {"inventory": False}
         if verify_rsem:
             supplement_options["verify_rsem"] = True
         if infer_sample_counts:
@@ -1333,8 +1354,7 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
                 if check.columns:
                     ids = [c.strip().upper() for c in check.columns]
                     unmapped = [c for c in check.columns if not re.fullmatch(r"GSM[0-9]+", c.strip(), re.I)]
-                    if not unmapped and (len(ids) != len(set(ids)) or
-                            (sample_records and set(ids).isdisjoint(sample_records))):
+                    if not valid_study_columns(check, sample_records):
                         group[i] = (label, source, Check(None, "Duplicate or unrelated GSM columns", check.url))
                         continue
                     coverage = {"expected_samples":len(sample_records), "observed_samples":len(ids),
@@ -1351,6 +1371,9 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
         *availability_fields(raw, binary_label="raw counts"),
         *availability_fields(rsem, binary_label="RSEM expected counts"),
     )))
+    if not inventory and result["has_rna_seq_counts"] is True and result["has_rsem_expected_counts"] is not True:
+        result.update(has_rsem_expected_counts=None, rsem_status="skipped",
+                      rsem_detail="Additional RSEM sources were not inventoried after raw count verification.")
     if sample_records is not None:
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
     if coverage and sample_records is not None:
@@ -1390,7 +1413,7 @@ def check_accessions(accessions, pace, workers, *, exclusions, include_normalize
             values += status_fields
         yield dict(zip(fields, values))
 
-    accessions = [gse for gse in accessions if gse not in exclusions]
+    accessions = (gse for gse in accessions if gse not in exclusions)
     options = {"include_normalized": True} if include_normalized else {}
     if skip_series_matrix:
         options["skip_series_matrix"] = True
@@ -1398,10 +1421,11 @@ def check_accessions(accessions, pace, workers, *, exclusions, include_normalize
         for gse in accessions:
             yield check_rna_seq(gse, pace, **options)
         return
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        checks = [executor.submit(check_rna_seq, gse, pace, **options) for gse in accessions]
-        for future in as_completed(checks):
-            yield future.result()
+    def verify(gse):
+        return check_rna_seq(gse, pace, **options)
+
+    for _, result in completed_studies(accessions, verify, Event(), workers):
+        yield result
 
 
 def bulk_review_exclusions(accessions, catalog_path):

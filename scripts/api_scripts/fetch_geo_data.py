@@ -119,6 +119,7 @@ import zlib
 APP_ROOT = Path(__file__).resolve().parents[2]
 if str(APP_ROOT) not in sys.path:  # Direct invocation of the legacy script
     sys.path.insert(0, str(APP_ROOT))
+from siftgeo.execution import metadata_reads, ncbi_pace  # noqa: E402
 from siftgeo.clients import GEOClient, entrez_client  # noqa: E402
 from siftgeo.policy import CountEvidence, SearchSpec, classify_candidate, library_match, library_value  # noqa: E402
 GEO_URL = 'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi'
@@ -885,6 +886,11 @@ def read_family_metadata(gse, pace):
 
 
 def fetch_series_and_samples(gse, pace):
+    """Coalesce simultaneous public GEO reads, keeping SRA enrichment private to each caller."""
+    return metadata_reads.read(gse, lambda: _read_series_and_samples(gse, pace))
+
+
+def _read_series_and_samples(gse, pace):
     """Prefer a small GEO family archive, falling back to the brief records."""
     if not GSE.fullmatch(gse):
         raise ValueError(f'Invalid GSE accession: {gse!r}')
@@ -1456,16 +1462,8 @@ def backfill_seq_types(args, pace):
 
 
 def sample_request_pacer():
-    lock = Lock()
-    next_request = 0.0
-
-    def pace():
-        nonlocal next_request
-        with lock:
-            time.sleep(max(0, next_request - time.monotonic()))
-            next_request = time.monotonic() + 0.4
-
-    return pace
+    """Share one NCBI start-rate budget across all searches in this process."""
+    return ncbi_pace
 
 
 def cache_study_samples(db, studies, pace, *, limit=None, require_relations=False):
@@ -1855,7 +1853,6 @@ def search_accessions(query):
     SEARCH_TOTAL.set(total)
     print(f'GEO search matched {total} series before excluding saved accessions.', flush=True)
     for start in range(0, total, 200):
-        time.sleep(0.4)
         result = entrez_json(
             'esummary', query_key=search['querykey'], WebEnv=search['webenv'],
             retstart=start, retmax=200,

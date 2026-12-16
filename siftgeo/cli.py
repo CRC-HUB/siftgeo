@@ -1,6 +1,5 @@
 """Portable run commands. The replay and matrix paths do not import Streamlit."""
 
-import argparse
 import csv
 from functools import partial
 import json
@@ -12,9 +11,14 @@ import sys
 import zipfile
 import zlib
 
+import typer
+import yaml
+
 from . import runs, screening, workflow
+from .cache import CacheRepository
 from .clients import AtlasRepository
 from .matrix import verify_file
+from .progress import recover
 
 
 def adapters():
@@ -28,29 +32,35 @@ def adapters():
     return geo, metadata_cache, AtlasRepository(supabase_catalog)
 
 
-def discover(config, *, original=None, output=None, exclude=None, parent=None, previous=None, widgets=None):
+def discover(
+    config,
+    *,
+    original=None,
+    output=None,
+    exclude=None,
+    parent=None,
+    previous=None,
+    widgets=None,
+    defer_overlap=False,
+):
     geo, cache, atlas = adapters()
     if output and Path(output).exists():
         raise ValueError(f"{output} already exists. Choose a new discovery CSV.")
-
-    def read(gse, pace):
-        series, records = geo.fetch_series_and_samples(gse, pace)
-        return geo.retain_series_metadata(series), records
 
     found = workflow.discover(
         geo.build_search_query(config),
         geo=geo,
         atlas=atlas,
-        read_records=read,
+        read_records=partial(workflow.read_geo_records, geo),
         populate=cache.populate,
         complete=workflow.completed_studies,
         limit=config["limit"],
         library_sources=tuple(sorted(config["library_source"])),
         library_strategies=tuple(sorted(config["library_strategy"])),
         excluded_ids=exclude,
+        defer_overlap=defer_overlap,
+        run_options=dict(config=config, original=original or config, parent=parent, widgets=widgets),
     )
-    found["exclusion_source"] = "atlas" if exclude is None else "provided"
-    runs.begin(found, config=config, original=original or config, parent=parent, widgets=widgets)
     if previous is not None:
         old, new = set(previous["candidates"]), set(found["candidates"])
         changes = {
@@ -59,7 +69,7 @@ def discover(config, *, original=None, output=None, exclude=None, parent=None, p
             "metadata_changed": sorted(
                 g
                 for g in old & new
-                if runs.source_id(previous["metadata"][g]) != runs.source_id(found["metadata"][g])
+                if runs.source_id(previous["metadata"].get(g, {})) != runs.source_id(found["metadata"][g])
             ),
             "order_changed": previous["candidates"] != found["candidates"],
             "saved_added": sorted(set(found["saved"]) - set(previous["saved"])),
@@ -78,6 +88,8 @@ def discover(config, *, original=None, output=None, exclude=None, parent=None, p
 
 def screen(path, limit, retry=False):
     discovery, state = runs.replay(path)
+    if discovery.get("pending_stage"):
+        raise ValueError("Continue the interrupted discovery before screening.")
     if not screening.supports_screening(discovery):
         raise ValueError("This assay supports discovery only. RNA-Seq count verification is unavailable.")
     geo, cache, _ = adapters()
@@ -94,15 +106,7 @@ def screen(path, limit, retry=False):
     )
     discovery["frozen"] = True
     strategies = discovery["library_strategies"]
-    version = (
-        relevance.STRATEGY_PROMPT_VERSION if strategies else relevance.PROMPT_VERSION
-    ) + relevance.RAW_COUNT_PROMPT_SUFFIX
-    for key, value in {
-        "screening_result_version": screening.SCREENING_RESULT_VERSION,
-        "raw_count_result_version": screening.RAW_COUNT_RESULT_VERSION,
-        "library_strategies": strategies,
-        "prompt_version": version,
-    }.items():
+    for key, value in screening.policy_versions(relevance, strategies).items():
         if state.setdefault(key, value) != value:
             raise ValueError("Incompatible screening versions. Refresh discovery first.")
     rows = state.setdefault("rows", {})
@@ -128,76 +132,127 @@ def screen(path, limit, retry=False):
         library_strategies=strategies,
         library_sources=discovery["library_sources"],
         completed_studies=workflow.completed_studies,
-        screen_raw_counts=partial(screening.verify_counts, supp_file_checker),
+        screen_raw_counts=CacheRepository(supp_file_checker, relevance).verify,
         report=lambda n, w: print(w or f"Screened {n}/{len(selected)}"),
         refresh=cache.refresh_overlap,
     )
     return runs.save(discovery, state)
 
 
+app = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    no_args_is_help=True,
+    help="Discover GEO studies, screen candidates and replay private checkpoints.",
+)
+
+
+@app.command("discover")
+def discover_command(config: Path, output: Path | None = None, defer_overlap: bool = False):
+    """Discover candidates from a YAML file and save a private checkpoint."""
+    geo, _, _ = adapters()
+    raw = yaml.safe_load(config.read_text(encoding="utf-8-sig"))
+    resolved = geo.validate_search_config(raw, config)
+    resolved["mode"] = "discovery"
+    print(discover(resolved, original=raw, output=output, defer_overlap=defer_overlap))
+
+
+@app.command("screen")
+def screen_command(archive: Path, limit: int = typer.Option(..., min=1), retry: bool = False):
+    """Screen pending candidates using live count evidence and OpenAI. Retry only unverified studies."""
+    print(screen(archive, limit, retry))
+
+
+@app.command()
+def replay(archive: Path, output: Path | None = None):
+    """Verify and regenerate scientific tables offline."""
+    result, _ = runs.replay(archive, output)
+    print(f"Verified {result['run']['run_id']} and regenerated scientific tables offline.")
+
+
+@app.command()
+def resume(archive: Path):
+    """Open a trusted run in a private local Streamlit session."""
+    runs.replay(archive)
+    code = subprocess.call(
+        [
+            sys.executable,
+            "-m",
+            "streamlit",
+            "run",
+            str(runs.ROOT / "app.py"),
+            "--server.address=127.0.0.1",
+            "--server.headless=true",
+        ],
+        cwd=runs.ROOT,
+        env={**os.environ, "SIFTGEO_RESUME": str(archive.resolve())},
+    )
+    raise typer.Exit(code)
+
+
+@app.command()
+def refresh(archive: Path):
+    """Repeat discovery against current sources in a new run."""
+    result, _ = runs.replay(archive)
+    run = result["run"]
+    excluded = result["saved"] if result.get("exclusion_source") == "provided" else None
+    print(
+        discover(
+            run["config"],
+            original=run["original"],
+            parent=run["run_id"],
+            previous=result,
+            widgets=run["widgets"],
+            exclude=excluded,
+            defer_overlap=result.get("defer_overlap", False),
+        )
+    )
+
+
+@app.command("recover")
+def recover_command(journal: Path):
+    """Convert an interrupted progress.jsonl into a new offline checkpoint."""
+    print(recover(journal))
+
+
+@app.command("continue")
+def continue_command(archive: Path):
+    """Continue interrupted discovery or perform a pending or failed overlap check."""
+    search, state = runs.replay(archive)
+    geo, cache, atlas = adapters()
+    old = search["run"]
+    if search.get("pending_stage") != "selection":
+        runs.begin(
+            search,
+            config=old["config"],
+            original=old["original"],
+            widgets=old["widgets"],
+            parent=old["run_id"],
+        )
+
+    found = workflow.finish_retrieval(
+        search, state, geo=geo, atlas=atlas, cache=cache, read_records=partial(workflow.read_geo_records, geo)
+    )
+    print(runs.save(found, state))
+
+
+@app.command("verify-matrix")
+def verify_matrix(
+    gse: str, matrix: Path, roster: Path = typer.Option(..., help="Study CSV with a gsm column")
+):
+    """Validate a complete gzipped NCBI count matrix."""
+    with roster.open(encoding="utf-8-sig", newline="") as stream:
+        ids = [row["gsm"] for row in csv.DictReader(stream)]
+    if not ids or any(not re.fullmatch(r"GSM[0-9]+", g) for g in ids) or len(ids) != len(set(ids)):
+        raise ValueError("Provide a nonempty, unique GSM roster")
+    print(verify_file(matrix, gse, ids).model_dump_json(indent=2))
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python -m siftgeo")
-    commands = parser.add_subparsers(dest="action", required=True)
-    for name, help_text in [
-        ("replay", "Verify and regenerate scientific tables offline"),
-        ("resume", "Open a trusted run in a private local Streamlit session"),
-        ("refresh", "Repeat discovery against current sources in a new run"),
-        ("screen", "Screen pending candidates using OpenAI and live count evidence"),
-    ]:
-        sub = commands.add_parser(name, help=help_text)
-        sub.add_argument("archive", type=Path)
-        if name == "replay":
-            sub.add_argument("--output", type=Path)
-        if name == "screen":
-            sub.add_argument("--limit", type=int, required=True)
-            sub.add_argument("--retry", action="store_true", help="Only retry unverified decisions")
-    matrix = commands.add_parser("verify-matrix", help="Validate a complete gzipped NCBI count matrix")
-    matrix.add_argument("gse")
-    matrix.add_argument("matrix", type=Path)
-    matrix.add_argument("--roster", type=Path, required=True, help="Study-specific CSV with a gsm column")
-    args = parser.parse_args(argv)
     try:
-        if args.action == "verify-matrix":
-            with args.roster.open(encoding="utf-8-sig", newline="") as stream:
-                ids = [row["gsm"] for row in csv.DictReader(stream)]
-            if not ids or any(not re.fullmatch(r"GSM[0-9]+", g) for g in ids) or len(ids) != len(set(ids)):
-                raise ValueError("Provide a nonempty, unique GSM roster")
-            print(verify_file(args.matrix, args.gse, ids).model_dump_json(indent=2))
-        elif args.action == "screen":
-            if args.limit < 1:
-                parser.error("--limit must be positive")
-            print(screen(args.archive, args.limit, args.retry))
-        else:
-            result, _ = runs.replay(args.archive, getattr(args, "output", None))
-            run = result["run"]
-            if args.action == "resume":
-                return subprocess.call(
-                    [
-                        sys.executable,
-                        "-m",
-                        "streamlit",
-                        "run",
-                        str(runs.ROOT / "app.py"),
-                        "--server.address=127.0.0.1",
-                        "--server.headless=true",
-                    ],
-                    cwd=runs.ROOT,
-                    env={**os.environ, "SIFTGEO_RESUME": str(args.archive.resolve())},
-                )
-            if args.action == "refresh":
-                excluded = result["saved"] if result.get("exclusion_source") == "provided" else None
-                print(
-                    discover(
-                        run["config"],
-                        original=run["original"],
-                        parent=run["run_id"],
-                        previous=result,
-                        widgets=run["widgets"],
-                        exclude=excluded,
-                    )
-                )
-            else:
-                print(f"Verified {run['run_id']} and regenerated scientific tables offline.")
+        app(args=argv, prog_name="python -m siftgeo")
+    except SystemExit as exc:
+        return exc.code
     except (
         ValueError,
         KeyError,
@@ -207,6 +262,7 @@ def main(argv=None):
         zipfile.BadZipFile,
         csv.Error,
         zlib.error,
+        yaml.YAMLError,
     ) as error:
-        parser.error(str(error))
-    return 0
+        print(f"Error: {error}", file=sys.stderr)
+        return 2

@@ -9,10 +9,12 @@ from .policy import CountEvidence
 
 
 def inspect_matrix(stream, expected=None, *, preview_rows=None):
+    inspected = hashlib.sha256()
     with gzip.GzipFile(fileobj=stream) as data:
 
         def line():
             raw = data.readline(4 * 1024 * 1024 + 1)
+            inspected.update(raw)
             if len(raw) > 4 * 1024 * 1024:
                 raise ValueError("Oversized NCBI count row")
             if raw and not raw.rstrip(b"\r\n"):
@@ -45,6 +47,8 @@ def inspect_matrix(stream, expected=None, *, preview_rows=None):
         if not seen:
             raise ValueError("The count matrix is empty")
     result = {"observed_samples": len(samples)}
+    if preview_rows is not None:
+        result["preview_sha256"] = inspected.hexdigest()
     if expected is not None:
         result.update(
             expected_samples=len(expected),

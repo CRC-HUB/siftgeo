@@ -55,6 +55,7 @@ class CountEvidence(BaseModel):
     parser_version: Literal[1] = 1
     checked_at: str | None = None
     unresolved_columns: list[str] = Field(default_factory=list)
+    preview_sha256: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     sha256: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
