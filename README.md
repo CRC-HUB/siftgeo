@@ -4,29 +4,23 @@ SiftGeo helps colorectal cancer researchers find studies in the [Gene Expression
 
 [SiftGeo on Streamlit](https://siftgeo.streamlit.app/) (private app) · [How it works](https://siftgeo.streamlit.app/how-it-works)
 
-## A promising match
+## Ten studies, three matches
 
-A research team is looking for studies that used bulk RNA sequencing for every sample. SiftGeo finds ten candidates that aren’t yet in CRC Atlas. One rectal cancer study looks promising. Its GEO record lists RNA-Seq, and NCBI provides read counts.
+In a pilot search for human colorectal cancer studies, SiftGeo found ten candidates that weren’t yet in CRC Atlas. Every sample listed **RNA-Seq** as its library strategy. How many studies would pass screening for bulk RNA-seq?
 
-*The screenshots illustrate ten [fictional studies](siftgeo/fixtures/eligibility-v1.yaml).*
+The search below shows **Transcriptomic** as the library source and **RNA-Seq** as the exact strategy under **Transcriptomics**.
 
-![SiftGeo search for colorectal, colon and rectal cancer in humans, limited to ten new studies.](docs/images/search.jpg)
+![SiftGeo search for ten human studies with Transcriptomic as the library source, Transcriptomics as the major category and RNA-Seq as the exact GEO library strategy.](docs/images/search.jpg)
 
-## What the RNA-Seq label missed
+SiftGeo checked the available count files and the study descriptions. **3 studies were included, 7 were excluded, and 0 needed review.**
 
-The study design reveals that GSE900000006 used **both bulk and single-cell RNA sequencing**. SiftGeo excludes the study and shows where the authors describe each method.
+![Pilot screening results for all ten studies. The chart shows 3 accepted, 7 excluded and 0 needing review.](docs/images/outcomes.jpg)
 
-![The study design for GSE900000006 mentions both bulk RNA sequencing and single-cell RNA sequencing.](docs/images/evidence.jpg)
+## What the RNA-Seq label can miss
 
-## Why two studies remain undecided
+A separate [fictional example](siftgeo/fixtures/eligibility-v1.yaml) shows why the study design matters. GSE900000006 lists RNA-Seq and has read counts, but the authors describe **both bulk and single-cell RNA sequencing**. SiftGeo highlights the evidence behind the exclusion.
 
-Of the ten fictional studies, SiftGeo accepts four and excludes four. The other two appear under **Needs review**. Neither advances to the shortlist.
-
-![Screening outcomes for ten fictional studies. Four accepted, four excluded and two awaiting review.](docs/images/outcomes.jpg)
-
-One study describes its method only as “expression profiling.” That leaves the team unsure whether every sample underwent bulk RNA sequencing.
-
-The other reports normalized expression values (TPM). In this example, the file check leaves open whether a separate count file exists. When SiftGeo confirms that only normalized values are available, it excludes the study.
+![The study design for fictional study GSE900000006 mentions both bulk RNA sequencing and single-cell RNA sequencing.](docs/images/evidence.jpg)
 
 *Searching GEO does not use OpenAI. Screening and preparing review tables can incur API charges.*
 
