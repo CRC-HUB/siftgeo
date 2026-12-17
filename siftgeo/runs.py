@@ -246,7 +246,7 @@ def snapshot(discovery, state):
             retained[key] = {
                 k: v
                 for k, v in preview.items()
-                if k not in ("timings", "samples", "studies", "unresolved", "condition_reviews")
+                if k not in ("samples", "studies", "unresolved", "condition_reviews")
             }
     history = state.get("history", [])
 

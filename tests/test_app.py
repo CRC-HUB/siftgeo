@@ -1296,7 +1296,9 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(public_metadata['GSE10'][0]['title'], 'Public GEO title')
             study_rows = test.dataframe[-2].value
             self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
-            self.assertEqual(study_rows['conditions'].map(json.loads).tolist(), [['Tumor'], ['Tumor', 'Normal']])
+            self.assertEqual(study_rows['conditions'].tolist(), ['Tumor', 'Tumor · Normal'])
+            draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
+            self.assertEqual([json.loads(r['conditions']) for r in draft['studies']], [['Tumor'], ['Tumor', 'Normal']])
             self.assertNotIn('sample_condition', study_rows.columns)
             self.assertNotIn('comparisons', study_rows.columns)
             self.assertEqual(study_rows['treatment_type'].tolist(), ['none_reported', 'none_reported'])

@@ -28,7 +28,7 @@ from siftgeo.workflow import effective_screening_row  # noqa: E402
 from siftgeo.clients import AtlasRepository  # noqa: E402
 from siftgeo.cache import CacheRepository, COUNT_CACHE_MAX_AGE  # noqa: E402, F401
 from siftgeo.policy import library_match  # noqa: E402
-from . import landing, how_it_works, jobs  # noqa: E402
+from . import landing, how_it_works, jobs, review  # noqa: E402
 from .search_progress import SearchProgress  # noqa: E402
 from .screening_results import (  # noqa: E402
     SELECTION_NAME, filter_outcome, outcome_chart, selected_outcome,
@@ -598,9 +598,8 @@ def render_catalog_preview(candidates, state):
 
     with st.container(key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
-        st.caption("The draft includes eligible studies with identifiable sample conditions. "
-                   "Each uncached annotation uses a billable OpenAI request and may use one additional "
-                   "request to repair missing or invalid citations.")
+        st.caption("SiftGeo reuses validated annotations when the inputs and model settings match. "
+                   "Each uncached study uses a billable OpenAI request and may need one more to repair citations.")
         preview = state.get('catalog_preview')
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             classifier = None
@@ -645,6 +644,8 @@ def render_catalog_preview(candidates, state):
                 with st.expander("Review preparation time breakdown"):
                     st.caption(f"Catalog lookup {timing['catalog']:.1f} s · Annotation {timing['annotation']:.1f} s · "
                                f"Table assembly {timing['tables']:.1f} s")
+                    if details := timing.get("studies"):
+                        review.render_timing(details)
             if errors := preview.get('annotation_errors'):
                 st.warning("Some annotations failed. These studies remain eligible but are missing from the draft. "
                            "Preparing the tables again retries failed studies and reuses validated cached annotations.")
@@ -664,18 +665,8 @@ def render_catalog_preview(candidates, state):
                 st.info("No validated study rows are ready for review.")
                 return
             st.caption("Review the proposed study and sample rows below.")
-            studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
-            with studies_tab:
-                hidden = geo.RETIRED_STUDY_FIELDS.union({'count_status', 'count_terms'})
-                study_rows = [
-                    {field: value for field, value in row.items() if field not in hidden}
-                    for row in preview['studies']
-                ]
-                st.dataframe(study_rows, hide_index=True, width="stretch")
-            with samples_tab:
-                st.dataframe(preview['samples'], hide_index=True, width="stretch",
-                             column_order=['gsm', 'condition', *(field for field in preview['samples'][0]
-                                                               if field not in ('gsm', 'condition'))])
+            hidden = geo.RETIRED_STUDY_FIELDS.union({'count_status', 'count_terms'})
+            review.render_tables(preview, hidden)
         elif preview:
             st.info("Prepare the tables again to see the current study annotations.")
 

@@ -84,6 +84,34 @@ class RunContracts(unittest.TestCase):
         runs.begin(self.discovery)
         return runs.save(self.discovery, state)
 
+    def test_annotation_timings_distinguish_cache_and_repairs_in_the_current_batch(self):
+        self.classifier.provenance = [{"gse": "GSE2", "cache": False}]
+        annotate = self.classifier.classify_with_samples.side_effect
+
+        def record(study, samples):
+            if study["gse"] == "GSE2":
+                self.classifier.provenance.append({"cache": True, "input": {"gse": "GSE2"}})
+            else:
+                self.classifier.provenance.extend(
+                    {"gse": "GSE3", "attempt": i, "cache": False} for i in (1, 2)
+                )
+            return annotate(study, samples)
+
+        self.classifier.classify_with_samples.side_effect = record
+        draft = app.prepare_catalog_preview(("GSE2", "GSE3"), self.metadata, self.classifier)
+        details = draft["timings"]["studies"]
+        self.assertEqual(
+            [(d["gse"], d["cached"], d["requests"]) for d in details], [("GSE2", True, 0), ("GSE3", False, 2)]
+        )
+        self.assertTrue(all(0 <= d["elapsed"] <= draft["timings"]["annotation"] for d in details))
+        state = {
+            "rows": {g: dict(gse=g, decision="exclude" if g == "GSE1" else "include") for g in self.records},
+            "metadata": self.metadata,
+            "catalog_preview": draft,
+        }
+        _, restored = runs.replay(runs.save(self.discovery, state))
+        self.assertEqual(restored["catalog_preview"]["timings"], draft["timings"])
+
     def test_offline_comparison_reports_study_drift_separately_from_sample_assignments(self):
         baseline = self._annotation_archive()
         repeat = self._annotation_archive()

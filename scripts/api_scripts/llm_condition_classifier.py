@@ -675,7 +675,7 @@ class OpenAIConditionClassifier:
                 'store': False, 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_study_annotations', 'strict': True,
                                     'schema': RESULT_SCHEMA}}}
-        entry = {'attempt': 1}
+        entry = {'attempt': 1, 'gse': payload['gse']}
         response = self.traced_request(body, entry=entry)
         raw = self._decode_response(response, payload['gse'])
         correction = {}
@@ -717,7 +717,7 @@ class OpenAIConditionClassifier:
                   'instructions': CORRECTION_INSTRUCTIONS + str(failure) + input_hint,
                   'text': {'format': {'type': 'json_schema', 'name': 'geo_citation_repair',
                                       'strict': True, 'schema': schema}}}
-        entry = {'attempt': 2, 'repair_paths': [item['path'] for item in requests.values()]}
+        entry = {'attempt': 2, 'gse': gse, 'repair_paths': [item['path'] for item in requests.values()]}
         response = self.traced_request(repair, entry=entry)
         try:
             patch = self._decode_response(response, gse)

@@ -52,6 +52,10 @@ Resolved studies have `condition_status=resolved`, a JSON list in `conditions`, 
 
 In the Samples table and paired CSV export, `condition` contains the sample's label from its study's `conditions` list. A sample shared by multiple studies stores its known labels in the same column as a JSON object keyed by GSE accession. GEO's original `source_name` remains available alongside it.
 
+The review screen displays short condition names. For conditions with several named factors, the breakdown lists each observed combination and its sample count. The multiplication sign appears only when all combinations are present. The legend retains dose, duration and fraction definitions. Different doses or times for the same treatment keep their distinguishing text. **Show full condition labels** restores the complete values in both tabs without calling the model. The saved run and catalog CSVs always retain the complete labels.
+
+**Review preparation time breakdown** separates the catalog lookup, annotation and assembly. Each study shows its elapsed time, whether it used a cached result, and the number of model calls including citation repairs. Studies can run concurrently, so their elapsed times overlap. New checkpoints retain these timings for later review.
+
 ### Comparing annotation runs
 
 `python -m siftgeo compare-annotations first/run.zip second/run.zip third/run.zip --output comparison.json` verifies the local archives and rebuilds their exports offline. It requires distinct run IDs, the same eligible studies and matching GEO records. The first run is the reference. The report compares the catalog snapshot, vocabulary hashes, review decisions, changed study fields and sample labels. It distinguishes a renamed group from a change in membership and compares the SHA-256 hashes of all four review tables. Keep this report with the private run files.

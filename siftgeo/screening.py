@@ -290,6 +290,7 @@ def prepare_catalog_preview(
     study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
 
     def annotate(gse):
+        start = perf_counter()
         study = dict(retained[gse]["study"])
         sample_metadata = [
             {
@@ -306,16 +307,21 @@ def prepare_catalog_preview(
         try:
             annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
         except (ValueError, OSError) as exc:
-            return None, str(exc).removeprefix(f"{gse}: ") or type(exc).__name__
+            error = str(exc).removeprefix(f"{gse}: ") or type(exc).__name__
+            return None, error, perf_counter() - start
         study.update(annotation)
         row = {field: study.get(field, "") for field in study_fields}
-        return {**row, "conditions_by_gsm": by_gsm}, None
+        return {**row, "conditions_by_gsm": by_gsm}, None, perf_counter() - start
 
     by_gse = {}
     errors = {}
+    elapsed = {}
+    calls = getattr(classifier, "provenance", None)
+    offset = len(calls) if isinstance(calls, list) else 0
     cancel = cancel or Event()
     with measure_stage(timings, "annotation"):
-        for gse, (study, error) in workflow.completed_studies(included, annotate, cancel, workers):
+        for gse, (study, error, duration) in workflow.completed_studies(included, annotate, cancel, workers):
+            elapsed[gse] = duration
             if error is not None:
                 errors[gse] = error
             else:
@@ -325,6 +331,25 @@ def prepare_catalog_preview(
         return None
 
     merge_started = perf_counter()
+    if isinstance(calls, list):
+        # A classifier may have handled earlier runs. Only count this batch, after workers finish.
+        cached = set()
+        requests = Counter()
+        for call in calls[offset:]:
+            if call.get("cache"):
+                cached.add(call.get("input", {}).get("gse"))
+            elif call.get("gse"):
+                requests[call["gse"]] += 1
+        timings["studies"] = [
+            {
+                "gse": gse,
+                "elapsed": elapsed[gse],
+                "cached": gse in cached,
+                "requests": requests[gse],
+                "failed": gse in errors,
+            }
+            for gse in included
+        ]
     fingerprints = {gse: runs.source_id(retained[gse]) for gse in included}
     archive = dict((previous or {}).get("archived_reviews", {}))
     if previous:
