@@ -1,34 +1,32 @@
 # SiftGeo
 
-SiftGeo helps colorectal cancer researchers find studies in the [Gene Expression Omnibus (GEO)](https://www.ncbi.nlm.nih.gov/geo/) and decide which ones to include in a review.
+SiftGeo helps colorectal cancer researchers find studies in the [Gene Expression Omnibus (GEO)](https://www.ncbi.nlm.nih.gov/geo/) and see the evidence behind each screening decision.
 
-**[Open SiftGeo on Streamlit](https://siftgeo.streamlit.app/)** (private app) · [How it works](https://siftgeo.streamlit.app/how-it-works)
+[SiftGeo on Streamlit](https://siftgeo.streamlit.app/) (private app) · [How it works](https://siftgeo.streamlit.app/how-it-works)
 
-## Would you include this study?
+## A promising match
 
-A rectal cancer study lists RNA-Seq and provides read counts. It looks like a good fit for your bulk RNA-seq analysis. One detail in the study design changes that decision.
+A research team is looking for studies that used bulk RNA sequencing for every sample. SiftGeo finds ten candidates that aren’t yet in CRC Atlas. One rectal cancer study looks promising. Its GEO record lists RNA-Seq, and NCBI provides read counts.
 
-*This walkthrough uses ten fictional studies.*
-
-Start with the terms below. Under **Library filters**, select **RNA-Seq** as the exact strategy, then choose **Run GEO search**. SiftGeo skips studies already in CRC Atlas.
+*The screenshots illustrate ten [fictional studies](siftgeo/fixtures/eligibility-v1.yaml).*
 
 ![SiftGeo search for colorectal, colon and rectal cancer in humans, limited to ten new studies.](docs/images/search.jpg)
 
-## Ten studies, four matches
-
-Choose **Screen study eligibility (LLM)**. SiftGeo checks for usable counts and reads the study records to identify the samples and sequencing methods. Four studies pass, four are excluded and two need a closer look.
-
-![The screening chart shows four accepted studies, four excluded studies and two that need review.](docs/images/outcomes.jpg)
-
 ## What the RNA-Seq label missed
 
-Click the **Excluded** bar, turn on **Show screening rationale** and open **Study rationale and GEO evidence**.
+The study design reveals that GSE900000006 used **both bulk and single-cell RNA sequencing**. SiftGeo excludes the study and shows where the authors describe each method.
 
-The rectal cancer study, GSE900000006, used **both bulk and single-cell RNA sequencing**. Because this review requires bulk RNA-seq across all samples, SiftGeo excludes the study.
+![The study design for GSE900000006 mentions both bulk RNA sequencing and single-cell RNA sequencing.](docs/images/evidence.jpg)
 
-![The study design cites both bulk RNA sequencing and single-cell RNA sequencing, explaining the exclusion.](docs/images/evidence.jpg)
+## Why two studies remain undecided
 
-Use **Download screening review (CSV)** to share the decisions and their reasons with your team. Before combining studies, check which samples each file covers and whether its rows represent genes or transcripts.
+Of the ten fictional studies, SiftGeo accepts four and excludes four. The other two appear under **Needs review**. Neither advances to the shortlist.
+
+![Screening outcomes for ten fictional studies. Four accepted, four excluded and two awaiting review.](docs/images/outcomes.jpg)
+
+One study describes its method only as “expression profiling.” That leaves the team unsure whether every sample underwent bulk RNA sequencing.
+
+The other reports normalized expression values (TPM). In this example, the file check leaves open whether a separate count file exists. When SiftGeo confirms that only normalized values are available, it excludes the study.
 
 *Searching GEO does not use OpenAI. Screening and preparing review tables can incur API charges.*
 
