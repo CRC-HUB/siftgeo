@@ -18,6 +18,82 @@ checker = app.supp_file_checker
 
 
 class CountEligibility(unittest.TestCase):
+    def test_family_annotation_does_not_hide_normalized_only_expression(self):
+        data = b"gene_id\tCtrl\tTreated\tgene_biotype\tFamily\nENSG001\t1.9\t2.4\tcoding\tHomeobox\n"
+        notes = ["Supplementary files format and content: FPKM values for each sample"]
+        result = self.screen({"gene_fpkm.txt.gz": gzip.compress(data)}, notes)
+        self.assertEqual(result["count_verification"]["absence_reason"], "normalized_only")
+        self.assertEqual(result["count_status"], "not_available")
+        unresolved = self.screen({"gene_fpkm.txt.gz": gzip.compress(data)}, notes, ncbi=None)
+        self.assertEqual(unresolved["count_status"], "unverified")
+        self.assertIn("NCBI check", unresolved["count_verification"]["verification_issue"])
+        broken = self.screen({"gene_fpkm.txt": data.replace(b"1.9", b"bad")}, notes)
+        self.assertIn("nonnumeric", broken["count_verification"]["verification_issue"])
+
+    def test_mixed_transcript_workbook_accepts_only_verified_read_columns(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(
+            [
+                "Transcript_ID",
+                "Gene_ID",
+                "Gene_Symbol",
+                "Protein_ID",
+                "A1_Read_Count",
+                "A2_Read_Count",
+                "A1_FPKM",
+                "A2_FPKM",
+                "A1_TPM",
+                "A2_TPM",
+            ]
+        )
+        sheet.append(["NM_130786", 1, "A1BG", "NP_570602", 0, 7, 2.5, 4.5, 0.5, 1.2])
+        notes = ["Supplementary files format and content: Excel file includes FPKM values for each sample"]
+
+        def inspect():
+            data = io.BytesIO()
+            book.save(data)
+            return self.screen({"expression.xlsx.gz": gzip.compress(data.getvalue())}, notes)
+
+        proof = inspect()["count_verification"]
+        self.assertEqual((proof["unit"], proof["feature_level"]), ("integer", "transcript"))
+        self.assertEqual(proof["unresolved_columns"], ["A1_Read_Count", "A2_Read_Count"])
+        for value in (2.1, -1, None, "invalid"):
+            with self.subTest(value=value):
+                sheet["F2"] = value
+                self.assertEqual(inspect()["count_status"], "unverified")
+        sheet["F2"] = 3
+        sheet["F1"] = "A3_Read_Count"
+        self.assertEqual(inspect()["count_status"], "unverified")
+        sheet["F1"] = "A1_Read_Count"
+        self.assertEqual(inspect()["count_status"], "unverified")
+
+    def test_pairing_never_promotes_estimated_or_transformed_counts(self):
+        for label in ("A_expected_read_count", "A_normalized_read_count", "A_log2_read_count"):
+            with self.subTest(label=label):
+                table = f"gene_id\t{label}\tA_TPM\nENSG001\t3\t2.3\n".encode()
+                self.assertNotEqual(
+                    self.screen({"expression_TPM.tsv": table})["count_status"], "raw_counts_reported"
+                )
+        table = b"gene_id\tA_Read_Count\tA_TPM\nENSG001\t3\t2.3\n"
+        proof = self.screen({"expression_TPM.tsv": table})["count_verification"]
+        self.assertEqual((proof["feature_level"], proof["unit"]), ("gene", "integer"))
+        self.assertNotEqual(self.screen({"Salmon_TPM.tsv": table})["count_status"], "raw_counts_reported")
+
+    def test_feature_level_uses_row_key_and_preserves_unknowns(self):
+        for label, ids, expected in [
+            ("gene_id", ["G1", "G2"], "gene"),
+            ("transcript_id", ["T1", "T2"], "transcript"),
+            ("ID", ["ENST001.1", "ENST002.2"], "transcript"),
+            ("ID", ["ENST001", "ENSG002"], "mixed"),
+            ("Symbol", ["TSPAN6", "A1BG"], "gene"),
+            ("ID", ["ProbeA", "ProbeB"], "unknown"),
+        ]:
+            with self.subTest(label=label, ids=ids):
+                data = f"{label}\tGSM101\n{ids[0]}\t1\n{ids[1]}\t3\n".encode()
+                proof = self.screen({"raw_counts.tsv": data})["count_verification"]
+                self.assertEqual(proof["feature_level"], expected)
+
     def test_raw_columns_in_rsem_export_win_only_if_they_validate(self):
         for value, unit in (("4", "integer"), ("0.1", "rsem_expected")):
             with self.subTest(value=value):
@@ -108,6 +184,8 @@ class CountEligibility(unittest.TestCase):
                 )
                 proof = result["count_verification"]
                 self.assertEqual((proof["source"], proof["unit"]), (source, unit))
+                if source == "ncbi_generated":
+                    self.assertEqual(proof["feature_level"], "gene")
                 self.assertEqual(order, calls)
 
     def test_later_integer_supplement_beats_rsem_and_rejects_foreign_gsms(self):
@@ -120,6 +198,28 @@ class CountEligibility(unittest.TestCase):
         )
         self.assertEqual(result["count_verification"]["filename"], "good_raw_counts.tsv")
         self.assertEqual(result["count_terms"], "RAW")
+
+    def test_mixed_sample_files_report_both_feature_levels(self):
+        series = "^SERIES = GSE12345\n!Series_type = Expression profiling by high throughput sequencing\n"
+        records = {}
+        files = []
+        for gsm, key, identifier in (
+            ("GSM101", "gene_id", "ENSG001"),
+            ("GSM102", "transcript_id", "ENST002"),
+        ):
+            series += f"!Series_sample_id = {gsm}\n"
+            records[gsm] = {
+                "library_strategy": ["RNA-Seq"],
+                "supplementary_file": [f"https://ftp.ncbi.nlm.nih.gov/{gsm}_raw_counts.tsv"],
+            }
+            files.append(io.BytesIO(f"{key}\tcount\n{identifier}\t2\n".encode()))
+        with patch.object(checker, "open_download", side_effect=files):
+            result = screening.verify_counts(
+                checker, "GSE12345", Mock(), series=series, records=records, review_preview=None
+            )
+        proof = result["count_verification"]
+        self.assertEqual(proof["feature_level"], "mixed")
+        self.assertIn("gene (1), transcript (1)", proof["detail"])
 
     def test_one_star_file_per_sample_is_not_three_samples(self):
         series = "^SERIES = GSE12345\n!Series_type = Expression profiling by high throughput sequencing\n"
@@ -147,6 +247,7 @@ class CountEligibility(unittest.TestCase):
                 )
                 proof = result["count_verification"]
                 self.assertEqual(proof["observed_samples"], expected)
+                self.assertEqual(proof["feature_level"], "gene")
                 self.assertEqual(proof["missing_samples"], missing)
                 self.assertEqual(set(proof["sample_files"]), set(records) - set(missing))
 

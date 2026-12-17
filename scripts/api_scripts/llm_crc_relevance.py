@@ -251,6 +251,11 @@ def validate_actual_strategy_check(check, payload, samples):
         gsm, field = item['gsm'], item['field']
         source = samples.get(gsm) if gsm else payload
         fields = METHOD_SAMPLE_FIELDS if gsm else STUDY_FIELDS
+        if not gsm and field in METHOD_SAMPLE_FIELDS and field not in STUDY_FIELDS:
+            raise LLMClassificationError(
+                f"Actual strategy evidence for {field} requires a specific GSM. "
+                "For shared sample fields, cite a GSM whose field contains the quoted text."
+            )
         if item['strategy'] not in strategies or source is None or field not in fields:
             raise LLMClassificationError('Actual strategy evidence must quote an existing independent GEO metadata field.')
         quote = source_evidence_quote(source[field], item['quote'])

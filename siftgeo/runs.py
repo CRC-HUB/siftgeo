@@ -354,6 +354,8 @@ def replay(path, output=None):
         key=lambda x: x["time"],
     )
     state["models"] = read_lines("models/calls.jsonl")
+    if state.get("batches") and "timing" in state["batches"][-1]:
+        state["screen_timing"] = state["batches"][-1]["timing"]
     for k in ("library_sources", "library_strategies"):
         search[k] = tuple(search.get(k, ()))
     search["library_skipped"] = Counter(search.get("library_skipped", {}))

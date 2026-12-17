@@ -70,6 +70,7 @@ def verify_file(path, gse, expected):
         unit="integer",
         status="present",
         source="ncbi_generated",
+        feature_level="gene",
         filename=Path(path).name,
         level="matrix",
         sha256=digest,

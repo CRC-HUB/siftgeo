@@ -212,6 +212,14 @@ class RunContracts(unittest.TestCase):
                 ["GSE1"], classifier, direct, library_strategies=("RNA-Seq",), discovery=ui
             )
         self.assertEqual(final["rows"], direct["rows"])
+        self.assertEqual(final["screen_timing"]["completed"], 1)
+        self.assertEqual(len(final["batches"]), 2)
+        for batch, event in zip(final["batches"], final["history"]):
+            timing = event["timing"]
+            self.assertGreaterEqual(timing["elapsed"], timing["counts"] + timing["metadata"])
+            self.assertGreaterEqual(batch["timing"]["elapsed"], timing["elapsed"])
+        self.assertNotIn("relevance", final["history"][0]["timing"])
+        self.assertIn("relevance", final["history"][1]["timing"])
         self.assertEqual(final["rows"]["GSE1"]["decision"], "include")
         self.assertEqual([e["after"]["decision"] for e in final["history"]], ["unverified", "include"])
         self.assertEqual(
@@ -225,6 +233,7 @@ class RunContracts(unittest.TestCase):
         file = self.folder / "raw.gz"
         file.write_bytes(gzip.compress(data))
         result = matrix.verify_file(file, "GSE1", ids)
+        self.assertEqual(result.feature_level, "gene")
         self.assertEqual(result.missing_samples, ids[39:])
         self.assertEqual(result.observed_samples, 39)
         self.assertEqual(result.sha256, runs.digest(file.read_bytes()))

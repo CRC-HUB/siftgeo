@@ -48,12 +48,14 @@ class CountEvidence(BaseModel):
     url: str = ""
     filename: str = ""
     detail: str = ""
+    verification_issue: str = ""
+    feature_level: Literal["gene", "transcript", "mixed", "unknown"] = "unknown"
     level: Literal["unverified", "preview", "matrix"] = "unverified"
     expected_samples: int | None = Field(None, ge=0)
     observed_samples: int | None = Field(None, ge=0)
     missing_samples: list[str] = Field(default_factory=list)
     extra_samples: list[str] = Field(default_factory=list)
-    parser_version: Literal[1] = 1
+    parser_version: Literal[1, 2] = 2
     checked_at: str | None = None
     unresolved_columns: list[str] = Field(default_factory=list)
     sample_files: dict[str, str] = Field(default_factory=dict)
@@ -92,6 +94,7 @@ class CountEvidence(BaseModel):
                 unit="unknown",
                 status="inconclusive" if incomplete else "absent",
                 absence_reason=reason,
+                verification_issue=result.get("verification_issue", ""),
                 checked_at=result.get("checked_at"),
                 detail=" ".join(filter(None, (result.get("detail"), result.get("rsem_detail")))),
             )

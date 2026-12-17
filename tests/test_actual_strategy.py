@@ -32,6 +32,14 @@ class ActualStrategyValidationTests(unittest.TestCase):
                                                     'quote': 'Bulk RNA sequencing of both colorectal biopsies.'}]},
         }
 
+    def test_sample_protocol_citation_requires_a_real_gsm_even_for_shared_fields(self):
+        item = self.result['actual_strategy_check']['evidence'][0]
+        item.update(field='description', quote='Bulk RNA sequencing.')
+        with self.assertRaisesRegex(relevance.LLMClassificationError, 'requires a specific GSM'):
+            relevance.validate_result(copy.deepcopy(self.result), self.payload)
+        item['gsm'] = 'GSM2'
+        self.assertEqual(relevance.validate_result(self.result, self.payload)['decision'], 'include')
+
     def test_independent_method_evidence_must_be_real_and_complete(self):
         self.assertEqual(relevance.apply_strategy_check(relevance.validate_result(copy.deepcopy(self.result), self.payload))['decision'], 'include')
         for changes in ({'quote': 'Made up evidence'}, {'gsm': 'GSM999'}, {'field': 'library_strategy', 'gsm': 'GSM1'}):

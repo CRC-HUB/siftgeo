@@ -366,12 +366,30 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             except (OSError, ValueError) as error:
                 st.error(f"Retry could not start: {error}")
         if rows:
+            times = {event["gse"]: event.get("timing", {}) for event in state.get("history", [])
+                     if event["stage"] == "screening"}
             if timing := state.get('screen_timing'):
                 stages = timing['stages']
-                st.markdown(f"**Screening time** · {timing['elapsed']:.1f} s")
+                batches = state.get("batches", [])
+                if len(batches) > 1 and all("timing" in batch for batch in batches):
+                    total = sum(batch["timing"]["elapsed"] for batch in batches)
+                    st.markdown(f"**Screening time** · {total:.1f} s across {len(batches)} batches "
+                                f"· {timing['elapsed']:.1f} s in the latest batch")
+                else:
+                    st.markdown(f"**Screening time** · {timing['elapsed']:.1f} s")
                 with st.expander("Screening time breakdown"):
-                    st.caption(f"Time summed across parallel studies · GEO metadata {stages['metadata']:.1f} s · "
-                               f"Count verification {stages['counts']:.1f} s · Eligibility assessment {stages['relevance']:.1f} s")
+                    st.caption(f"Latest batch of {timing['completed']} studies. Time summed across parallel workers "
+                               f"· GEO metadata {stages.get('metadata', 0):.1f} s · Count verification "
+                               f"{stages.get('counts', 0):.1f} s · Eligibility assessment {stages.get('relevance', 0):.1f} s")
+                    if any(times.values()):
+                        st.caption("Latest attempt per study, in seconds. Times exclude waiting for a worker. "
+                                   "A blank stage was skipped.")
+                        breakdown = pd.DataFrame.from_dict(times, orient="index").reindex(
+                            columns=["elapsed", "metadata", "counts", "relevance"])
+                        breakdown.columns = ["Total", "GEO metadata", "Count checks", "Eligibility"]
+                        if len(breakdown) > 20:
+                            st.caption("Showing the 20 slowest studies. The review CSV includes all timings.")
+                        st.table(breakdown.nlargest(20, "Total").style.format("{:.2f}", na_rep=""))
             decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
             st.markdown("**Screening outcomes**")
             st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Select a bar to view its studies.")
@@ -387,7 +405,9 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             fields = ['gse', 'decision']
             if library_strategies:
                 fields.extend(('library_strategy_match', 'matching_gsm', 'actual_strategy_match', 'actual_strategies'))
-            fields.extend(('raw_counts', 'count_evidence'))
+            fields.extend(('raw_counts', 'count_evidence', 'feature_level', 'screen_seconds'))
+            if any(row["decision"] == "unverified" for row in decisions):
+                fields.insert(2, "verification_issue")
             review_fields = [*fields, 'reason']
             if library_strategies:
                 review_fields.append('actual_strategy_reason')
@@ -395,6 +415,16 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             for row in decisions:
                 values = {key: row[key] for key in ('gse', 'decision')}
                 values['reason'] = screening_rationale(row)
+                proof = row.get('count_verification', {})
+                values["feature_level"] = proof.get("feature_level", "unknown") if proof.get("status") == "present" else ""
+                values["screen_seconds"] = times.get(row["gse"], {}).get("elapsed")
+                if "verification_issue" in fields:
+                    values["verification_issue"] = ""
+                    if row["decision"] == "unverified":
+                        issue = row["reason"]
+                        if row.get("count_status") in ("lookup_failed", "unverified"):
+                            issue = proof.get("verification_issue") or proof.get("detail") or issue
+                        values["verification_issue"] = " ".join(issue.split())
                 if library_strategies:
                     check = row.get('strategy_check', {})
                     default_status = 'Not checked' if row.get('raw_counts') == 'Not available' else 'unverified'
@@ -429,6 +459,10 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                     'Counts', help='Available includes verified raw integer counts and RSEM expected counts.',
                 ),
                 'count_evidence': 'Count evidence', 'reason': 'Screening rationale',
+                'feature_level': st.column_config.TextColumn(
+                    'Feature level', help='Check transcript or mixed counts separately before gene-level analysis.'),
+                'screen_seconds': st.column_config.NumberColumn('Time (s)', format='%.2f'),
+                'verification_issue': st.column_config.TextColumn('Verification issue', width='large'),
             })
             if show_rationale and visible_rows:
                 with st.expander("Study rationale and GEO evidence"):
@@ -473,13 +507,15 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                                    data="gse\n" + "\n".join(accepted) + "\n", file_name="geo_crc_relevant_candidates.csv",
                                    mime="text/csv", on_click="ignore")
             audit = StringIO(newline='')
-            audit_fields = [*review_fields, 'decision_source', 'automated_decision', 'automated_reason',
+            stage_fields = ['metadata_seconds', 'counts_seconds', 'relevance_seconds']
+            audit_fields = [*review_fields, *stage_fields, 'decision_source', 'automated_decision', 'automated_reason',
                             'count_verification', 'cohort_evidence']
             if library_strategies:
                 audit_fields.append('actual_strategy_evidence')
             writer = csv.DictWriter(audit, fieldnames=audit_fields)
             writer.writeheader()
             writer.writerows({**row, 'decision_source': 'manual' if row['decision'] != rows[row['gse']]['decision'] else 'automated',
+                              **{k: times.get(row['gse'], {}).get(k.removesuffix('_seconds')) for k in stage_fields},
                               'automated_decision': rows[row['gse']]['decision'],
                               'automated_reason': rows[row['gse']]['reason'],
                               'count_verification': json.dumps(rows[row['gse']].get("count_verification", {})),

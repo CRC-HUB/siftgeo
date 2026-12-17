@@ -603,6 +603,10 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(table.loc['GSE2000', 'reason'],
                                  'Reason for exclusion: No raw integer counts or RSEM expected counts were verified.')
                 self.assertEqual(table.loc['GSE2004', 'reason'], 'Reason unverified: Count verification failed.')
+                self.assertEqual(table.loc['GSE2004', 'verification_issue'], 'GEO lookup timed out')
+                self.assertEqual(table.loc['GSE2001', 'verification_issue'], '')
+                self.assertTrue((table['screen_seconds'] >= 0).all())
+                self.assertEqual(table.loc['GSE2000', 'feature_level'], '')
                 self.assertEqual(set(state['metadata']), {'GSE2001', 'GSE2002', 'GSE2005', 'GSE2006'})
                 self.assertEqual(state['metadata']['GSE2001']['study']['count_terms'], 'RAW')
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
@@ -1144,6 +1148,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(rows['GSE1001']['decision'], 'include')
             table = test.dataframe[1].value.set_index('gse')
             self.assertEqual(table.loc['GSE1000', 'raw_counts'], 'Available')
+            self.assertEqual(table.loc['GSE1000', 'verification_issue'], 'Invalid study response')
             test.run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
             self.assertNotIn('Retry previously unverified studies', [checkbox.label for checkbox in test.checkbox])

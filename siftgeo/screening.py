@@ -12,7 +12,7 @@ from .policy import CountEvidence, classify_candidate
 
 
 SCREENING_RESULT_VERSION = 4
-RAW_COUNT_RESULT_VERSION = 9
+RAW_COUNT_RESULT_VERSION = 10
 
 
 def policy_versions(relevance, strategies):
@@ -187,9 +187,13 @@ def screen(
             metadata = {"study": study, "samples": samples, "series": series, "records": records}
         return {**decision, **counts}, metadata, None
 
+    def timed_candidate(gse):
+        with measure_stage(study_timings[gse], "elapsed"):
+            return screen_candidate(gse)
+
     completed = 0
     try:
-        for gse, result in completed_studies(selected, screen_candidate, stop):
+        for gse, result in completed_studies(selected, timed_candidate, stop):
             if result is None:
                 continue
             decision, metadata, warning = result
@@ -209,6 +213,7 @@ def screen(
                 reviewer="automated",
             )
             event = state["history"][-1]
+            event["timing"] = study_timings[gse].copy()
             event["source_sha256"] = runs.source_id(cached.get(gse, {}))
             attempts = state.setdefault("attempts", {})
             attempts[gse] = attempts.get(gse, 0) + 1
@@ -241,9 +246,13 @@ def screen(
         collect_provenance(state, classifier)
     totals = Counter()
     for timings in study_timings.values():
-        totals.update(timings)
+        totals.update({k: v for k, v in timings.items() if k != "elapsed"})
+    for stage in ("metadata", "counts", "relevance"):
+        totals.setdefault(stage, 0.0)
     state["screen_timing"] = {"elapsed": perf_counter() - started, "stages": totals, "completed": completed}
-    state["batches"][-1].update(completed=completed, interrupted=completed < len(selected))
+    state["batches"][-1].update(
+        completed=completed, interrupted=completed < len(selected), timing=state["screen_timing"]
+    )
     if workflow.plan_overlap(discovery, state):
         if not stop.is_set():
             refresh(discovery, pace, cancel=stop, journal=journal)

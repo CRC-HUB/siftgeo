@@ -12,9 +12,9 @@ Use --include-normalized to also check for downloadable normalized expression.
 import argparse
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, getincrementaldecoder
 from collections import defaultdict
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import gzip
 from html import unescape
@@ -154,15 +154,17 @@ FEATURE_IDS = {
     "", "id", "ids", "id ref", "accid", "acc id", "feature", "feature id", "gene", "genes", "gene id", "geneid", "gene name",
     "gene symbol", "genesymbol", "genename", "symbol", "ensembl", "ensembl id", "ensemblid", "ensembl gene id",
     "ensid", "entrez id", "entrezid", "entrezgene id",
-    "transcript", "transcript id", "target id", "mirna", "mirna id", "lncrna id", "st gene id", "row names",
+    "transcript", "transcript id", "ensembl transcript id", "target id", "mirna", "mirna id",
+    "lncrna id", "st gene id", "row names",
 }
 FEATURE_ANNOTATIONS = FEATURE_IDS | {
     "annotation", "gene annotation", "gene anno", "geneanno", "description", "gene description", "external gene name",
     "gene type", "genetype", "gene biotype", "biotype",
     "chr", "chrs", "chromosome", "gene chr", "gene chromosome", "start", "gene start", "end", "gene end", "stop",
-    "gene source", "gene version", "transcript.biotype", "display name", "ensembl transcript id", "transcript length",
+    "gene source", "gene version", "transcript.biotype", "display name", "transcript length",
     "strand", "gene strand", "length", "gene length", "exon length", "exonlength", "effective length",
-    "tf family", "nr", "go", "ko id",
+    "family", "gene family", "tf family", "nr", "go", "ko id",
+    "rnatype", "rna type", "protein id", "hgnc", "mim", "imgt/gene db", "transcript locus",
     "ko name", "paths", "pathway", "cog", "cog description", "pfam", "swissprot", "entrez", "k id",
     "kegg a class", "kegg b class", "go component", "go function", "go process",
 }
@@ -181,6 +183,7 @@ class Check:
     kind: str = "raw"
     columns: tuple[str, ...] = ()
     sample_files: tuple[tuple[str, str], ...] = ()
+    feature_level: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -346,11 +349,13 @@ def inspect_series_matrix(stream, accession, *, include_normalized=False):
 
     rows = 0
     has_values = False
+    levels = set()
     line = first_row
     while rows < PREVIEW_ROWS and line.casefold() != MATRIX_END:
         values = next(csv.reader([line], delimiter="\t"))
         if len(values) != len(columns) or not values[0].strip():
             return Check(None, "The Series Matrix preview has a missing or malformed data row")
+        levels.add(feature_level("id ref", values[0]))
         for cell in values[1:]:
             if cell.strip().upper() in MISSING_VALUES:
                 continue
@@ -366,7 +371,7 @@ def inspect_series_matrix(stream, accession, *, include_normalized=False):
         return Check(True, f"Normalized expression is documented and {rows} table rows were inspected", kind="normalized")
     unit = "RSEM expected counts" if rsem else "Raw RNA-seq counts"
     return Check(True, f"{unit} are documented and {rows} table rows were inspected", kind="rsem" if rsem else "raw",
-                 columns=tuple(columns[1:]))
+                 columns=tuple(columns[1:]), feature_level=combined_feature_level(levels))
 
 
 def submitter_counts(accession, pace, *, include_normalized=False):
@@ -391,7 +396,7 @@ def submitter_counts(accession, pace, *, include_normalized=False):
         except LOOKUP_ERRORS as error:
             result = Check(None, f"Could not check matrix ({error})")
         if result.available is True:
-            found.setdefault(result.kind, Check(True, result.detail, entry["url"], columns=result.columns))
+            found.setdefault(result.kind, replace(result, url=entry["url"]))
             for kind, checks in checked.items():
                 if kind != result.kind:
                     checks.append(Check(False, result.detail))
@@ -575,9 +580,31 @@ def matches_sample_column(label, sample_labels):
     return label in sample_labels or bool(SAMPLE_COLUMN.fullmatch(label))
 
 
+def combined_feature_level(levels):
+    if "mixed" in levels or {"gene", "transcript"} <= levels:
+        return "mixed"
+    return next(iter(levels)) if len(levels) == 1 else "unknown"
+
+
+def feature_level(label, identifier):
+    """Classify the row key, not a secondary annotation."""
+    identifier = identifier.strip()
+    if REFSEQ_FEATURE.fullmatch(identifier) or re.fullmatch(r"ENS[A-Z]*T\d+(?:\.\d+)?", identifier, re.I):
+        return "transcript"
+    if re.fullmatch(r"ENS[A-Z]*G\d+(?:\.\d+)?", identifier, re.I):
+        return "gene"
+    if label in {"transcript", "transcript id", "ensembl transcript id"}:
+        return "transcript"
+    if label in {"gene", "genes", "gene id", "geneid", "gene name", "gene symbol", "genesymbol", "symbol",
+                 "genename", "ensembl gene id", "entrez id", "entrezid", "entrezgene id"}:
+        return "gene"
+    return "unknown"
+
+
 def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
                       require_count_columns=False, require_raw_column=False, documented_nonraw=False,
-                      documented_raw=False, allow_paired_count_columns=False, sample_labels=()):
+                      documented_raw=False, allow_paired_count_columns=False, sample_labels=(),
+                      allow_read_count_pairs=True):
     columns = next(rows, [])
     first = next(rows, [])
     if (columns and first and len(columns) == len(first) and columns[0].strip().casefold() == "sample"
@@ -627,8 +654,24 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
         fpkm_samples = {labels[index].removesuffix(" fpkm") for index in data_columns
                         if labels[index].endswith(" fpkm")}
         paired_counts = {f"{sample} {unit}" for sample in fpkm_samples for unit in ("count", "counts")}
+    read_pairs = set()
+    if allow_read_count_pairs and not rsem:
+        # A deposit description may mention only FPKM. Require a matching sample
+        # prefix before accepting a separate Read_Count measurement in that case.
+        for index in normalized_columns:
+            sample, _, unit = labels[index].rpartition(" ")
+            if sample and unit in {"fpkm", "tpm"}:
+                read_pairs.update((f"{sample} read count", f"{sample} read counts"))
+    paired_counts.update(read_pairs)
     count_columns = [index for index in data_columns if index not in derived_columns
                      and (count_label.search(labels[index]) or labels[index] in paired_counts)]
+    if require_raw_column and not rsem:
+        unmatched = [i for i in data_columns if i not in derived_columns and i not in count_columns
+                     and re.search(r"\bread counts?$", labels[i])]
+        if unmatched:
+            return Check(None, f"Could not confirm separate read-count units for {columns[unmatched[0]]!r}")
+    if len({labels[i] for i in count_columns}) != len(count_columns):
+        return Check(None, "Duplicate count column labels in the table preview")
     needs_labels = False
     if rsem and expected_columns:
         indices = expected_columns
@@ -658,9 +701,11 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
     populated = set()
     rows_seen = 0
     normalized_preview = needs_labels and documented_nonraw
+    levels = set()
     for values in chain((first,), rows) if first else ():
         if len(values) != len(labels) or not values[feature].strip():
             return Check(None, "The table preview contains a malformed feature row")
+        levels.add(feature_level(labels[feature], values[feature]))
         for index in indices:
             cell = values[index].strip()
             if cell.upper() in MISSING_VALUES:
@@ -681,6 +726,8 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
             break
     if not populated:
         return Check(None, "The table preview contains no numerical counts")
+    if any(labels[i] in read_pairs and i not in populated for i in count_columns):
+        return Check(None, "A paired read-count column contains no numerical values")
     if needs_labels:
         value_type = "numerical" if rsem or normalized_preview else "integer"
         detail = f"The table lacks labeled count columns. Streamed {rows_seen} feature rows with {value_type} values"
@@ -696,7 +743,8 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
         column_names += f" | (+{len(populated) - 6} additional columns)"
     columns_label = "column" if len(populated) == 1 else "columns"
     return Check(True, f"Streamed {rows_seen} feature rows and verified {unit} in {len(populated)} {columns_label} ({column_names})",
-                 kind="rsem" if rsem else "raw", columns=tuple(columns[i] for i in sorted(populated)))
+                 kind="rsem" if rsem else "raw", columns=tuple(columns[i] for i in sorted(populated)),
+                 feature_level=combined_feature_level(levels))
 
 
 def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_column=False, sample_labels=()):
@@ -743,11 +791,14 @@ def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_
         return Check(None, "The reviewed preview lacks a labeled RSEM expected count column")
 
     # Give each selected sample the same count label so all selected values are checked.
-    count_header = ["gene_id", *(f"sample {index} count" for index in count_columns)]
+    feature_label = header[feature_column]
+    if geo.normalize_seq_text(feature_label) not in FEATURE_IDS:
+        feature_label = "feature"
+    count_header = [feature_label, *(f"sample {index} count" for index in count_columns)]
     projected_rows = ([row[index] for index in indices] for row in data)
     checked = verify_count_rows(chain((count_header,), projected_rows), rsem=rsem)
     if checked.available is True:
-        return Check(True, checked.detail, kind="rsem" if rsem else "raw", columns=tuple(columns))
+        return replace(checked, columns=tuple(columns))
     return checked
 
 
@@ -806,6 +857,9 @@ def inspect_workbook_sheets(names, read_rows, *, rsem=False, **options):
             if (is_normalized_filename(title) or ESTIMATED_COUNT_UNITS.search(title)
                     or RSEM.search(title) or OTHER_ESTIMATOR.search(title) or RAW_NOT_PROVIDED.search(title)):
                 sheet_options["require_raw_column"] = True
+                if (ESTIMATED_COUNT_UNITS.search(title) or RSEM.search(title)
+                        or OTHER_ESTIMATOR.search(title) or RAW_NOT_PROVIDED.search(title)):
+                    sheet_options["allow_read_count_pairs"] = False
                 if not documented_raw_counts(title):
                     sheet_options["documented_nonraw"] = True
             elif (documented_raw_counts(title) or WORKSHEET_RAW_READS.search(title)
@@ -817,7 +871,7 @@ def inspect_workbook_sheets(names, read_rows, *, rsem=False, **options):
                 sheet_options["documented_raw"] = True
         result = inspect_count_rows(rows, rsem=rsem_sheet, **sheet_options)
         if result.available:
-            proof = Check(True, f"Excel worksheet {name!r}. {result.detail}", kind=result.kind, columns=result.columns)
+            proof = replace(result, detail=f"Excel worksheet {name!r}. {result.detail}")
             if result.kind == "raw":
                 return proof
             fallback = fallback or proof
@@ -832,13 +886,13 @@ def inspect_workbook_sheets(names, read_rows, *, rsem=False, **options):
 
 def inspect_workbook_counts(source, **options):
     try:
-        from openpyxl import load_workbook
+        from siftgeo.workbooks import preview_workbook
         from openpyxl.utils.exceptions import InvalidFileException
     except ImportError:
         return Check(None, "Excel previews require openpyxl")
 
     try:
-        with closing(load_workbook(source, read_only=True, data_only=True, keep_links=False)) as workbook:
+        with preview_workbook(source) as workbook:
             def read_rows(name):
                 worksheet = workbook[name]
                 if worksheet.max_row == worksheet.max_column == 1:
@@ -846,8 +900,8 @@ def inspect_workbook_counts(source, **options):
                 return worksheet.iter_rows(max_row=PREVIEW_ROWS + 5, values_only=True)
 
             return inspect_workbook_sheets(workbook.sheetnames, read_rows, **options)
-    except (InvalidFileException, SyntaxError, LookupError) as error:
-        return Check(None, f"Could not read the Excel workbook ({error})")
+    except (InvalidFileException, SyntaxError, LookupError, ValueError) as error:
+        return Check(None, f"Could not read the Excel workbook ({error.__cause__ or error})")
 
 
 def inspect_legacy_workbook_counts(data, **options):
@@ -929,7 +983,7 @@ def inspect_supplementary_attachment(entry, pace, **options):
                 issues.append(f"{filename} ({error})")
                 continue
             if result.available is True:
-                return Check(True, f"ZIP member {filename}. {result.detail}", kind=result.kind, columns=result.columns)
+                return replace(result, detail=f"ZIP member {filename}. {result.detail}")
             findings = ruled_out if result.available is False else issues
             findings.append(f"{filename} ({result.detail})")
     detail = geo.summarize_filenames([*issues, *ruled_out]) or "no supported count tables"
@@ -1255,6 +1309,8 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             not rsem and not named_rsem and not uncertain_units and any(FPKM_AND_COUNTS.search(note) for note in evidence)
         )
         preview_options = {}
+        if uncertain_units or named_rsem:
+            preview_options["allow_read_count_pairs"] = False
         if sample_labels and rna_assay and not (rsem or require_raw_column or normalized_notes) and not any(
             geo.NORMALIZED.search(NORMALIZED_STATISTIC.sub("", note)) or NORMALIZATION_STEP.search(note)
             or COUNT_ESTIMATION.search(note) or rsem_count_evidence(note) or RAW_NOT_PROVIDED.search(note)
@@ -1308,11 +1364,11 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
                 issues[kind].append(f"{name} (duplicate or unrelated GSM columns)")
                 continue
             if owner != accession and (len(result.columns) == 1 or result.columns == STAR_COUNT_COLUMNS):
-                per_sample[kind][owner] = (entry["url"], result.detail)
+                per_sample[kind][owner] = replace(result, url=entry["url"])
                 if not inventory and kind == "raw" and per_sample[kind].keys() == expected - other_samples:
                     break
                 continue
-            found[kind] = Check(True, f"{name}. {result.detail}{description}", entry["url"], columns=result.columns)
+            found[kind] = replace(result, detail=f"{name}. {result.detail}{description}", url=entry["url"])
             if needed <= found.keys() or (not inventory and kind == "raw"):
                 break
         elif result.available is False:
@@ -1328,12 +1384,18 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
     for unit, files in per_sample.items():
         if not files or unit in found:
             continue
-        first_url, example = next(iter(files.values()))
-        detail = f"Verified previews of {len(files)} sample-specific files by GEO accession. {example}"
+        example = next(iter(files.values()))
+        levels = {check.feature_level for check in files.values()}
+        detail = f"Verified previews of {len(files)} sample-specific files by GEO accession. {example.detail}"
+        if len(levels) > 1:
+            detail += ". Feature levels by file. " + ", ".join(
+                f"{level} ({sum(check.feature_level == level for check in files.values())})"
+                for level in sorted(levels))
         if issues.get(unit):
             detail += ". Other checks. " + geo.summarize_filenames(issues[unit])
-        found[unit] = Check(True, detail, first_url, kind=unit, columns=tuple(files),
-                            sample_files=tuple((gsm, url) for gsm, (url, _) in files.items()))
+        found[unit] = Check(True, detail, example.url, kind=unit, columns=tuple(files),
+                            feature_level=combined_feature_level(levels),
+                            sample_files=tuple((gsm, check.url) for gsm, check in files.items()))
     if review_candidate is not None and "raw" not in found and review_candidate[1] not in found:
         entry, kind, evidence, rows, expected_column, review_samples = review_candidate
         preview = {
@@ -1349,7 +1411,7 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
         verified = verify_reviewed_count_rows(rows, selection, rsem=kind == "rsem",
                                               require_expected_column=expected_column, sample_labels=review_samples)
         if verified.available is True:
-            found[kind] = Check(True, f"{entry['filename']}. {verified.detail}", entry["url"], kind=kind, columns=verified.columns)
+            found[kind] = replace(verified, detail=f"{entry['filename']}. {verified.detail}", url=entry["url"])
     labels = {"raw": "integer raw RNA-seq", "rsem": "RSEM expected counts", "normalized": "normalized RNA-seq expression"}
     for kind, label in labels.items():
         if kind not in found:
@@ -1444,7 +1506,7 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
                 try:
                     with open_download(link.url, pace) as stream:
                         coverage = inspect_matrix(stream, sample_records, preview_rows=PREVIEW_ROWS)
-                    proof = Check(True, "NCBI header and integer count preview validated", link.url)
+                    proof = Check(True, "NCBI header and integer count preview validated", link.url, feature_level="gene")
                 except LOOKUP_ERRORS as error:
                     proof = Check(None, f"NCBI count preview unavailable ({error})", link.url)
             raw.append(("NCBI", "ncbi_generated", proof))
@@ -1453,11 +1515,12 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
             for _, _, check in group:
                 if check.available is not True:
                     continue
+                coverage["feature_level"] = check.feature_level
                 if check.columns:
                     ids = [c.strip().upper() for c in check.columns]
                     unmapped = [c for c in check.columns if not re.fullmatch(r"GSM[0-9]+", c.strip(), re.I)]
-                    coverage = {"expected_samples":len(sample_records), "observed_samples":len(ids),
-                                "unresolved_columns":unmapped}
+                    coverage.update(expected_samples=len(sample_records), observed_samples=len(ids),
+                                    unresolved_columns=unmapped)
                     if check.sample_files:
                         coverage["sample_files"] = dict(check.sample_files)
                     if not unmapped:
@@ -1477,6 +1540,11 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
                       rsem_detail="Additional RSEM sources were not inventoried after raw count verification.")
     if sample_records is not None:
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
+        if not has_verified_counts(result):
+            problems = dict.fromkeys(f"{label}. {check.detail}" for label, _, check in raw + rsem
+                                     if check.available is None and check.detail)
+            if problems:
+                result["verification_issue"] = " | ".join(problems)
         if (supplement.normalized_only and result["has_rna_seq_counts"] is False
                 and result["has_rsem_expected_counts"] is False):
             result["normalized_supplements_only"] = True
