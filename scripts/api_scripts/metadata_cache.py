@@ -7,6 +7,7 @@ from threading import Event
 import sra_overlap
 import supabase_catalog
 from siftgeo.clients import SRAClient, AtlasRepository
+from siftgeo.screening import supports_screening
 
 
 def populate(result, pace, report, fetch_records, completed_studies, *, cancel=None, journal=None):
@@ -33,7 +34,12 @@ def populate(result, pace, report, fetch_records, completed_studies, *, cancel=N
     if cancel.is_set():
         return
     result.pop("pending_stage", None)
-    if not result.get("defer_overlap"):
+    if result.get("defer_overlap"):
+        return
+    if supports_screening(result):
+        result["overlap_scope"] = "eligible"
+        result["overlap_status"] = "awaiting_screening"
+    else:
         report("sra")
         refresh_overlap(result, pace, cancel=cancel, journal=journal)
 
@@ -56,11 +62,15 @@ def refresh_overlap(discovery, pace, *, retry=False, cancel=None, journal=None):
 
 def _compare(discovery, pace, retry, cancel, journal):
     metadata = discovery["metadata"]
+    if "overlap_candidates" in discovery:
+        metadata = {g: metadata[g] for g in discovery["overlap_candidates"]}
     lookup = discovery["sra_lookup"]
     sra = SRAClient(sra_overlap)
     if retry:
         # Retry failed lookups, keeping known partial matches if the service is still down.
-        failed = {key: value for key, value in lookup.items() if value.get("reason")}
+        links = {link for study in metadata.values() for record in study.get("records", {}).values()
+                 for link in sra_overlap.linked_accessions(record)}
+        failed = {key: value for key, value in lookup.items() if key in links and value.get("reason")}
         if failed:
             updates = sra_overlap.lookup_runinfo(set(failed), pace)
             for key, value in updates.items():

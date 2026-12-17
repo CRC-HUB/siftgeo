@@ -206,6 +206,28 @@ def discover(
     return result
 
 
+def plan_overlap(search, state):
+    """Invalidate an old comparison whenever the effective inclusion set changes."""
+    if not search or search.get("overlap_scope") != "eligible":
+        return False
+    rows = state.get("rows", {})
+    included = [
+        g
+        for g in search["candidates"]
+        if g in rows and effective_screening_row(state, g)["decision"] == "include"
+    ]
+    if search.get("overlap_candidates") != included:
+        search["overlap_candidates"] = included
+        search.pop("read_overlap", None)
+        search.pop("atlas_index_sha256", None)
+        search["overlap_status"] = "pending"
+    if not included:
+        search["overlap_status"] = (
+            "awaiting_screening" if len(rows) < len(search["candidates"]) else "not_required"
+        )
+    return search["overlap_status"] == "pending"
+
+
 def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=None, on_progress=None):
     """Continue interrupted retrieval or explicitly request a pending overlap comparison."""
     from .progress import Journal
@@ -243,6 +265,12 @@ def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=N
             journal=Journal(search, state),
         )
     else:
+        if search.get("overlap_status") == "awaiting_screening":
+            # Explicit discovery-time comparison retains the original all-candidate workflow.
+            search["overlap_scope"] = "all"
+            search.pop("overlap_candidates", None)
+        elif search.get("overlap_status") == "not_required":
+            return search
         search["overlap_status"] = "pending"
         search.pop("read_overlap", None)
         search.pop("atlas_index_sha256", None)

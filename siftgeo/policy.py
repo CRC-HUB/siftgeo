@@ -43,6 +43,7 @@ class CountEvidence(BaseModel):
     gse: str = Field(pattern=r"^GSE\d+$")
     unit: Literal["integer", "rsem_expected", "unknown"]
     status: Literal["present", "absent", "inconclusive", "lookup_failed"]
+    absence_reason: Literal["normalized_only", "no_counts"] | None = None
     source: str = ""
     url: str = ""
     filename: str = ""
@@ -55,11 +56,14 @@ class CountEvidence(BaseModel):
     parser_version: Literal[1] = 1
     checked_at: str | None = None
     unresolved_columns: list[str] = Field(default_factory=list)
+    sample_files: dict[str, str] = Field(default_factory=dict)
     preview_sha256: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     sha256: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def consistent(self):
+        if self.absence_reason and self.status != "absent":
+            raise ValueError("Only confirmed absence can have an absence reason.")
         if (self.status == "present") != (self.unit != "unknown"):
             raise ValueError("Presence requires a known count type.")
         if self.level == "matrix" and not self.sha256:
@@ -72,20 +76,32 @@ class CountEvidence(BaseModel):
         rsem = result.get("has_rsem_expected_counts") is True
         if not (raw or rsem):
             incomplete = (
-                any(result.get(k) == "unverified" for k in ("status", "rsem_status"))
+                any(result.get(k) not in (None, "not_available") for k in ("status", "rsem_status"))
                 or result.get("has_rna_seq_counts") is None
                 or result.get("has_rsem_expected_counts", False) is None
             )
+            reason = None
+            if (
+                not incomplete
+                and result["has_rna_seq_counts"] is False
+                and result.get("has_rsem_expected_counts") is False
+            ):
+                reason = "normalized_only" if result.get("normalized_supplements_only") else "no_counts"
             return cls(
                 gse=gse,
                 unit="unknown",
                 status="inconclusive" if incomplete else "absent",
+                absence_reason=reason,
+                checked_at=result.get("checked_at"),
                 detail=" ".join(filter(None, (result.get("detail"), result.get("rsem_detail")))),
             )
         prefix = "" if raw else "rsem_"
         url = result.get(prefix + "download_url") or ""
         parts = urlparse(url)
         filename = parse_qs(parts.query).get("file", [unquote(parts.path.rsplit("/", 1)[-1])])[0]
+        detail = result.get(prefix + "detail") or ""
+        if not raw and result.get("detail"):
+            detail = f"{detail} Integer source checks. {result['detail']}".strip()
         return cls(
             gse=gse,
             unit="integer" if raw else "rsem_expected",
@@ -93,7 +109,7 @@ class CountEvidence(BaseModel):
             source=result.get(prefix + "source") or "",
             url=url,
             filename=filename,
-            detail=result.get(prefix + "detail") or "",
+            detail=detail,
             level="preview",
             checked_at=result.get("checked_at"),
             **result.get("coverage", {}),
@@ -114,6 +130,8 @@ class CountEvidence(BaseModel):
             "absent": "not_available",
         }
         label = labels.get(self.source, "")
+        if self.absence_reason == "normalized_only":
+            label = "Normalized expression only"
         if estimated and self.source == "submitter_supplementary":
             label = "RSEM supplementary file"
         return {

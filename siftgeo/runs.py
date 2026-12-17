@@ -189,13 +189,21 @@ def results(search, state):
     }
     if "overlap_status" in search:
         summary["overlap_status"] = search["overlap_status"]
+    if "overlap_scope" in search:
+        summary["overlap_scope"] = search["overlap_scope"]
+        comparison = (
+            search.get("overlap_candidates", [])
+            if search["overlap_scope"] == "eligible"
+            else search["candidates"]
+        )
+        summary["overlap_studies"] = len(comparison)
     if search.get("pending_stage"):
         summary["pending_stage"] = search["pending_stage"]
     coverage = overlap.get("summaries", [])
     if search.get("overlap_status") == "pending":
         coverage = [
             {"gse": g, "scope": scope, "status": "Pending"}
-            for g in search["candidates"]
+            for g in search.get("overlap_candidates", search["candidates"])
             for scope in ("New studies", "CRC Atlas")
         ]
     return status, {

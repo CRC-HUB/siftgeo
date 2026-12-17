@@ -18,8 +18,8 @@ DISCOVER = """
       and returns the studies missing from the catalog.</p>
     <p>Watch the live tracker as SiftGeo finds studies, checks selected sample libraries and retrieves
       metadata. In Execution options, choose Run in background to monitor or cancel long searches.</p>
-    <p>Check read overlap now or later to see studies with missing read hashes and studies sharing hashes
-      with CRC Atlas. Complete the check before downloading accepted studies.</p>
+    <p>For RNA-seq screening, SiftGeo checks read overlap for included studies after each batch.
+      Choose Check all candidates now to compare the entire candidate list before screening.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example search results</figcaption>
@@ -42,8 +42,9 @@ SCREEN = """
       biopsies support including the study. When library strategies are selected, the LLM also compares
       the actual method described by the study and samples with those selections, rather than trusting
       the reported GEO strategy alone. Ambiguous evidence goes to manual review.</p>
-    <p>SiftGeo also checks whether raw or RSEM expected counts are available before a study
-      advances to the review tables. Click the accepted, excluded or needs-review bar to see the studies in that outcome.</p>
+    <p>SiftGeo checks for raw integer counts in author-supplied supplementary files first, then in the
+      Series Matrix and finally in NCBI-generated counts. Verified RSEM expected counts are a fallback.
+      Click the accepted, excluded or needs-review bar to see the studies in that outcome.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example screening evidence</figcaption>

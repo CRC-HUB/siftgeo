@@ -191,16 +191,18 @@ class MetadataCacheTests(unittest.TestCase):
             result = app.discover_candidates('query', limit=50, library_sources=('TRANSCRIPTOMIC',))
             self.assertEqual(list(result['metadata']), accessions)
             self.assertEqual(fetch.call_count, 50)
-            self.assertEqual(lookup.call_count, 1)
-            self.assertEqual(len(lookup.call_args.args[0]), 50)
+            lookup.assert_not_called()
+            atlas.assert_not_called()
             self.assertNotIn('Series_contact_name', result['metadata']['GSE1']['series'])
             self.assertIn('Series_supplementary_file_1', result['metadata']['GSE1']['series'])
-            self.assertEqual(result['metadata']['GSE1']['records']['GSM1']['sra']['runs'][0]['Run'], 'SRR1')
+            self.assertNotIn('sra', result['metadata']['GSE1']['records']['GSM1'])
             state = {'rows': {}, 'metadata': {}}
             app.screen_relevance_candidates(accessions, classifier, state, discovery=result,
                                             library_sources=('TRANSCRIPTOMIC',))
             self.assertEqual(fetch.call_count, 50)
             lookup.assert_called_once()
+            self.assertEqual(len(lookup.call_args.args[0]), 50)
+            self.assertEqual(result['metadata']['GSE1']['records']['GSM1']['sra']['runs'][0]['Run'], 'SRR1')
             atlas.assert_called_once()
             self.assertEqual(set(state['rows']), set(accessions))
             self.assertTrue(all(row['decision'] == 'include' for row in state['rows'].values()))
@@ -217,6 +219,9 @@ class MetadataCacheTests(unittest.TestCase):
               patch.object(geo, 'search_accessions', return_value=iter(['GSE1', 'GSE2'])),
               patch.object(geo, 'fetch_series_and_samples', side_effect=fetch)):
             result = app.discover_candidates('query', limit=2)
+            self.assertNotIn('read_overlap', result)
+            app.workflow.finish_retrieval(result, {}, geo=geo, atlas=None, read_records=fetch,
+                                          cache=app.metadata_cache)
         self.assertEqual(result['candidates'], ['GSE1', 'GSE2'])
         self.assertIn('error', result['metadata']['GSE2'])
         self.assertEqual(result['metadata']['GSE1']['records']['GSM1']['sra']['status'], 'unverified')
@@ -269,6 +274,11 @@ class MetadataCacheTests(unittest.TestCase):
             self.assertFalse(test.error)
             result = test.session_state[app.DISCOVERY_RESULT_KEY]
             self.assertEqual(result['candidates'], ['GSE1', 'GSE2'])
+            run_lookup.assert_not_called()
+            self.assertNotIn('read_overlap', result)
+            test.button(key='finish_retrieval').click().run()
+            result = test.session_state[app.DISCOVERY_RESULT_KEY]
+            self.assertEqual(result['overlap_scope'], 'all')
             self.assertEqual(len(result['read_overlap']['pairs']), 5)
             self.assertEqual(app.read_overlap_counts(result['read_overlap'], 2), (1, 2))
             metrics = {metric.label: metric.value for metric in test.metric}

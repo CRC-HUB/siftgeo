@@ -1,4 +1,4 @@
-"""Versioned, positive-only cache shared by the web and CLI screening paths."""
+"""Cache verified sources and confirmed absence for the web and CLI screening paths."""
 
 from contextlib import suppress
 import json
@@ -10,6 +10,13 @@ from . import runs, screening
 from .policy import CountEvidence
 
 COUNT_CACHE_MAX_AGE = 24 * 60 * 60
+
+
+def cacheable(row):
+    proof = row["count_verification"]
+    if proof["status"] == "absent":
+        return proof.get("absence_reason") is not None
+    return proof["status"] == "present" and bool(row["count_evidence"])
 
 
 class CacheRepository:
@@ -37,12 +44,9 @@ class CacheRepository:
             if saved["fingerprint"] == key and 0 <= age < COUNT_CACHE_MAX_AGE:
                 counts = saved["counts"]
                 evidence = CountEvidence.model_validate(counts["count_verification"])
-                if evidence.status == "present" and evidence.gse == path.stem:
-                    row = evidence.as_row()
-                    if row["count_evidence"] and all(
-                        counts.get(k) == row[k] for k in self.checker.geo.COUNT_FIELDS
-                    ):
-                        return row
+                row = evidence.as_row()
+                if evidence.gse == path.stem and cacheable(row) and row == counts:
+                    return row
         except (OSError, ValueError, TypeError, KeyError):
             pass
         return None
@@ -70,6 +74,6 @@ class CacheRepository:
         result = screening.verify_counts(
             self.checker, gse, pace, series=series, records=records, review_preview=review_preview
         )
-        if path and result["raw_counts"] == "Available" and result["count_evidence"]:
+        if path and cacheable(result):
             self.save(path, key, result)
         return result

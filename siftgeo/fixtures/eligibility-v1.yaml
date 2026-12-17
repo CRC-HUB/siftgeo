@@ -1,0 +1,121 @@
+# Fictional accessions and records. The observations are fixed provider inputs.
+# The expected section is never passed to the workflow or simulated classifier.
+version: 1
+kind: synthetic
+studies:
+  GSE900000001:
+    samples:
+      GSM900000001: Primary colon adenocarcinoma
+      GSM900000002: Normal colon epithelium
+    response: [crc_cohort, GSM900000001, Primary colon adenocarcinoma]
+    counts: ncbi
+    expected: {decision: include, unit: integer, conditions: [Tumor, Normal]}
+  GSE900000002:
+    samples:
+      GSM900000002: Normal colon epithelium
+    response: [healthy_colorectal_cohort, GSM900000002, Normal colon epithelium]
+    counts: ncbi
+    expected: {decision: include, unit: integer, conditions: [Normal]}
+  GSE900000003:
+    samples:
+      GSM900000003: Rectal tubular adenoma
+    response: [colorectal_polyp_or_fap_cohort, GSM900000003, Rectal tubular adenoma]
+    counts: rsem
+    expected: {decision: include, unit: rsem_expected, conditions: [Adenoma]}
+  GSE900000004:
+    samples:
+      GSM900000004: Primary colorectal carcinoma
+      GSM900000005: Primary lung adenocarcinoma
+    response: [other_cancer, GSM900000005, Primary lung adenocarcinoma]
+    counts: ncbi
+    expected: {decision: exclude, unit: integer}
+  GSE900000005:
+    samples:
+      GSM900000006: Ulcerative colitis without malignancy
+    response: [other_disease, GSM900000006, Ulcerative colitis]
+    counts: ncbi
+    expected: {decision: exclude, unit: integer}
+  GSE900000006:
+    samples:
+      GSM900000007: Rectal carcinoma
+      GSM900000008: Rectal carcinoma
+    response: [crc_cohort, GSM900000007, Rectal carcinoma]
+    protocol: Bulk RNA sequencing and single-cell RNA sequencing
+    methods: {RNA-Seq: Bulk RNA sequencing, scRNA-seq: single-cell RNA sequencing}
+    counts: ncbi
+    expected: {decision: exclude, unit: integer, actual: mismatch}
+  GSE900000007:
+    samples:
+      GSM900000009: Colon carcinoma
+    response: [crc_cohort, GSM900000009, Colon carcinoma]
+    protocol: Expression profiling
+    methods: {}
+    counts: ncbi
+    expected: {decision: uncertain, unit: integer, actual: uncertain}
+  GSE900000008:
+    samples:
+      GSM900000010: FAP-derived colon organoid
+    response: [colorectal_polyp_or_fap_cohort, GSM900000010, FAP-derived colon organoid]
+    counts: timeout_then_ncbi
+    expected: {first: unverified, decision: include, unit: integer, conditions: [FAP]}
+  GSE900000009:
+    samples:
+      GSM900000011: Primary colorectal carcinoma
+    counts: absent
+    expected: {decision: exclude, unit: unknown, status: absent}
+  GSE900000010:
+    samples:
+      GSM900000012: Rectal carcinoma
+    counts: tpm
+    expected: {decision: unverified, unit: unknown, status: inconclusive}
+  GSE900000011:
+    samples:
+      GSM900000013: Sample A
+    response: [crc_cohort, GSM900000013, Colorectal carcinoma]
+    counts: ncbi
+    expected: {decision: unverified, unit: integer, reason_code: classification_unverified}
+  GSE900000012:
+    samples:
+      GSM900000014: Intestinal lesion of unspecified origin
+    response: [uncertainty, GSM900000014, Intestinal lesion]
+    counts: ncbi
+    expected: {decision: uncertain, unit: integer}
+  GSE900000013:
+    samples:
+      GSM900000015: Colon adenocarcinoma
+      GSM900000016: Normal colon epithelium
+    reported: [RNA-Seq, ATAC-seq]
+    expected: {discovery: mismatch}
+  GSE900000014:
+    samples:
+      GSM900000017: Colon adenocarcinoma
+    reported: ['']
+    expected: {discovery: unverified}
+  GSE900000015:
+    saved: true
+    expected: {discovery: saved}
+  GSE900000016:
+    samples:
+      GSM900000018: Colorectal cancer liver metastasis
+      GSM900000019: Colorectal cancer primary tumor
+    response: [crc_cohort, GSM900000018, Colorectal cancer liver metastasis]
+    counts: ncbi
+    omit_column: GSM900000019
+    missing_hash: GSM900000019
+    expected: {decision: include, unit: integer, missing: [GSM900000019], conditions: [Metastasis, Tumor]}
+  GSE900000017:
+    samples:
+      GSM900000020: Normal human skin
+    response: [no_crc_cohort, GSM900000020, Normal human skin]
+    counts: ncbi
+    expected: {decision: exclude, unit: integer}
+  GSE900000018:
+    samples:
+      GSM900000021: Colon carcinoma
+    counts: fractional
+    expected: {decision: unverified, unit: unknown, status: inconclusive}
+expected_overlap:
+  verified_candidates: 4
+  pairs:
+    - [GSE900000001, GSE900000002, New studies, Partial overlap]
+    - [GSE900000016, GSE900000015, CRC Atlas, Unverified]

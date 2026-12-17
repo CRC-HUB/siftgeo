@@ -138,6 +138,7 @@ ESTIMATED_COUNTS = re.compile(r'(?i)(?<![a-z])(?:quant\.sf|abundance\.tsv|(NumRe
 SINGLE_CELL_COUNTS = re.compile(r'(?i)(?<![a-z])(?:raw|filtered)[ _.-]+feature[ _.-]+bc[ _.-]+matrix(?![a-z])')
 TRANSFORMED_TERMS = (
     r'log(?:2)?[ _.-]?(?:CPM|TPM)|size[ _.-]+factor[ _.-]+normali[sz]ed'
+    r'|log(?:2|10)?[ _.-]*transformed'
     r'|variance[ _.-]+stabili[sz](?:ed|ing|ation)'
 )
 TRANSFORMED = re.compile(rf'(?i)(?<![a-z])(?:{TRANSFORMED_TERMS})(?![a-z])')

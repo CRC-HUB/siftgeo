@@ -148,7 +148,14 @@ app = typer.Typer(
 
 
 @app.command("discover")
-def discover_command(config: Path, output: Path | None = None, defer_overlap: bool = False):
+def discover_command(
+    config: Path,
+    output: Path | None = None,
+    defer_overlap: bool = typer.Option(
+        False,
+        help="Use continue for a manual comparison of all candidates instead of checking included studies after screening.",
+    ),
+):
     """Discover candidates from a YAML file and save a private checkpoint."""
     geo, _, _ = adapters()
     raw = yaml.safe_load(config.read_text(encoding="utf-8-sig"))
@@ -234,6 +241,47 @@ def continue_command(archive: Path):
         search, state, geo=geo, atlas=atlas, cache=cache, read_records=partial(workflow.read_geo_records, geo)
     )
     print(runs.save(found, state))
+
+
+def _report(data, output):
+    text = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+    if output is None:
+        print(text, end="")
+    else:
+        with output.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        print(output)
+
+
+@app.command("review-sheet")
+def review_sheet(archive: Path, output: Path = typer.Option(...)):
+    """Create a blank, blinded CSV for independent study eligibility review."""
+    from .validation import write_sheet
+
+    write_sheet(archive, output)
+    print(output)
+
+
+@app.command()
+def evaluate(
+    archive: Path, reference: Path | None = None, baseline: Path | None = None, output: Path | None = None
+):
+    """Audit original decisions offline. Supply a completed review CSV to score accuracy."""
+    from .validation import evaluate as evaluate_checkpoint
+
+    _report(evaluate_checkpoint(archive, reference, baseline), output)
+
+
+@app.command()
+def benchmark(
+    repeats: int = typer.Option(5, min=1, max=100),
+    workers: int = typer.Option(6, min=1, max=32),
+    output: Path | None = None,
+):
+    """Run the frozen policy cases and measure cold and warm runs without network access."""
+    from .benchmark import benchmark as run_benchmark
+
+    _report(run_benchmark(repeats=repeats, workers=workers), output)
 
 
 @app.command("verify-matrix")

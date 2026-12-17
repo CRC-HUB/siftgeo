@@ -151,6 +151,9 @@ def test_simultaneous_geo_requests_share_one_read_but_no_mutable_data():
 
 
 def test_separate_network_and_model_limits():
+    # Load the SDK before timing worker coordination on a cold Python installation.
+    import openai  # noqa: F401
+
     active = 0
     peak = 0
     lock = Lock()
@@ -206,16 +209,18 @@ def test_fast_count_path_requires_valid_preview_preserves_inventory():
             )
 
         fast = check(None)
-        supplements.assert_not_called()
+        supplements.assert_called_once()
+        assert supplements.call_args.kwargs["inventory"] is False
         assert fast["rsem_status"] == "skipped"
         exhaustive = check(True)
-        assert supplements.call_count == 1
+        assert supplements.call_count == 2
+        assert supplements.call_args.kwargs["inventory"] is True
         for row in fast, exhaustive:
             evidence = CountEvidence.from_checks("GSE1", row)
             assert evidence.preview_sha256 == runs.digest(raw)
             assert evidence.unit == "integer" and evidence.level == "preview" and not evidence.sha256
         invalid = check(None)
-        assert supplements.call_count == 2
+        assert supplements.call_count == 3
         assert CountEvidence.from_checks("GSE1", invalid).status == "inconclusive"
 
 
@@ -451,6 +456,104 @@ def test_cancel_before_model_slot_prevents_a_new_charge():
 
     assert list(workflow.completed_studies(["GSE1", "GSE2"], cancelled, cancel, workers=1)) == []
     client._client.with_options.assert_not_called()
+
+
+def test_cache_only_reuses_confirmed_absence_until_expiry_or_input_or_policy_change():
+    from siftgeo.cache import CacheRepository, COUNT_CACHE_MAX_AGE
+
+    now = 100
+    repository = CacheRepository(checker, ui.relevance, clock=lambda: now)
+    series, samples = records("GSE1", None)
+    absent = dict(has_rna_seq_counts=False, has_rsem_expected_counts=False, detail="checked both sources")
+    normalized = dict(absent, normalized_supplements_only=True)
+
+    def verify():
+        return repository.verify("GSE1", Mock(), series=series, records=samples)
+
+    with patch.object(
+        checker,
+        "check_rna_seq",
+        side_effect=[
+            TimeoutError("offline"),
+            dict(absent, rsem_status="unverified"),
+            normalized,
+            absent,
+            absent,
+            dict(has_rna_seq_counts=True, source="submitter_supplementary"),
+        ],
+    ) as lookup:
+        assert verify()["count_status"] == "lookup_failed"
+        assert verify()["count_status"] == "unverified"
+        first = verify()
+        assert first["count_evidence"] == "Normalized expression only"
+        assert verify() == first and lookup.call_count == 3
+        now += COUNT_CACHE_MAX_AGE
+        second = verify()
+        assert second["count_evidence"] == "" and verify() == second and lookup.call_count == 4
+        samples["GSM1"]["supplementary_file"] = ["https://example.invalid/new.tsv"]
+        assert verify() == second and lookup.call_count == 5
+        with patch.object(screening, "RAW_COUNT_RESULT_VERSION", 1000):
+            assert verify()["raw_counts"] == "Available" and lookup.call_count == 6
+
+
+def test_overlap_tracks_each_screening_batch_and_manual_changes_without_fetching_exclusions():
+    ids = ["GSE1", "GSE2", "GSE3", "GSE4"]
+    state = {"rows": {}, "metadata": {}}
+    classifier = Mock(model="test", provenance=[])
+    decisions = {"GSE1": "include", "GSE2": "exclude", "GSE3": "uncertain", "GSE4": "include"}
+    classifier.classify_relevance.side_effect = lambda study, samples, **kw: {
+        "decision": decisions[study["gse"]],
+        "reason": "fixture",
+    }
+
+    def batch(selected):
+        screening.screen(
+            selected,
+            classifier,
+            state,
+            geo=geo,
+            relevance=ui.relevance,
+            discovery=search,
+            discovery_geo_records=None,
+            completed_studies=workflow.completed_studies,
+            screen_raw_counts=lambda *a, **kw: CountEvidence(
+                gse=a[0], unit="integer", status="present", source="submitter_supplementary"
+            ).as_row(),
+            report=Mock(),
+            refresh=cache.refresh_overlap,
+        )
+
+    with (
+        patch.object(geo, "search_accessions", return_value=iter(ids)),
+        patch.object(ui, "discovery_geo_records", side_effect=records),
+        patch.object(
+            ui.relevance, "candidate_study_and_samples", side_effect=lambda g, s, r: ({"gse": g}, [])
+        ),
+        patch.object(sra, "lookup_runinfo", side_effect=runinfo) as lookup,
+        patch.object(catalog, "read_overlap_catalog", return_value={}) as atlas,
+    ):
+        search = ui.discover_candidates("q", limit=4, run_options={})
+        search["frozen"] = True  # The CLI also screens a retained discovery checkpoint.
+        batch(["GSE2", "GSE3"])
+        assert not lookup.called and not atlas.called
+        batch(["GSE1"])
+        assert search["overlap_candidates"] == ["GSE1"]
+        batch(["GSE4"])
+        assert search["read_overlap"]["candidate_verified"] == 2
+        assert len(search["read_overlap"]["pairs"]) == 1
+        state["manual_decisions"]["GSE3"] = "include"
+        assert workflow.plan_overlap(search, state) and runs.overlap_pending(search)
+        assert "read_overlap" not in search
+        cache.refresh_overlap(search, Mock())
+        assert search["read_overlap"]["candidate_verified"] == 3
+        del state["manual_decisions"]["GSE3"]
+        assert workflow.plan_overlap(search, state)
+        cache.refresh_overlap(search, Mock())
+        assert search["overlap_candidates"] == ["GSE1", "GSE4"]
+        assert [set(c.args[0]) for c in lookup.call_args_list] == [{"SRX1"}, {"SRX4"}, {"SRX3"}]
+        assert "sra" not in search["metadata"]["GSE2"]["records"]["GSM2"]
+        restored, _ = runs.replay(runs.save(search, state))
+        assert restored["read_overlap"]["candidate_verified"] == 2
 
 
 def test_cache_identity_includes_model_and_retained_input_but_ignores_sra():

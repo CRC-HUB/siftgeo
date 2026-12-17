@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from uuid import UUID
 
-from . import runs
+from . import runs, workflow
 
 
 class Journal:
@@ -93,6 +93,8 @@ def recover(path):
             library_skipped=Counter(s for _, s in ordered if s not in ("saved", "candidate")),
         )
     search["metadata"] = {g: search["metadata"][g] for g in search["candidates"] if g in search["metadata"]}
+    if screened:
+        workflow.plan_overlap(search, state)
     old = search["run"]
     runs.begin(
         search, config=old["config"], original=old["original"], widgets=old["widgets"], parent=old["run_id"]

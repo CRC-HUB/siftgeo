@@ -41,7 +41,8 @@ class SearchProgressTests(unittest.TestCase):
                                              on_progress=report)
         self.assertEqual(result["candidates"], ["GSE3"])
         changes = [stage for i, (stage, _) in enumerate(events) if i == 0 or stage != events[i - 1][0]]
-        self.assertEqual(changes, ["catalog", "geo", "libraries", "geo", "libraries", "sra", "results"])
+        self.assertEqual(changes, ["catalog", "geo", "libraries", "geo", "libraries", "results"])
+        self.assertEqual(result["overlap_status"], "awaiting_screening")
         self.assertEqual(events[-1][1], {"seen": 3, "saved": 1, "checked": 2, "matched": 1})
 
     def test_completed_empty_runs_only_show_stages_that_applied(self):

@@ -193,6 +193,7 @@ class RunContracts(unittest.TestCase):
         classifier.classify_relevance.return_value = {"decision": "include", "reason": "Evidence in study"}
         good = {"has_rna_seq_counts": True, "source": "ncbi_generated"}
         with (
+            patch.object(app.supabase_catalog, "read_overlap_catalog", return_value={}),
             patch.object(app.relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=classifier),
             patch.object(
                 app.relevance, "candidate_study_and_samples", side_effect=lambda g, s, r: ({"gse": g}, [])

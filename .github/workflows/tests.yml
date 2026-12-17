@@ -22,7 +22,7 @@ jobs:
       - run: uv sync --locked
       - run: uv pip check
       - run: uv run --locked ruff check .
-      - run: uv run --locked ruff format --check siftgeo app/jobs.py tests/test_policy.py tests/test_run_records.py tests/test_performance.py
+      - run: uv run --locked ruff format --check siftgeo app/jobs.py tests/test_policy.py tests/test_run_records.py tests/test_performance.py tests/test_validation.py
       - run: uv export --locked --no-dev --no-hashes --no-emit-project --output-file requirements.txt --quiet
       - run: git diff --exit-code --ignore-space-at-eol -- requirements.txt
       - run: uv run --locked python -m pytest -q
@@ -30,3 +30,10 @@ jobs:
       - run: uv run --locked python scripts/api_scripts/fetch_geo_data.py search --help
       - run: uv run --locked python scripts/api_scripts/supp_file_checker.py --help
       - run: uv run --locked python scripts/import_atlas_catalog.py --help
+      - name: Run frozen screening benchmarks
+        run: uv run --locked python -m siftgeo benchmark --repeats 5 --output benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: siftgeo-benchmark-${{ runner.os }}
+          path: benchmark.json
+          if-no-files-found: error

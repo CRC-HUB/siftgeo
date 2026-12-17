@@ -12,7 +12,7 @@ from .policy import CountEvidence, classify_candidate
 
 
 SCREENING_RESULT_VERSION = 4
-RAW_COUNT_RESULT_VERSION = 7
+RAW_COUNT_RESULT_VERSION = 9
 
 
 def policy_versions(relevance, strategies):
@@ -44,8 +44,7 @@ def verify_counts(supp_file_checker, gse, pace, *, series, records, review_previ
         )
     except supp_file_checker.LOOKUP_ERRORS as exc:
         return CountEvidence(gse=gse, unit="unknown", status="lookup_failed", detail=str(exc)).as_row()
-    counts = CountEvidence.from_checks(gse, result).as_row()
-    return counts
+    return CountEvidence.from_checks(gse, result).as_row()
 
 
 @contextmanager
@@ -152,11 +151,13 @@ def screen(
                     gse, pace, series=series, records=records, review_preview=classifier.review_count_preview
                 )
         if counts["raw_counts"] != "Available":
-            reason = (
-                "Count verification failed."
-                if counts["count_status"] == "lookup_failed"
-                else "No raw integer counts or RSEM expected counts were verified."
-            )
+            reason = "No raw integer counts or RSEM expected counts were verified."
+            if counts["count_status"] == "lookup_failed":
+                reason = "Count verification failed."
+            elif counts["count_status"] == "unverified":
+                reason = "Could not resolve count availability or units. Review the file checks."
+            elif counts["count_evidence"]:
+                reason = f"{counts['count_evidence']}. {reason}"
             decision = (
                 "unverified" if counts["count_status"] in ("lookup_failed", "unverified") else "exclude"
             )
@@ -243,9 +244,13 @@ def screen(
         totals.update(timings)
     state["screen_timing"] = {"elapsed": perf_counter() - started, "stages": totals, "completed": completed}
     state["batches"][-1].update(completed=completed, interrupted=completed < len(selected))
-    if (
+    if workflow.plan_overlap(discovery, state):
+        if not stop.is_set():
+            refresh(discovery, pace, cancel=stop, journal=journal)
+    elif (
         not stop.is_set()
         and discovery is not None
+        and discovery.get("overlap_scope") != "eligible"
         and "read_overlap" in discovery
         and not discovery.get("frozen")
     ):

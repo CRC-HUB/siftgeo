@@ -132,6 +132,9 @@ def retrieval_controls(discovery):
     if pending:
         st.warning("Discovery paused. Continue retrieval before screening. Completed records will be reused.")
         label = "Continue discovery"
+    elif status == "awaiting_screening":
+        st.info("SRA overlap will be checked automatically for included studies after screening.")
+        label = "Check all candidates now"
     elif status == "pending":
         st.info("Read overlap is pending. Screening can proceed. Check overlap before exporting accepted studies.")
         label = "Check read overlap"
@@ -162,7 +165,8 @@ def render_read_overlap(discovery):
     result = discovery.get('read_overlap')
     if result is None:
         return
-    total = len(discovery['candidates'])
+    total = len(discovery.get('overlap_candidates', discovery['candidates']))
+    scope = 'included' if discovery.get('overlap_scope') == 'eligible' else 'new'
     missing, overlapping = read_overlap_counts(result, total)
     with st.container(key='read_overlap_panel'):
         section_header('Sequencing read overlap')
@@ -171,7 +175,7 @@ def render_read_overlap(discovery):
                      help='Studies with at least one missing or unverifiable sample or run ReadHash.')
         second.metric('New studies overlapping CRC Atlas', f'{overlapping:,}' if overlapping is not None else 'Unavailable',
                       help='Distinct new studies sharing at least one exact, nonempty SRA ReadHash with a saved study.')
-        st.caption(f'Among {total:,} new studies. A study can count in both categories. '
+        st.caption(f'Among {total:,} {scope} studies. A study can count in both categories. '
                    'Overlap is based on available exact run hashes, not individual reads.')
         if overlapping is None:
             if discovery.get('overlap_status') == 'failed':
@@ -305,6 +309,10 @@ def render_uncertain_review(candidates, state, *, expanded=False):
             old_preview = state.pop("catalog_preview", None)
             if old_preview:
                 state["previous_preview"] = old_preview
+            discovery = st.session_state.get(DISCOVERY_RESULT_KEY)
+            if workflow.plan_overlap(discovery, state):
+                with st.spinner("Checking read overlap for included studies"):
+                    metadata_cache.refresh_overlap(discovery, geo.sample_request_pacer())
             checkpoint(state)
             st.session_state[RELEVANCE_RESULT_KEY] = state
             st.rerun()
@@ -957,8 +965,9 @@ def render_search_form():
     with st.expander("Execution options"):
         st.checkbox("Run in background", key="search_background",
                     help="Monitor or cancel discovery, read checks, screening and annotation while they run.")
-        st.checkbox("Check read overlap later", key="search_defer_overlap",
-                    help="Skip SRA and the Atlas read index during discovery. Check them from the results.")
+        st.checkbox("Check read overlap manually", key="search_defer_overlap",
+                    help="By default, SRA runs after eligibility screening for included studies. "
+                         "Select this to check all candidates on demand before export.")
     with st.container(horizontal=True, vertical_alignment="center", key="sift_search_actions"):
         run_search = st.button("Run GEO search", key="run_search", type="primary",
                                icon=":material/search:", disabled=query is None)
@@ -1021,11 +1030,11 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
                 st.text_input("Reviewer ID (optional)", key="reviewer")
                 st.caption("Keep the checkpoint private. It includes retained metadata, model responses and curator evidence.")
                 download = st.empty()
-            retrieval_controls(result)
             overlap_panel = st.container()
             if not result.get("pending_stage"):
                 render_relevance_screen(result, library_strategies=library_strategies)
             with overlap_panel:
+                retrieval_controls(result)
                 render_read_overlap(result)
             if (path := st.session_state.get("checkpoint_path")) and path.is_file():
                 download.download_button("Download private checkpoint", data=path.read_bytes(),

@@ -1,12 +1,11 @@
 """Report downloadable integer raw counts and RSEM expected counts for GEO Series.
 
 Check catalog studies classified exclusively as bulk RNA-seq. Check GEO Series
-Matrix files first, then the NCBI raw counts links and
-submitter-supplied supplementary files. Stream text and Excel previews and classify
-attachments GEO names as RSEM separately from integer raw counts.
-Integer raw and RSEM count availability are each True when a downloadable file
-is verified and False when none is verified. The detail records missing or
-unreadable evidence. Optional normalized expression has its own availability field.
+supplements first, followed by submitter Series Matrices and NCBI raw counts.
+Stream text and Excel previews and track RSEM expected counts separately.
+Integer raw and RSEM count availability are each True for verified counts,
+False for confirmed absence, and None for incomplete or conflicting evidence.
+Optional normalized expression has its own availability field.
 Use --include-normalized to also check for downloadable normalized expression.
 """
 
@@ -133,6 +132,8 @@ COMPACT_RAW_COUNTS = re.compile(r"(?<![a-z])rawcounts?(?![a-z])", re.I)
 RAW_FILENAME = re.compile(r"(?<![a-z0-9])(?:raw|rc)(?![a-z0-9])", re.I)
 DEDUP_COUNT_FILENAME = re.compile(r"(?<![a-z])rmdupcounts?(?![a-z])", re.I)
 EXPRESSION_MATRIX_FILENAME = re.compile(r"(?<![a-z])expression[_. -]*matri(?:x|ces)(?![a-z])", re.I)
+EXPRESSION_TABLE = re.compile(r"(?<![a-z])expressions?(?![a-z])", re.I)
+SUPPLEMENT_CONTENT = re.compile(r"^supplementary files? format and content\s*:", re.I)
 NORMALIZED_FILENAME = re.compile(r"(?<![a-z])(?:norm|scaled)(?![a-z])", re.I)
 COMMENTED_FEATURE_HEADER = re.compile(r"^#(?:ID|Gene(?:[ _]?ID)?)\t", re.I)
 FPKM_AND_COUNTS = re.compile(r"\bfpkm\s*(?:,|/|and)\s*(?:raw\s+)?counts?\b(?!\s+per\b)", re.I)
@@ -169,6 +170,7 @@ FEATURE_LOCATION = re.compile(r"location(?:\s*\([^)]*\))?")
 ENSEMBL_FEATURE = re.compile(r"ENS[A-Z]*(?:G|T)\d+(?:\.\d+)?", re.I)
 REFSEQ_FEATURE = re.compile(r"[NX][MR]_\d+(?:\.\d+)?", re.I)
 STAR_COUNT_ROWS = ("N_unmapped", "N_multimapping", "N_noFeature", "N_ambiguous")
+STAR_COUNT_COLUMNS = ("unstranded count", "forward count", "reverse count")
 
 
 @dataclass(frozen=True)
@@ -178,6 +180,7 @@ class Check:
     url: str = ""
     kind: str = "raw"
     columns: tuple[str, ...] = ()
+    sample_files: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,6 +188,7 @@ class CountChecks:
     raw: Check
     rsem: Check
     normalized: Check = Check(False, "")
+    normalized_only: bool = False
 
     @classmethod
     def shared(cls, available, detail):
@@ -383,7 +387,7 @@ def submitter_counts(accession, pace, *, include_normalized=False):
             with open_download(entry["url"], pace) as response, gzip.GzipFile(fileobj=response) as stream:
                 result = inspect_series_matrix(stream, accession, include_normalized=include_normalized)
         except HTTPError as error:
-            result = Check(False if error.code in {404, 410} else None, f"Download returned HTTP {error.code}")
+            result = Check(None, f"Listed Series Matrix download returned HTTP {error.code}")
         except LOOKUP_ERRORS as error:
             result = Check(None, f"Could not check matrix ({error})")
         if result.available is True:
@@ -467,16 +471,19 @@ def ncbi_matrix_checks(accession, pace, *, need_raw=True, need_normalized=False)
                        for kind in kinds)
         return results
 
-    links.urls["raw"].discard(direct_raw_url)
+    # A failed guess is different from an inaccessible file that GEO actually lists.
+    if "raw" in kinds and direct_raw_url in links.urls["raw"]:
+        links.urls["raw"].remove(direct_raw_url)
+        results["raw"] = Check(None, "GEO lists the NCBI count matrix but its download failed", direct_raw_url)
     for kind in kinds:
-        listed = ncbi_matrix_link(links.urls[kind], kind, pace)
+        listed = ncbi_matrix_link(links.urls[kind], kind, pace, listed=True)
         if kind == "raw" and listed.available is False and results["raw"].available is None:
             continue
         results[kind] = listed
     return results
 
 
-def ncbi_matrix_link(urls, kind, pace):
+def ncbi_matrix_link(urls, kind, pace, *, listed=False):
     label = "raw counts" if kind == "raw" else "normalized expression"
     if not urls:
         return Check(False, f"GEO lists no NCBI-generated Series RNA-seq {label} matrix")
@@ -488,7 +495,7 @@ def ncbi_matrix_link(urls, kind, pace):
                     return Check(True, f"The NCBI {label} file responded with gzip data", url)
             errors.append(f"The NCBI {label} link returned unexpected data")
         except HTTPError as error:
-            if error.code not in {404, 410}:
+            if listed or error.code not in {404, 410}:
                 errors.append(f"NCBI {label} download returned HTTP {error.code}")
         except LOOKUP_ERRORS as error:
             errors.append(f"Could not verify the NCBI {label} file ({error})")
@@ -544,8 +551,10 @@ def inspect_supplementary_table(stream, **options):
             gene = next(rows, [])
             if (all(len(row) == 4 and row[0] == label and all(valid_count(v) for v in row[1:])
                     for row, label in zip(assignments, STAR_COUNT_ROWS))
-                    and len(gene) == 4 and ENSEMBL_FEATURE.fullmatch(gene[0])):
-                labels = ["gene_id", "unstranded count", "forward count", "reverse count"]
+                    and len(gene) == 4 and re.fullmatch(r"[A-Za-z0-9][\w.-]*", gene[0])):
+                # STAR can use gene symbols or accession IDs. The four summary
+                # rows identify the format. The three measurements share a GSM.
+                labels = ["gene_id", *STAR_COUNT_COLUMNS]
                 return inspect_count_rows(chain((labels, gene), rows), **options)
             return Check(None, "Could not verify the STAR ReadsPerGene table layout")
         rows = chain((columns,), rows)
@@ -568,7 +577,7 @@ def matches_sample_column(label, sample_labels):
 
 def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
                       require_count_columns=False, require_raw_column=False, documented_nonraw=False,
-                      allow_paired_count_columns=False, sample_labels=()):
+                      documented_raw=False, allow_paired_count_columns=False, sample_labels=()):
     columns = next(rows, [])
     first = next(rows, [])
     if (columns and first and len(columns) == len(first) and columns[0].strip().casefold() == "sample"
@@ -586,17 +595,30 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
         first = first[1:]
         rows = (values[1:] for values in rows)
     labels = [geo.normalize_seq_text(column.strip()) for column in columns]
-    if len(labels) < 2 or labels[0] not in FEATURE_IDS:
+    # Some workbooks place chromosome coordinates before the gene identifier.
+    feature = next((i for i, label in enumerate(labels) if label in FEATURE_IDS and (label or i == 0)), None)
+    if len(labels) < 2 or feature is None or any(label not in FEATURE_ANNOTATIONS for label in labels[:feature]):
         return Check(None, "Could not verify a feature-by-sample table header")
+    # Some RSEM exports also carry separately labeled raw integer columns.
+    # Never promote expected counts merely because the preview happens to be integral.
+    if rsem and any(documented_raw_counts(label) for label in labels[1:]):
+        raw_rows, rows = tee(rows)
+        integer = verify_count_rows(chain((columns, first), raw_rows), require_raw_column=True,
+                                    require_count_columns=True, documented_raw=True)
+        if integer.available is True:
+            return integer
     expected_columns = [index for index, label in enumerate(labels[1:], 1) if label in RSEM_COUNT_COLUMNS]
     if require_expected_column and not expected_columns:
         return Check(None, "The table lacks a labeled RSEM expected count column")
     data_columns = [index for index, label in enumerate(labels[1:], 1)
                     if label not in FEATURE_ANNOTATIONS and not FEATURE_LOCATION.fullmatch(label)]
+    if not data_columns:
+        return Check(None, "The table has no identifiable data columns")
+    normalized_columns = {i for i in data_columns if geo.NORMALIZED.search(columns[i])}
     estimated_columns = {index for index in data_columns if labels[index] in ESTIMATED_READ_COLUMNS
                          or labels[index].endswith((" numreads", " num reads"))}
     derived_columns = {index for index in data_columns
-                       if index in estimated_columns or geo.NORMALIZED.search(columns[index])
+                       if index in estimated_columns or index in normalized_columns
                        or DERIVED_COUNT_COLUMN.search(labels[index]) or STATISTIC_COLUMN.fullmatch(labels[index])}
     count_label = EXPLICIT_RAW_COLUMN if require_raw_column else COUNT_COLUMN
     paired_counts = set()
@@ -612,12 +634,21 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
         indices = expected_columns
     elif count_columns:
         indices = count_columns
+    elif normalized_columns and all(i in normalized_columns or STATISTIC_COLUMN.fullmatch(labels[i])
+                                    for i in data_columns):
+        if rsem or documented_raw or any(EXPLICIT_RAW_COLUMN.search(labels[i]) for i in normalized_columns):
+            return Check(None, "Normalized column labels conflict with the reported counts")
+        indices = sorted(normalized_columns)
+        needs_labels = True
+        documented_nonraw = True
     else:
         indices = [index for index in data_columns if index not in derived_columns]
         needs_labels = require_count_columns or require_raw_column or bool(derived_columns)
         if (sample_labels and not (rsem or require_raw_column or documented_nonraw or derived_columns)
                 and all(matches_sample_column(labels[index], sample_labels) for index in indices)):
             needs_labels = False
+    if not count_columns and not rsem and documented_nonraw and (documented_raw or expected_columns):
+        return Check(None, "The reported counts conflict with normalized expression evidence")
     if not indices:
         detail = "The table lacks labeled count columns"
         if estimated_columns:
@@ -626,20 +657,23 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
         return Check(False if documented_nonraw or only_estimates else None, detail)
     populated = set()
     rows_seen = 0
+    normalized_preview = needs_labels and documented_nonraw
     for values in chain((first,), rows) if first else ():
-        if len(values) != len(labels) or not values[0].strip():
+        if len(values) != len(labels) or not values[feature].strip():
             return Check(None, "The table preview contains a malformed feature row")
         for index in indices:
             cell = values[index].strip()
             if cell.upper() in MISSING_VALUES:
                 continue
-            if not valid_count(cell, integer=not rsem):
+            if normalized_preview:
+                if not valid_count(cell, integer=False, nonnegative=False):
+                    return Check(None, "The documented expression table contains a nonnumeric value")
+            elif not valid_count(cell, integer=not rsem):
                 unit = "nonnegative number" if rsem else "nonnegative integer"
                 detail = (f"The table preview is inconsistent with its documented count units. "
-                          f"{cell[:40]!r} in {columns[index][:60]!r} for {values[0][:60]} is not a {unit}")
+                          f"{cell[:40]!r} in {columns[index][:60]!r} for {values[feature][:60]} is not a {unit}")
                 if needs_labels and require_raw_column:
                     detail = "The table lacks labeled count columns. " + detail
-                    return Check(False if documented_nonraw else None, detail)
                 return Check(None, detail)
             populated.add(index)
         rows_seen += 1
@@ -648,10 +682,13 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
     if not populated:
         return Check(None, "The table preview contains no numerical counts")
     if needs_labels:
-        value_type = "numerical" if rsem else "integer"
+        value_type = "numerical" if rsem or normalized_preview else "integer"
         detail = f"The table lacks labeled count columns. Streamed {rows_seen} feature rows with {value_type} values"
         if documented_nonraw:
-            return Check(False, detail + ". No separately labeled raw-count column was found")
+            if normalized_columns:
+                detail += ". The table contains normalized expression columns"
+            return Check(False, detail + ". No separately labeled raw-count column was found",
+                         kind="normalized" if normalized_columns else "raw")
         return Check(None, detail + ". Count units remain unverified")
     unit = "RSEM expected counts" if rsem else "raw integer RNA-seq counts"
     column_names = " | ".join(columns[index] for index in sorted(populated)[:6])
@@ -659,7 +696,7 @@ def verify_count_rows(rows, *, rsem=False, require_expected_column=False,
         column_names += f" | (+{len(populated) - 6} additional columns)"
     columns_label = "column" if len(populated) == 1 else "columns"
     return Check(True, f"Streamed {rows_seen} feature rows and verified {unit} in {len(populated)} {columns_label} ({column_names})",
-                 columns=tuple(columns[i] for i in sorted(populated)))
+                 kind="rsem" if rsem else "raw", columns=tuple(columns[i] for i in sorted(populated)))
 
 
 def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_column=False, sample_labels=()):
@@ -714,11 +751,12 @@ def verify_reviewed_count_rows(rows, selection, *, rsem=False, require_expected_
     return checked
 
 
-def inspect_sparse_counts(stream):
+def inspect_sparse_counts(stream, *, documented_nonraw=False):
     lines = matrix_lines(stream)
     header = next(lines, "").split()
-    if header[:4] != ["%%MatrixMarket", "matrix", "coordinate", "integer"]:
-        return Check(None, "Could not verify an integer Matrix Market header")
+    types = {"integer", "real"} if documented_nonraw else {"integer"}
+    if len(header) < 4 or header[:3] != ["%%MatrixMarket", "matrix", "coordinate"] or header[3] not in types:
+        return Check(None, "Could not verify the Matrix Market header and units")
     entries = (line.split() for line in lines if line.strip() and not line.startswith("%"))
     dimensions = next(entries, [])
     if len(dimensions) != 3 or any(not value.isdigit() or int(value) < 1 for value in dimensions):
@@ -728,8 +766,10 @@ def inspect_sparse_counts(stream):
         entry = next(entries, [])
         if (len(entry) != 3 or any(not value.isdigit() for value in entry[:2])
                 or not 1 <= int(entry[0]) <= features or not 1 <= int(entry[1]) <= samples
-                or not valid_count(entry[2])):
+                or not valid_count(entry[2], integer=header[3] == "integer", nonnegative=not documented_nonraw)):
             return Check(None, "The sparse matrix preview has an invalid count entry")
+    if documented_nonraw:
+        return Check(False, "The sparse matrix is documented as non-raw expression")
     return Check(True, "Documented raw RNA-seq counts and integer sparse entries inspected")
 
 
@@ -752,27 +792,40 @@ def inspect_workbook_sheets(names, read_rows, *, rsem=False, **options):
     issues = []
     ruled_out = []
     has_normalized_sheet = any(is_normalized_filename(name) for name in names)
-    for name in names:
+    fallback = None
+    for name in sorted(names, key=lambda name: not documented_raw_counts(name)):
         rows = (["" if value is None else str(value) for value in row]
                 for row in read_rows(name) if any(value is not None and value != "" for value in row))
         sheet_options = options.copy()
         title = geo.normalize_seq_text(name)
-        if not rsem:
+        raw_sheet = documented_raw_counts(title) and not (is_normalized_filename(title) or RSEM.search(title))
+        rsem_sheet = not raw_sheet and (rsem or rsem_count_evidence(title))
+        if raw_sheet:
+            sheet_options["require_expected_column"] = False
+        if not rsem_sheet:
             if (is_normalized_filename(title) or ESTIMATED_COUNT_UNITS.search(title)
                     or RSEM.search(title) or OTHER_ESTIMATOR.search(title) or RAW_NOT_PROVIDED.search(title)):
                 sheet_options["require_raw_column"] = True
                 if not documented_raw_counts(title):
                     sheet_options["documented_nonraw"] = True
-            elif documented_raw_counts(title) or WORKSHEET_RAW_READS.search(title):
+            elif (documented_raw_counts(title) or WORKSHEET_RAW_READS.search(title)
+                  or (title in {"count", "counts"} and has_normalized_sheet)):
+                # A workbook can separate raw and normalized values by sheet.
                 sheet_options["require_count_columns"] = False
-            elif title in {"count", "counts"} and has_normalized_sheet:
-                # This workbook separates the count and normalized matrices.
-                sheet_options["require_count_columns"] = False
-        result = inspect_count_rows(rows, rsem=rsem, **sheet_options)
+                sheet_options["require_raw_column"] = False
+                sheet_options["documented_nonraw"] = False
+                sheet_options["documented_raw"] = True
+        result = inspect_count_rows(rows, rsem=rsem_sheet, **sheet_options)
         if result.available:
-            return Check(True, f"Excel worksheet {name!r}. {result.detail}", columns=result.columns)
+            proof = Check(True, f"Excel worksheet {name!r}. {result.detail}", kind=result.kind, columns=result.columns)
+            if result.kind == "raw":
+                return proof
+            fallback = fallback or proof
+            continue
         findings = ruled_out if result.available is False else issues
         findings.append(f"{name!r} ({result.detail})")
+    if fallback:
+        return fallback
     detail = geo.summarize_filenames([*issues, *ruled_out]) or "no worksheets"
     return Check(False if ruled_out and not issues else None, f"Excel preview found {detail}")
 
@@ -833,7 +886,9 @@ def inspect_attachment_stream(stream, name, **options):
         if SPARSE_MATRIX.search(name):
             if options.get("rsem"):
                 return Check(None, "Could not verify RSEM expected counts in a sparse matrix preview")
-            return inspect_sparse_counts(table)
+            if options.get("documented_raw") and options.get("documented_nonraw"):
+                return Check(None, "Conflicting units were reported for the sparse matrix")
+            return inspect_sparse_counts(table, documented_nonraw=options.get("documented_nonraw", False))
         return inspect_supplementary_table(table, **options)
 
 
@@ -874,7 +929,7 @@ def inspect_supplementary_attachment(entry, pace, **options):
                 issues.append(f"{filename} ({error})")
                 continue
             if result.available is True:
-                return Check(True, f"ZIP member {filename}. {result.detail}", columns=result.columns)
+                return Check(True, f"ZIP member {filename}. {result.detail}", kind=result.kind, columns=result.columns)
             findings = ruled_out if result.available is False else issues
             findings.append(f"{filename} ({result.detail})")
     detail = geo.summarize_filenames([*issues, *ruled_out]) or "no supported count tables"
@@ -886,6 +941,17 @@ def supplementary_file_notes(filename, notes):
     aliases = {filename, original, re.sub(r"\.gz$", "", original, flags=re.I)}
     pattern = r"(?<!\w)(?:" + "|".join(re.escape(alias) for alias in aliases if alias) + r")(?!\w)"
     return [note for note in notes if re.search(pattern, note, re.I)]
+
+
+def shared_expression_note(description, candidates):
+    """Link a shared format statement only to a uniform set of expression tables."""
+    if (not SUPPLEMENT_CONTENT.match(description) or not geo.NORMALIZED.search(description)
+            or geo.COUNT_PATTERN.search(description) or RSEM.search(description)):
+        return False
+    if not all(SUPPLEMENTARY_TABLE.search(name) and EXPRESSION_TABLE.search(name)
+               and not count_filename_hint(name) and not RSEM.search(name) for name in candidates):
+        return False
+    return len({Path(name.casefold().removesuffix(".gz")).suffix for name in candidates}) == 1
 
 
 def generic_file_notes(filename, notes, filenames):
@@ -905,7 +971,7 @@ def generic_file_notes(filename, notes, filenames):
                 candidates = [name for name in candidates if name.casefold().removesuffix(".gz").endswith(suffix)]
             if not geo.NORMALIZED.search(description):
                 candidates = [name for name in candidates if not geo.NORMALIZED.search(name)]
-            if candidates == [filename]:
+            if filename in candidates and (len(candidates) == 1 or shared_expression_note(description, candidates)):
                 matching.append(description.strip())
     return matching
 
@@ -1041,9 +1107,13 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
     if not entries:
         return (CountChecks.shared(None, " | ".join(uncertain)) if uncertain
                 else CountChecks.shared(False, "GEO lists no supplementary files that could contain a count matrix"))
-    entries.sort(key=lambda entry: not (
-        SPARSE_MATRIX.search(entry["filename"]) or RSEM.search(entry["filename"])
-        or RSEM_RESULT.search(entry["filename"]) or count_filename_hint(entry["filename"])))
+    def source_order(entry):
+        name = entry["filename"]
+        if RSEM.search(name) or RSEM_RESULT.search(name):
+            return 2
+        return 0 if SPARSE_MATRIX.search(name) or geo.STAR_COUNTS.search(name) or count_filename_hint(name) else 1
+
+    entries.sort(key=source_order)
 
     notes_by_sample = {gsm: split_notes([geo.field_values(sample, ("data_processing",))])
                        for gsm, sample in samples.items()}
@@ -1078,7 +1148,9 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
         needed.add("normalized")
     issues = {kind: uncertain.copy() for kind in needed}
     excluded = []
+    normalized_files = 0
     found = {}
+    per_sample = {"raw": {}, "rsem": {}}
     review_candidate = None
     for entry in entries:
         if needed <= found.keys():
@@ -1158,7 +1230,7 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             else:
                 excluded.append(f"{name} (described as normalized or without raw counts){description}")
             continue
-        if kind not in needed or kind in found:
+        if kind not in needed or kind in found or owner in per_sample[kind]:
             continue
         if not rna_file:
             issues[kind].append(f"{name} (could not confirm the file belongs to the RNA-seq assay)")
@@ -1194,10 +1266,17 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
                                     and (units is True or documented_raw_counts(name)))
         review_samples = () if documented_units else preview_options.get("sample_labels", ())
         previews = []
-        if (review_preview is not None and review_candidate is None and not ({"raw", "rsem"} & found.keys())
+        if (review_preview is not None and "raw" not in found
+                and (review_candidate is None or (kind == "raw" and review_candidate[1] == "rsem"))
                 and (documented_units or review_samples)):
             def keep_first_preview(rows):
                 if len(rows) < 2 or previews:
+                    return
+                # A model can resolve an ambiguous layout, but cannot repair
+                # invalid values under already identified sample columns.
+                header = [geo.normalize_seq_text(cell) for cell in rows[0]]
+                if (documented_units and not rsem and len(header) > 1 and header[0] in FEATURE_IDS
+                        and all(label in sample_labels for label in header[1:])):
                     return
                 if documented_units or any(
                     matches_sample_column(geo.normalize_seq_text(cell), review_samples)
@@ -1210,21 +1289,35 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
                                                        require_count_columns=require_count_columns,
                                                        require_raw_column=require_raw_column,
                                                        documented_nonraw=declared_nonraw,
+                                                       documented_raw=bool(raw_description or documented_raw_counts(name)),
                                                        allow_paired_count_columns=allow_paired_count_columns,
                                                        **preview_options)
         except HTTPError as error:
-            if error.code not in {404, 410}:
-                issues[kind].append(f"{name} (download returned HTTP {error.code}){description}")
+            issues[kind].append(f"{name} (listed file download returned HTTP {error.code}){description}")
             continue
         except LOOKUP_ERRORS as error:
             issues[kind].append(f"{name} (could not preview file: {error}){description}")
             continue
         if result.available is True:
+            # Column and worksheet validation can establish a more specific unit
+            # than the outer filename, including integer counts in an RSEM file.
+            kind = result.kind
+            if kind not in needed or kind in found or owner in per_sample[kind]:
+                continue
+            if not valid_study_columns(result, {owner} if owner != accession else sample_records):
+                issues[kind].append(f"{name} (duplicate or unrelated GSM columns)")
+                continue
+            if owner != accession and (len(result.columns) == 1 or result.columns == STAR_COUNT_COLUMNS):
+                per_sample[kind][owner] = (entry["url"], result.detail)
+                if not inventory and kind == "raw" and per_sample[kind].keys() == expected - other_samples:
+                    break
+                continue
             found[kind] = Check(True, f"{name}. {result.detail}{description}", entry["url"], columns=result.columns)
-            if needed <= found.keys() or (not inventory and kind == "raw" and
-                                         valid_study_columns(result, sample_records)):
+            if needed <= found.keys() or (not inventory and kind == "raw"):
                 break
         elif result.available is False:
+            if normalized_name or normalized_notes or result.kind == "normalized":
+                normalized_files += 1
             reason = "documented as normalized or without raw counts. " if declared_nonraw else ""
             excluded.append(f"{name} ({reason}{result.detail}){description}")
         else:
@@ -1232,7 +1325,16 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             if previews:
                 review_candidate = (entry, kind, evidence[:4] + count_methods[:2], previews[0],
                                     expected_column, review_samples)
-    if review_candidate is not None and not ({"raw", "rsem"} & found.keys()):
+    for unit, files in per_sample.items():
+        if not files or unit in found:
+            continue
+        first_url, example = next(iter(files.values()))
+        detail = f"Verified previews of {len(files)} sample-specific files by GEO accession. {example}"
+        if issues.get(unit):
+            detail += ". Other checks. " + geo.summarize_filenames(issues[unit])
+        found[unit] = Check(True, detail, first_url, kind=unit, columns=tuple(files),
+                            sample_files=tuple((gsm, url) for gsm, (url, _) in files.items()))
+    if review_candidate is not None and "raw" not in found and review_candidate[1] not in found:
         entry, kind, evidence, rows, expected_column, review_samples = review_candidate
         preview = {
             "accession": accession, "filename": entry["filename"][:160], "count_units": kind,
@@ -1257,7 +1359,9 @@ def supplementary_counts(accession, pace, *, need_raw=True, need_rsem=True, need
             if excluded and kind != "normalized":
                 detail += ". " + geo.summarize_filenames(excluded)
             found[kind] = Check(None if unresolved else False, detail)
-    return CountChecks(**found)
+    normalized_only = (0 < normalized_files == len(excluded)
+                       and found["raw"].available is False and found["rsem"].available is False)
+    return CountChecks(**found, normalized_only=normalized_only)
 
 
 def availability_fields(checks, *, binary_label=None):
@@ -1293,72 +1397,69 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
     if inventory is None:
         inventory = not infer_sample_counts
     inventory = inventory or include_normalized
-    series_options = {"include_normalized": True} if include_normalized else {}
-    series = (CountChecks.shared(False, "Check skipped")
-              if skip_series_matrix else submitter_counts(accession, pace, **series_options))
-    if series.raw.available is True and not valid_study_columns(series.raw, sample_records):
-        series = CountChecks(Check(None, "Duplicate or unrelated GSM columns", series.raw.url),
-                             series.rsem, series.normalized)
-    raw = [("Series Matrix", "submitter_series_matrix", series.raw)]
-    rsem = [("Series Matrix", "submitter_series_matrix", series.rsem)]
-    normalized = [("Series Matrix", "submitter_series_matrix", series.normalized)]
-    need_normalized = include_normalized and series.normalized.available is not True
-    if include_normalized and (series.raw.available is not True or need_normalized):
-        ncbi = ncbi_matrix_checks(accession, pace, need_raw=series.raw.available is not True,
-                                  need_normalized=need_normalized)
-        if "raw" in ncbi:
-            raw.append(("NCBI", "ncbi_generated", ncbi["raw"]))
+    # Look for submitter counts before probing any NCBI-generated matrix. RSEM
+    # is a fallback even when we encounter it first.
+    supplement = supplementary_counts(
+        accession, pace, need_normalized=include_normalized, verify_rsem=verify_rsem,
+        review_preview=review_preview, series_metadata=series_metadata, sample_records=sample_records,
+        infer_sample_counts=infer_sample_counts, inventory=inventory,
+    )
+    raw = []
+    rsem = []
+    normalized = []
+
+    def add_source(label, source, checks):
+        for group, check in ((raw, checks.raw), (rsem, checks.rsem)):
+            if check.available is True and not valid_study_columns(check, sample_records):
+                check = Check(None, "Duplicate or unrelated GSM columns", check.url)
+            group.append((label, source, check))
+        if include_normalized:
+            normalized.append((label, source, checks.normalized))
+
+    def missing(group):
+        return not any(check.available is True for _, _, check in group)
+
+    add_source("Supplementary", "submitter_supplementary", supplement)
+    if skip_series_matrix:
+        add_source("Series Matrix", "submitter_series_matrix", CountChecks.shared(False, "Check skipped"))
+    elif missing(raw) or inventory:
+        series_options = {"include_normalized": True} if include_normalized else {}
+        add_source("Series Matrix", "submitter_series_matrix", submitter_counts(accession, pace, **series_options))
+
+    need_raw = missing(raw)
+    need_normalized = include_normalized and missing(normalized)
+    coverage = {}
+    if need_raw or need_normalized:
+        if include_normalized:
+            ncbi = ncbi_matrix_checks(accession, pace, need_raw=need_raw, need_normalized=need_normalized)
+        else:
+            ncbi = {"raw": ncbi_counts(accession, pace)}
         if "normalized" in ncbi:
             normalized.append(("NCBI", "ncbi_generated", ncbi["normalized"]))
-    elif series.raw.available is not True:
-        raw.append(("NCBI", "ncbi_generated", ncbi_counts(accession, pace)))
-    coverage = {}
-    if raw[-1][1] == "ncbi_generated" and raw[-1][2].available is True:
-        # The two-byte probe establishes reachability only. Validate actual bytes separately.
-        link = raw[-1][2]
-        try:
-            with open_download(link.url, pace) as stream:
-                coverage = inspect_matrix(stream, sample_records, preview_rows=PREVIEW_ROWS)
-            proof = Check(True, "NCBI header and integer count preview validated", link.url)
-        except LOOKUP_ERRORS as error:
-            proof = Check(None, f"NCBI count preview unavailable ({error})", link.url)
-        raw[-1] = ("NCBI", "ncbi_generated", proof)
-    need_raw = raw[-1][2].available is not True
-    need_rsem = series.rsem.available is not True and (inventory or need_raw)
-    need_normalized = include_normalized and normalized[-1][2].available is not True
-    if need_raw or need_rsem or need_normalized:
-        supplement_options = {} if inventory else {"inventory": False}
-        if verify_rsem:
-            supplement_options["verify_rsem"] = True
-        if infer_sample_counts:
-            supplement_options["infer_sample_counts"] = True
-        if review_preview is not None and need_raw and need_rsem:
-            supplement_options["review_preview"] = review_preview
-        if series_metadata is not None:
-            supplement_options["series_metadata"] = series_metadata
-        if sample_records is not None:
-            supplement_options["sample_records"] = sample_records
-        supplement = supplementary_counts(accession, pace, need_raw=need_raw, need_rsem=need_rsem,
-                                          need_normalized=need_normalized, **supplement_options)
         if need_raw:
-            raw.append(("Supplementary", "submitter_supplementary", supplement.raw))
-        if need_rsem:
-            rsem.append(("Supplementary", "submitter_supplementary", supplement.rsem))
-        if need_normalized:
-            normalized.append(("Supplementary", "submitter_supplementary", supplement.normalized))
+            link = ncbi["raw"]
+            proof = link
+            if link.available is True:
+                # A successful link probe alone cannot displace a validated RSEM fallback.
+                try:
+                    with open_download(link.url, pace) as stream:
+                        coverage = inspect_matrix(stream, sample_records, preview_rows=PREVIEW_ROWS)
+                    proof = Check(True, "NCBI header and integer count preview validated", link.url)
+                except LOOKUP_ERRORS as error:
+                    proof = Check(None, f"NCBI count preview unavailable ({error})", link.url)
+            raw.append(("NCBI", "ncbi_generated", proof))
     if sample_records is not None:
         for group in (raw, rsem):
-            for i, (label, source, check) in enumerate(group):
+            for _, _, check in group:
                 if check.available is not True:
                     continue
                 if check.columns:
                     ids = [c.strip().upper() for c in check.columns]
                     unmapped = [c for c in check.columns if not re.fullmatch(r"GSM[0-9]+", c.strip(), re.I)]
-                    if not valid_study_columns(check, sample_records):
-                        group[i] = (label, source, Check(None, "Duplicate or unrelated GSM columns", check.url))
-                        continue
                     coverage = {"expected_samples":len(sample_records), "observed_samples":len(ids),
                                 "unresolved_columns":unmapped}
+                    if check.sample_files:
+                        coverage["sample_files"] = dict(check.sample_files)
                     if not unmapped:
                         coverage.update(missing_samples=sorted(set(sample_records)-set(ids)),
                                         extra_samples=sorted(set(ids)-set(sample_records)))
@@ -1376,6 +1477,9 @@ def check_rna_seq(accession, pace, *, include_normalized=False, skip_series_matr
                       rsem_detail="Additional RSEM sources were not inventoried after raw count verification.")
     if sample_records is not None:
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
+        if (supplement.normalized_only and result["has_rna_seq_counts"] is False
+                and result["has_rsem_expected_counts"] is False):
+            result["normalized_supplements_only"] = True
     if coverage and sample_records is not None:
         result["coverage"] = coverage
     if include_normalized:
