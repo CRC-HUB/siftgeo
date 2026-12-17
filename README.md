@@ -16,11 +16,13 @@ SiftGeo checked the available count files and the study descriptions. **3 studie
 
 ![Pilot screening results for all ten studies. The chart shows 3 accepted, 7 excluded and 0 needing review.](docs/images/outcomes.jpg)
 
-## What the RNA-Seq label can miss
+## Why a leukemia study appeared in the search
 
-A separate [fictional example](siftgeo/fixtures/eligibility-v1.yaml) shows why the study design matters. GSE900000006 lists RNA-Seq and has read counts, but the authors describe **both bulk and single-cell RNA sequencing**. SiftGeo highlights the evidence behind the exclusion.
+The [GEO summary for GSE302061](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE302061) mentions colon cancer because the broader project compared several cancer types. The RNA-seq series passed SiftGeo’s sequencing and count checks.
 
-![The study design for fictional study GSE900000006 mentions both bulk RNA sequencing and single-cell RNA sequencing.](docs/images/evidence.jpg)
+All ten sample records in this series identified **acute myeloid leukemia (AML)**. The researchers sequenced primary AML specimens and AML cell lines, so SiftGeo excluded the series from the colorectal cancer shortlist.
+
+![SiftGeo’s screening rationale for GSE302061. All profiled samples were from acute myeloid leukemia.](docs/images/evidence.jpg)
 
 *Searching GEO does not use OpenAI. Screening and preparing review tables can incur API charges.*
 
