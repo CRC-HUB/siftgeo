@@ -137,7 +137,7 @@ class ConditionCountTests(unittest.TestCase):
         result = self.result([axis], ['Material'])
         invalid = self.response(result)
         citation.update(field='overall_design', quote='Compare biopsies with organoids')
-        transport = Mock(side_effect=[invalid, self.response(result)])
+        transport = Mock(side_effect=[invalid, self.response({'citation_0': citation})])
         with TemporaryDirectory() as cache:
             classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
             answer = classifier.classify_with_samples(study, self.samples)
@@ -145,7 +145,12 @@ class ConditionCountTests(unittest.TestCase):
             self.assertEqual(answer[1], {'GSM1': 'Biopsy', 'GSM2': 'Biopsy', 'GSM3': 'Organoid', 'GSM4': 'Organoid'})
             self.assertEqual(classifier.classify_with_samples(study, self.samples), answer)
             first, retry = [call.args[0] for call in transport.call_args_list]
-            self.assertEqual(first['input'], retry['input'])
+            retried = json.loads(retry['input'])
+            jobs = retried.pop('citation_requests')
+            self.assertEqual(json.loads(first['input']), retried)
+            self.assertEqual(list(jobs), ['citation_0'])
+            self.assertEqual(retry['text']['format']['name'], 'geo_citation_repair')
+            self.assertEqual(list(retry['text']['format']['schema']['properties']), ['citation_0'])
             self.assertIn('axes[0].contrasts[0].evidence[0]', retry['instructions'])
             self.assertIn('invalid GSE field', retry['instructions'])
             self.assertNotIn('a generated comparison', retry['instructions'])
@@ -153,13 +158,70 @@ class ConditionCountTests(unittest.TestCase):
             self.assertIn('validation_error', failed)
             self.assertEqual(corrected['attempt'], 2)
             self.assertTrue(hit['cache'])
-            self.assertEqual(hit['record']['prompt_sha256'], corrected['prompt_sha256'])
+            self.assertEqual(hit['record']['prompt_sha256'], failed['prompt_sha256'])
+            self.assertEqual(hit['record']['citation_repair']['prompt_sha256'], corrected['prompt_sha256'])
             self.assertEqual(hit['record']['classification'], result)
+
+    def test_one_repair_for_multiple_slots_preserves_valid_quotes_and_assignments(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [2, 3]})
+        result = self.result([axis], ['Material'])
+        result['study_category'][0]['evidence'] = []
+        axis['groups'][0]['evidence'].append({'gsm': '', 'field': 'overall_design', 'quote': 'incorrect'})
+        patch = {'citation_0': self.title_evidence(1), 'citation_1': self.title_evidence(1)}
+        transport = Mock(side_effect=[self.response(result), self.response(patch)])
+        with TemporaryDirectory() as cache:
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            classifier.classify_with_samples(study, self.samples)
+            self.assertEqual(classifier.provenance[1]['repair_paths'], [
+                'study_category[0].evidence[0]', 'axes[0].groups[0].evidence[1]'])
+            result['study_category'][0]['evidence'] = [patch['citation_0']]
+            axis['groups'][0]['evidence'][1] = patch['citation_1']
+            cached = json.loads(next(Path(cache).glob('*.json')).read_text(encoding='utf-8'))
+            self.assertEqual(cached['classification'], result)
+
+    def test_repair_cannot_rewrite_a_claim_or_move_a_named_sample_citation(self):
+        axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [2, 3]})
+        axis['groups'][0]['evidence'][0]['quote'] = 'invented'
+        bad = self.response(self.result([axis], ['Material']))
+        for patch in ({'citation_0': self.title_evidence(0), 'axes': []},
+                      {'citation_0': self.title_evidence(1)}, {'citation_0': self.title_evidence(3)},
+                      {'citation_0': None}):
+            with self.subTest(patch=patch), TemporaryDirectory() as cache:
+                transport = Mock(side_effect=[bad, self.response(patch)])
+                classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+                with self.assertRaises(LLMClassificationError):
+                    classifier.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+                self.assertEqual(transport.call_count, 2)
+                self.assertFalse(list(Path(cache).iterdir()))
+
+    def test_structural_error_prevents_repair_even_if_a_quote_also_failed(self):
+        axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [1, 2, 3]})
+        axis['groups'][0]['evidence'][0]['quote'] = 'invented'
+        transport = Mock(return_value=self.response(self.result([axis], ['Material'])))
+        with TemporaryDirectory() as cache:
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            with self.assertRaisesRegex(LLMClassificationError, 'overlapping'):
+                classifier.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+            transport.assert_called_once()
+
+    def test_pending_citation_cannot_bypass_required_contrast_design_evidence(self):
+        axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [2, 3]})
+        axis['contrasts'] = [{'basis': 'explicit', 'groups': ['Biopsy', 'Organoid'], 'evidence': []}]
+        transport = Mock(side_effect=[self.response(self.result([axis], ['Material'])),
+                                      self.response({'citation_0': self.title_evidence(1)})])
+        with TemporaryDirectory() as cache:
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            with self.assertRaisesRegex(LLMClassificationError, 'requires overall-design evidence'):
+                classifier.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+            self.assertEqual(transport.call_count, 2)
+            self.assertFalse(list(Path(cache).iterdir()))
 
     def test_repeated_unsupported_quote_has_one_retry_and_no_cache(self):
         axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [2, 3]})
         axis['groups'][0]['evidence'][0]['quote'] = 'not a source excerpt'
-        transport = Mock(return_value=self.response(self.result([axis], ['Material'])))
+        transport = Mock(side_effect=[self.response(self.result([axis], ['Material'])),
+                                      self.response({'citation_0': axis['groups'][0]['evidence'][0]})])
         with TemporaryDirectory() as cache:
             classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
             with self.assertRaisesRegex(LLMClassificationError, 'GSE1: .*quote is not present'):
@@ -217,6 +279,85 @@ class ConditionCountTests(unittest.TestCase):
             'Treatment: Treated + Exposure: Exposed',
         ])
         self.assertEqual(columns['n_of_conditions'], 3)
+
+    def test_matching_author_labels_are_independent_of_procedural_interpretation(self):
+        for sample, label in zip(self.payload['samples'], ['mock', 'MOCK', 'wild type', 'WT']):
+            sample['characteristics'] = 'genotype: ' + label
+        axis = self.axis('Genotype', {'mock control': (0, 1), 'wild-type': (2, 3)})
+        expected = self.formatted([axis], ['Genotype'])
+        self.assertEqual(json.loads(expected['conditions']), ['MOCK', 'WT'])
+        axis['groups'][0]['interpretation'] = {'interpretable': False, 'reason': 'Procedure unspecified.'}
+        self.assertEqual(self.formatted([axis], ['Genotype']), expected)
+        self.payload['samples'][0]['characteristics'] = ''
+        self.assertEqual(self.formatted([axis], ['Genotype'])['condition_status'], 'review')
+        self.payload['samples'][0]['characteristics'] = 'genotype: WT'
+        axis['groups'][0]['interpretation'] = self.clear
+        conflict = self.formatted([axis], ['Genotype'])
+        self.assertEqual(conflict['condition_status'], 'review')
+        self.assertIn('GSM1', conflict['condition_review_reason'])
+
+    def test_uniform_vehicle_preserves_unspecified_procedure_and_detects_conflicts(self):
+        for sample in self.payload['samples']:
+            sample['characteristics'] = 'treatment: vehicle control'
+        result = {**self.result([], []), 'same_condition': 'same', 'uniform_condition': 'vehicle',
+                  'uniform_interpretation': {'interpretable': False, 'reason': 'Solvent not specified.'}}
+        columns, labels = format_study_and_samples(validate_result(result, self.payload), self.payload)
+        self.assertTrue(columns['same_condition'])
+        self.assertEqual(set(labels.values()), {'Vehicle'})
+        self.payload['samples'][0]['characteristics'] = 'treatment: untreated'
+        result['uniform_interpretation'] = self.clear
+        self.assertEqual(format_study_classification(result, self.payload)['condition_status'], 'review')
+
+    def test_opaque_codes_and_merged_aliases_always_require_review(self):
+        for labels in [('Pt', 'F1'), ('wild type', 'WT')]:
+            axis = self.axis('Group', {labels[0]: (0, 1), labels[1]: (2, 3)})
+            self.assertEqual(self.formatted([axis], ['Group'])['condition_status'], 'review')
+
+    def test_numbered_knockout_clones_are_grouped_only_for_genotype_comparisons(self):
+        from siftgeo.conditions import interpretation_notes
+
+        source = ['Parental', 'MOCK', 'GENE KO#3', 'GENE KO#4']
+        for sample, label in zip(self.payload['samples'], source):
+            sample['characteristics'] = f'cell line: Model\ngenotype: {label}'
+        split = self.axis('Genotype', {name: (i,) for i, name in enumerate(source)})
+        grouped = self.axis('Genotype', {'Parental': (0,), 'mock': (1,), 'GENE knockout': (2, 3)})
+        for axis in [split, grouped]:
+            columns = self.formatted([axis], ['Genotype'])
+            self.assertEqual(json.loads(columns['conditions']), ['Parental', 'MOCK', 'GENE KO'])
+        self.assertEqual([g['label'] for g in split['groups']], source)
+        annotations = {'GSE1': {'conditions_by_gsm': {'GSM3': 'GENE KO', 'GSM4': 'GENE KO'}}}
+        note = interpretation_notes(annotations, self.payload['samples'])['GSE1']
+        self.assertIn('GENE KO#3, GENE KO#4', note)
+        split['axis'] = 'Clone'
+        self.assertEqual(self.formatted([split], ['Clone'])['n_of_conditions'], 4)
+        split['axis'] = 'Genotype'
+        design = 'Compare clone three with clone four.'
+        self.payload['overall_design'] = design
+        split['contrasts'] = [{'basis': 'explicit', 'groups': source[2:],
+                               'evidence': [{'gsm': '', 'field': 'overall_design', 'quote': design}]}]
+        self.assertEqual(self.formatted([split], ['Genotype'])['n_of_conditions'], 4)
+        split['contrasts'] = []
+        self.payload['samples'][3]['characteristics'] += '\ntreatment: different drug'
+        self.assertEqual(self.formatted([split], ['Genotype'])['n_of_conditions'], 4)
+
+    def test_structured_labels_preserve_treatment_details_and_crossed_fractions(self):
+        drug = self.axis('Treatment', {'Control': (0, 1), 'Drug': (2, 3)})
+        fraction = self.axis('RNA population', {'Input': (0, 2), 'Heavy': (1, 3)})
+        for i, sample in enumerate(self.payload['samples']):
+            dose = 'vehicle control' if i < 2 else '5 uM drug for 4 h'
+            part = 'heavy fraction' if i % 2 else 'total lysate'
+            sample['characteristics'] = f'treatment: {dose}\npolysome fraction: {part}'
+        columns = self.formatted([drug, fraction], ['Treatment', 'RNA population'])
+        self.assertEqual(columns, self.formatted([fraction, drug], ['RNA population', 'Treatment']))
+        self.assertEqual(columns['n_of_conditions'], 4)
+        self.assertEqual(json.loads(columns['conditions'])[-1],
+                         'Treatment: 5 uM drug for 4 h + Polysome fraction: heavy fraction')
+
+    def test_confounded_metadata_cannot_relabel_an_unrelated_comparison(self):
+        axis = self.axis('Tissue', {'Normal': (0, 1), 'Tumor': (2, 3)})
+        for sample, genotype in zip(self.payload['samples'], ['WT', 'WT', 'KO', 'KO']):
+            sample['characteristics'] = 'genotype: ' + genotype
+        self.assertEqual(json.loads(self.formatted([axis], ['Tissue'])['conditions']), ['Normal', 'Tumor'])
 
     def test_four_crossed_conditions_have_four_labels(self):
         axes = [

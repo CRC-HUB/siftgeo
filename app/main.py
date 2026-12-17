@@ -600,7 +600,7 @@ def render_catalog_preview(candidates, state):
         section_header("Review studies and samples", "DRAFT")
         st.caption("The draft includes eligible studies with identifiable sample conditions. "
                    "Each uncached annotation uses a billable OpenAI request and may use one additional "
-                   "request to correct a validation error.")
+                   "request to repair missing or invalid citations.")
         preview = state.get('catalog_preview')
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             classifier = None
@@ -650,6 +650,10 @@ def render_catalog_preview(candidates, state):
                            "Preparing the tables again retries failed studies and reuses validated cached annotations.")
                 st.dataframe([{"GEO accession": gse, "Annotation error": reason} for gse, reason in errors.items()],
                              hide_index=True, width="stretch")
+            if notes := preview.get("interpretation_notes"):
+                with st.expander("Reported condition labels and interpretation", expanded=True):
+                    for accession, note in notes.items():
+                        st.caption(f"{accession} · {note}")
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"

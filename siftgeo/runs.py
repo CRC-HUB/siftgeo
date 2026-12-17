@@ -172,6 +172,8 @@ def results(search, state):
         for gse in included:
             if gse in errors:
                 reviews.append({"GEO accession": gse, "Status": "annotation_failed", "Reason": errors[gse]})
+            elif note := preview.get("interpretation_notes", {}).get(gse):
+                reviews.append({"GEO accession": gse, "Status": "reported_label", "Reason": note})
         status = "complete" if ready and not tables["unresolved"] and not errors else "review"
     elif ready and rows and not included:
         status = "complete"

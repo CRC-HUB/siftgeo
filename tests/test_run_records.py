@@ -13,7 +13,7 @@ import zipfile
 import httpx
 from app import main as app
 from scripts import import_atlas_catalog as importer
-from siftgeo import catalog, cli, matrix, runs, screening
+from siftgeo import catalog, cli, consistency, matrix, runs, screening
 from siftgeo.clients import EntrezClient, OpenAIClient
 from siftgeo.policy import CountEvidence
 
@@ -57,6 +57,67 @@ class RunContracts(unittest.TestCase):
             }
 
         self.classifier.classify_with_samples.side_effect = annotation
+
+    def _annotation_archive(self, category="Genetics", labels=("MOCK", "KO")):
+        gse = "GSE2"
+        self.records[gse]["GSM21"] = {"title": ["Another specimen"]}
+        self.metadata[gse]["study"]["sample_count"] = 2
+        state = {
+            "rows": {
+                g: dict(gse=g, decision="include" if g == gse else "exclude", reason="Screened")
+                for g in self.records
+            },
+            "metadata": self.metadata,
+        }
+        mapping = dict(zip(self.records[gse], labels))
+        classifier = Mock()
+        classifier.classify_with_samples.return_value = (
+            {
+                "study_category": category,
+                "condition_status": "resolved",
+                "conditions": json.dumps(list(dict.fromkeys(labels))),
+                "n_of_conditions": len(set(labels)),
+            },
+            mapping,
+        )
+        state["catalog_preview"] = app.prepare_catalog_preview((gse,), self.metadata, classifier)
+        runs.begin(self.discovery)
+        return runs.save(self.discovery, state)
+
+    def test_offline_comparison_reports_study_drift_separately_from_sample_assignments(self):
+        baseline = self._annotation_archive()
+        repeat = self._annotation_archive()
+        drift = self._annotation_archive(category="Genetics and treatment")
+        renamed = self._annotation_archive(labels=("MOCK", "Drug"))
+        collapsed = self._annotation_archive(labels=("MOCK", "MOCK"))
+        with patch("socket.socket.connect", side_effect=AssertionError("Network access")):
+            identical = consistency.compare_annotations([baseline, repeat])
+            self.assertTrue(all(identical["matching_tables"].values()))
+            self.assertFalse(identical["differences"])
+            self.assertTrue(identical["same_catalog_snapshot"])
+            self.assertEqual(identical["runs"][0]["status"], "complete")
+            _, files = runs.results(*runs.replay(baseline))
+            self.assertIn(b"reported_label", files["results/conditions.csv"])
+            self.assertIn(b"MOCK", files["results/conditions.csv"])
+            report = consistency.compare_annotations([baseline, drift, renamed, collapsed])
+        study, labels, groups = report["differences"]
+        self.assertEqual(
+            study["study_value_changes"], {"study_category": ["Genetics", "Genetics and treatment"]}
+        )
+        self.assertFalse(study["changed_sample_labels"])
+        self.assertEqual(labels["sample_label_changes"], {"GSM21": ["KO", "Drug"]})
+        self.assertFalse(labels["group_membership_changed"])
+        self.assertTrue(groups["group_membership_changed"])
+
+    def test_comparison_rejects_duplicate_checkpoints_and_changed_inputs(self):
+        baseline = self._annotation_archive()
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            consistency.compare_annotations([baseline])
+        with self.assertRaisesRegex(ValueError, "distinct run ID"):
+            consistency.compare_annotations([baseline, baseline])
+        self.records["GSE2"]["GSM20"]["title"] = ["New sample data"]
+        with self.assertRaisesRegex(ValueError, "Different studies or GEO metadata"):
+            consistency.compare_annotations([baseline, self._annotation_archive()])
 
     def test_clarification_survives_other_decisions_restart_and_replay(self):
         state = {

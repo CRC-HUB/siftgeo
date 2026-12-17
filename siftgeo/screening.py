@@ -6,7 +6,7 @@ from http.client import HTTPException
 from threading import Event
 from time import perf_counter
 
-from . import runs, workflow
+from . import conditions, runs, workflow
 from .progress import Journal
 from .policy import CountEvidence, classify_candidate
 
@@ -339,6 +339,8 @@ def prepare_catalog_preview(
         "archived_reviews": archive,
         "accessions": included,
         "annotations": by_gse,
+        "condition_policy": conditions.POLICY["version"],
+        "vocabulary_sha256": runs.fingerprint(conditions.POLICY),
         "annotation_errors": {gse: errors[gse] for gse in included if gse in errors},
         "existing_samples": existing_samples,
         "timings": timings,
@@ -352,6 +354,7 @@ def prepare_catalog_preview(
         ):
             decisions[gse] = saved_review["decision"]
     preview.update(workflow.review_tables(preview, retained, decisions, geo, catalog.SAMPLE_FIELDS))
+    preview["interpretation_notes"] = conditions.interpretation_notes(by_gse, preview["samples"])
     timings["tables"] = perf_counter() - merge_started
     timings["elapsed"] = perf_counter() - started
     return preview

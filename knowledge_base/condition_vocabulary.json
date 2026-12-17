@@ -1,0 +1,26 @@
+{
+  "version": "1.1",
+  "terms": {
+    "MOCK": ["mock", "mock control"],
+    "Vehicle": ["vehicle", "vehicle control"],
+    "WT": ["wt", "wild type", "wild-type", "wildtype"],
+    "KO": ["ko", "knockout", "knock-out", "knock out"],
+    "Parental": ["parental"],
+    "Untreated": ["untreated"],
+    "Non-targeting control": ["non-targeting control", "nontargeting control"]
+  },
+  "axis_aliases": {
+    "Genotype": ["knockdown", "gene perturbation", "genetic perturbation", "sirna perturbation", "gene editing"],
+    "Treatment": ["drug exposure", "drug treatment"],
+    "Polysome fraction": ["rna population", "rna fraction", "polysome fractionation"]
+  },
+  "fields": {
+    "Genotype": ["genotype"],
+    "Treatment": ["treatment", "treatment group"],
+    "Dose": ["dose", "drug dose"],
+    "Time": ["time point", "timepoint", "treatment time"],
+    "Polysome fraction": ["polysome fraction"],
+    "Condition": ["condition", "experimental condition"],
+    "Group": ["experimental group", "group"]
+  }
+}

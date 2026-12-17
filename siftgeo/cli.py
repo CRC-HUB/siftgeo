@@ -284,6 +284,14 @@ def benchmark(
     _report(run_benchmark(repeats=repeats, workers=workers), output)
 
 
+@app.command("compare-annotations")
+def compare_annotations_command(archives: list[Path], output: Path | None = typer.Option(None)):
+    """Compare review tables, decisions and sample assignments across local checkpoints."""
+    from .consistency import compare_annotations
+
+    _report(compare_annotations(archives), output)
+
+
 @app.command("verify-matrix")
 def verify_matrix(
     gse: str, matrix: Path, roster: Path = typer.Option(..., help="Study CSV with a gsm column")
