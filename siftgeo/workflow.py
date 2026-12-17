@@ -326,6 +326,9 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
     """Rebuild the draft from the original annotation and catalog snapshot after each review."""
     accepted, reviews = [], []
     for gse in preview["accessions"]:
+        if gse in preview.get("annotation_errors", {}):
+            # No validated annotation exists for a curator to clarify.
+            continue
         study = preview["annotations"][gse]
         if study.get("condition_status") == "review" or not study["conditions"]:
             decision = decisions.get(gse, {})

@@ -114,11 +114,71 @@ class ConditionCountTests(unittest.TestCase):
         validated = validate_result(result, self.payload)
         self.assertEqual(validated['study_category'][0]['evidence'][0]['quote'],
                          'We compared the two\nsample groups')
+        evidence['quote'] = 'we compared the two sample groups.'
+        validate_result(result, self.payload)
+        self.assertEqual(evidence['quote'], 'We compared the two\nsample groups')
         for field, gsm, quote in [('series_summary', '', 'we compared the three sample groups'),
+                                  ('series_summary', '', 'we compared the two sample gro.'),
                                   ('title', 'GSM1', 'tumor biopsy')]:
             evidence.update(field=field, gsm=gsm, quote=quote)
             with self.assertRaisesRegex(LLMClassificationError, 'quote is not present'):
                 validate_result(result, self.payload)
+
+    @staticmethod
+    def response(result):
+        return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+            {'type': 'output_text', 'text': json.dumps(result)}]}]}
+
+    def test_correction_uses_same_payload_and_caches_only_validated_output(self):
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Compare biopsies with organoids.'}
+        axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [2, 3]})
+        citation = {'gsm': '', 'field': 'description', 'quote': 'a generated comparison'}
+        axis['contrasts'] = [{'basis': 'explicit', 'groups': ['Biopsy', 'Organoid'], 'evidence': [citation]}]
+        result = self.result([axis], ['Material'])
+        invalid = self.response(result)
+        citation.update(field='overall_design', quote='Compare biopsies with organoids')
+        transport = Mock(side_effect=[invalid, self.response(result)])
+        with TemporaryDirectory() as cache:
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            answer = classifier.classify_with_samples(study, self.samples)
+            self.assertEqual(answer[0]['condition_status'], 'resolved')
+            self.assertEqual(answer[1], {'GSM1': 'Biopsy', 'GSM2': 'Biopsy', 'GSM3': 'Organoid', 'GSM4': 'Organoid'})
+            self.assertEqual(classifier.classify_with_samples(study, self.samples), answer)
+            first, retry = [call.args[0] for call in transport.call_args_list]
+            self.assertEqual(first['input'], retry['input'])
+            self.assertIn('axes[0].contrasts[0].evidence[0]', retry['instructions'])
+            self.assertIn('invalid GSE field', retry['instructions'])
+            self.assertNotIn('a generated comparison', retry['instructions'])
+            failed, corrected, hit = classifier.provenance
+            self.assertIn('validation_error', failed)
+            self.assertEqual(corrected['attempt'], 2)
+            self.assertTrue(hit['cache'])
+            self.assertEqual(hit['record']['prompt_sha256'], corrected['prompt_sha256'])
+            self.assertEqual(hit['record']['classification'], result)
+
+    def test_repeated_unsupported_quote_has_one_retry_and_no_cache(self):
+        axis = self.axis('Material', {'Biopsy': [0, 1], 'Organoid': [2, 3]})
+        axis['groups'][0]['evidence'][0]['quote'] = 'not a source excerpt'
+        transport = Mock(return_value=self.response(self.result([axis], ['Material'])))
+        with TemporaryDirectory() as cache:
+            classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+            with self.assertRaisesRegex(LLMClassificationError, 'GSE1: .*quote is not present'):
+                classifier.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+            self.assertEqual(transport.call_count, 2)
+            self.assertTrue(all('validation_error' in entry for entry in classifier.provenance))
+            self.assertEqual(list(Path(cache).iterdir()), [])
+
+    def test_no_correction_for_transport_failure_refusal_or_incomplete_output(self):
+        refusal = {'type': 'message', 'content': [{'type': 'refusal'}]}
+        for reply in ({'status': 'incomplete'}, {'status': 'completed', 'output': [refusal]},
+                      {'status': 'completed', 'output': []}, self.response(None), OSError('offline')):
+            with self.subTest(reply=reply), TemporaryDirectory() as cache:
+                transport = Mock(side_effect=[reply])
+                classifier = OpenAIConditionClassifier('test', cache_dir=cache, transport=transport)
+                with self.assertRaises((LLMClassificationError, OSError)):
+                    classifier.classify_with_samples({'gse': 'GSE1'}, self.samples)
+                transport.assert_called_once()
+                self.assertFalse(list(Path(cache).iterdir()))
 
     def test_study_categories_require_distinct_known_ids_and_evidence_for_each(self):
         result = self.result([], [])

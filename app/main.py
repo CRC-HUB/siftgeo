@@ -530,7 +530,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
 def prepare_catalog_preview(included, retained, classifier, *, previous=None):
     progress = st.progress(0, text="Preparing study annotations and sample rows...")
     def report(n):
-        progress.progress(n / len(included), text=f"Annotated {n:,} of {len(included):,} studies")
+        progress.progress(n / len(included), text=f"Processed {n:,} of {len(included):,} studies")
     try:
         return screening.prepare_catalog_preview(included, retained, classifier, previous=previous,
             geo=geo, catalog=supabase_catalog, atlas=AtlasRepository(supabase_catalog), report=report,
@@ -598,7 +598,9 @@ def render_catalog_preview(candidates, state):
 
     with st.container(key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
-        st.caption("Prepare the study and sample tables for studies that passed eligibility screening and have identifiable sample conditions. Each uncached study annotation uses a billable OpenAI request.")
+        st.caption("The draft includes eligible studies with identifiable sample conditions. "
+                   "Each uncached annotation uses a billable OpenAI request and may use one additional "
+                   "request to correct a validation error.")
         preview = state.get('catalog_preview')
         if st.button("Prepare review tables (LLM)", key="prepare_catalog_preview", icon=":material/table_view:"):
             classifier = None
@@ -612,7 +614,7 @@ def render_catalog_preview(candidates, state):
                                 included, state["metadata"], classifier, geo=geo, catalog=supabase_catalog,
                                 atlas=AtlasRepository(supabase_catalog), workers=RELEVANCE_WORKERS,
                                 previous=preview or state.get("previous_preview"), cancel=job.cancel,
-                                report=lambda n: job.update(f"Annotated {n:,} of {len(included):,} studies"))
+                                report=lambda n: job.update(f"Processed {n:,} of {len(included):,} studies"))
                             if prepared is not None:
                                 state["catalog_preview"] = prepared
                                 state.pop("changed_studies", None)
@@ -643,6 +645,11 @@ def render_catalog_preview(candidates, state):
                 with st.expander("Review preparation time breakdown"):
                     st.caption(f"Catalog lookup {timing['catalog']:.1f} s · Annotation {timing['annotation']:.1f} s · "
                                f"Table assembly {timing['tables']:.1f} s")
+            if errors := preview.get('annotation_errors'):
+                st.warning("Some annotations failed. These studies remain eligible but are missing from the draft. "
+                           "Preparing the tables again retries failed studies and reuses validated cached annotations.")
+                st.dataframe([{"GEO accession": gse, "Annotation error": reason} for gse, reason in errors.items()],
+                             hide_index=True, width="stretch")
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"
@@ -650,7 +657,7 @@ def render_catalog_preview(candidates, state):
             if preview['condition_reviews']:
                 render_condition_review(preview, state['metadata'])
             if not preview['studies']:
-                st.info("No studies have resolved sample conditions.")
+                st.info("No validated study rows are ready for review.")
                 return
             st.caption("Review the proposed study and sample rows below.")
             studies_tab, samples_tab = st.tabs(["Studies", "Samples"])

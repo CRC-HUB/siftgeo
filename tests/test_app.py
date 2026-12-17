@@ -1196,6 +1196,39 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertEqual([row['gse'] for row in preview['studies']], list(included))
         self.assertGreaterEqual(preview['timings']['elapsed'], preview['timings']['annotation'])
 
+    def test_draft_shows_failed_annotations_separately_and_keeps_valid_tables(self):
+        def metadata(gse, pace):
+            study = {'gse': gse, 'title': gse, 'sample_count': 1, 'contain_cell_lines': False}
+            return study, [], '', {gse.replace('GSE', 'GSM'): {'title': ['Public sample']}}
+
+        def annotate(study, samples):
+            if study['gse'] == 'GSE12':
+                raise ValueError('GSE12: Invalid citation')
+            return {'conditions': '["Control"]', 'condition_status': 'resolved',
+                    'n_of_conditions': 1}, {samples[0]['gsm']: 'Control'}
+
+        screen = Mock()
+        screen.classify_relevance.return_value = {'decision': 'include', 'reason': 'Eligible'}
+        classifier = Mock()
+        classifier.classify_with_samples.side_effect = annotate
+        with (
+            patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
+            patch.object(geo, 'search_accessions', side_effect=lambda query: iter(['GSE11', 'GSE12'])),
+            patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=screen),
+            patch.object(geo, 'make_condition_classifier', return_value=classifier),
+        ):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception or test.error)
+            self.assertTrue(any('Some annotations failed' in w.value for w in test.warning))
+            errors = next(frame.value for frame in test.dataframe if 'Annotation error' in frame.value.columns)
+            self.assertEqual(errors.to_dict('records'), [{'GEO accession': 'GSE12', 'Annotation error': 'Invalid citation'}])
+            self.assertEqual(test.dataframe[-2].value['gse'].tolist(), ['GSE11'])
+            self.assertEqual(test.dataframe[-1].value['gsm'].tolist(), ['GSM11'])
+
     def test_catalog_preview_annotates_included_studies_and_preserves_sample_memberships(self):
         candidates = ['GSE10', 'GSE11', 'GSE12', 'GSE13']
         records = {

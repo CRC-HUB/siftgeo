@@ -158,6 +158,18 @@ class LLMClassificationError(ValueError):
     """An API or validation failure; callers must not silently switch classifiers."""
 
 
+CORRECTION_INSTRUCTIONS = """
+Your previous structured result failed validation. Return a complete corrected annotation for the same input.
+Validation feedback (zero-based paths): {error}
+Recheck every citation, especially group and contrast evidence. Copy a contiguous excerpt of at most
+500 characters from ONE cited field. Never join fragments, skip words, or use a synthesized comparison
+label as a quote. A short literal fragment is enough. For groups, contrasts and condition_evidence,
+an empty gsm allows only title or overall_design. The description field requires the exact GSM it came
+from. Do not use series_summary for conditions or contrasts. Cite actual group members, retain documented
+distinctions, omit unsupported optional contrasts and mark genuinely ambiguous assignments for review.
+"""
+
+
 def json_text(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -242,27 +254,31 @@ def validate_result(result, payload):
     gsm_records = {sample['gsm']: sample for sample in payload['samples']}
     roster = set(gsm_records)
 
-    def check_evidence(items, *, member_ids=None, required=True, study_fields=CONDITION_STUDY_FIELDS):
+    def check_evidence(items, path, *, member_ids=None, required=True, study_fields=CONDITION_STUDY_FIELDS):
         if required and not items:
-            raise LLMClassificationError('LLM classification is missing evidence.')
+            raise LLMClassificationError(f'LLM classification is missing evidence at {path}.')
         has_design, has_member = False, False
-        for evidence in items:
+        for index, evidence in enumerate(items):
+            location = f'{path}[{index}]'
             gsm, field, quote = evidence['gsm'], evidence['field'], evidence['quote']
             if gsm:
                 if gsm not in roster or field not in SAMPLE_FIELDS or (member_ids is not None and gsm not in member_ids):
-                    raise LLMClassificationError('LLM evidence references an unknown or unrelated GSM or field.')
+                    raise LLMClassificationError(f'LLM evidence references an unknown or unrelated GSM or field at {location}.')
                 source = gsm_records[gsm][field]
                 has_member = True
             else:
                 if field not in study_fields:
-                    raise LLMClassificationError('LLM evidence references an invalid GSE field.')
+                    raise LLMClassificationError(
+                        f'LLM evidence references an invalid GSE field at {location}. '
+                        f'Allowed study fields are {", ".join(study_fields)}.')
                 source = payload[field]
                 has_design |= field == 'overall_design'
             normalized = normalize_quote(quote)
-            excerpt = (source_evidence_quote(source, normalized, allow_terminal_edit=False)
+            excerpt = (source_evidence_quote(source, normalized)
                        if 0 < len(normalized) <= 500 else None)
             if excerpt is None:
-                raise LLMClassificationError('LLM evidence quote is not present in the supplied metadata.')
+                raise LLMClassificationError(
+                    f'LLM evidence quote is not present in the supplied metadata at {location} ({field}).')
             evidence['quote'] = excerpt
         return has_design, has_member
 
@@ -274,8 +290,9 @@ def validate_result(result, payload):
             raise LLMClassificationError(f'LLM {field} requires nonempty, unique category labels.')
         if set(labels).intersection(sentinel) and len(labels) != 1:
             raise LLMClassificationError(f'LLM {field} cannot mix unresolved categories with established categories.')
-        for item in annotations:
-            check_evidence(item['evidence'], required=require_sentinel_evidence or item['label'] not in sentinel,
+        for index, item in enumerate(annotations):
+            check_evidence(item['evidence'], f'{field}[{index}].evidence',
+                           required=require_sentinel_evidence or item['label'] not in sentinel,
                            study_fields=study_fields)
         return set(labels)
 
@@ -285,7 +302,7 @@ def validate_result(result, payload):
     check_labels('seq_type', sentinel=('OTHER',), study_fields=STUDY_FIELDS)
     for field in REPLICATE_FIELDS:
         flag = result[field]
-        check_evidence(flag['evidence'], required=flag['present'], study_fields=REPLICATE_STUDY_FIELDS)
+        check_evidence(flag['evidence'], f'{field}.evidence', required=flag['present'], study_fields=REPLICATE_STUDY_FIELDS)
     treatment_status = result['contain_treatment']
     treatment_types = check_labels('treatment_type', sentinel=('not_reported',),
                                    require_sentinel_evidence=treatment_status != 'none_reported',
@@ -305,7 +322,7 @@ def validate_result(result, payload):
 
     status = result['same_condition']
     check_review_reason(result['unclear_condition_reason'], status == 'unclear')
-    check_evidence(result['condition_evidence'], required=status != 'unclear')
+    check_evidence(result['condition_evidence'], 'condition_evidence', required=status != 'unclear')
     if status == 'same' and (not roster or payload['expected_sample_count'] != len(roster) or result['axes']):
         raise LLMClassificationError('LLM claimed a uniform condition despite an incomplete roster or contrast axes.')
     if status == 'same':
@@ -317,7 +334,7 @@ def validate_result(result, payload):
     elif result['uniform_condition'] or result['uniform_interpretation'] is not None:
         raise LLMClassificationError('Only a uniform study can have a shared condition label and interpretation.')
     axes_seen = set()
-    for axis in result['axes']:
+    for axis_index, axis in enumerate(result['axes']):
         safe_label(axis['axis'])
         if axis['axis'].lstrip().startswith(('=', '+', '-', '@')):
             raise LLMClassificationError('LLM returned an invalid comparison axis name.')
@@ -328,7 +345,7 @@ def validate_result(result, payload):
             raise LLMClassificationError('A comparison axis must include at least two groups.')
         labels, assigned = {}, set()
         design_support = False
-        for group in axis['groups']:
+        for group_index, group in enumerate(axis['groups']):
             label = group['label']
             safe_label(label)
             interpretation = group['interpretation']
@@ -340,19 +357,21 @@ def validate_result(result, payload):
                 raise LLMClassificationError('LLM returned unknown, duplicate or overlapping GSM assignments.')
             assigned.update(ids)
             labels[label] = ids
-            has_design, has_member = check_evidence(group['evidence'], member_ids=ids)
+            path = f'axes[{axis_index}].groups[{group_index}].evidence'
+            has_design, has_member = check_evidence(group['evidence'], path, member_ids=ids)
             design_support |= has_design
             if axis['basis'] == 'design_only':
                 if ids or not has_design:
                     raise LLMClassificationError('Design-only groups must be unmapped and have overall-design evidence.')
             elif not ids or not has_member:
                 raise LLMClassificationError('Mapped groups require GSM assignments and evidence from their own GSMs.')
-        for contrast in axis['contrasts']:
+        for contrast_index, contrast in enumerate(axis['contrasts']):
             names = contrast['groups']
             if len(names) < 2 or len(set(names)) != len(names) or not set(names) <= labels.keys():
                 raise LLMClassificationError('LLM contrast references undefined or duplicate groups.')
             members = set().union(*(labels[name] for name in names))
-            has_design, _ = check_evidence(contrast['evidence'], member_ids=members)
+            path = f'axes[{axis_index}].contrasts[{contrast_index}].evidence'
+            has_design, _ = check_evidence(contrast['evidence'], path, member_ids=members)
             design_support |= has_design
             if contrast['basis'] == 'explicit' and not has_design:
                 raise LLMClassificationError('An explicit contrast requires overall-design evidence.')
@@ -564,11 +583,13 @@ class OpenAIConditionClassifier:
         result, payload = self._classify_result(study, samples)
         return format_study_and_samples(result, payload)
 
-    def traced_request(self, body):
+    def traced_request(self, body, *, entry=None):
         """Keep only the model exchange. Transport credentials never enter this log."""
-        entry = {"request": body, "cache": False,
-                 "prompt_sha256": hashlib.sha256(body["instructions"].encode()).hexdigest(),
-                 "schema_sha256": hashlib.sha256(json.dumps(body["text"], sort_keys=True).encode()).hexdigest()}
+        if entry is None:
+            entry = {}
+        entry.update(request=body, cache=False,
+                     prompt_sha256=hashlib.sha256(body["instructions"].encode()).hexdigest(),
+                     schema_sha256=hashlib.sha256(json.dumps(body["text"], sort_keys=True).encode()).hexdigest())
         self.provenance.append(entry)
         try:
             response = self.transport(body)
@@ -577,6 +598,32 @@ class OpenAIConditionClassifier:
             raise
         entry["response"] = response
         return response
+
+    @staticmethod
+    def _decode_response(response, gse):
+        if not isinstance(response, dict) or response.get('status') != 'completed':
+            raise LLMClassificationError(f'{gse}: OpenAI response was not completed. No rules fallback was applied.')
+        texts = []
+        output = response.get('output')
+        if not isinstance(output, list):
+            raise LLMClassificationError(f'{gse}: OpenAI response has no valid output list.')
+        for item in output:
+            if not isinstance(item, dict):
+                raise LLMClassificationError(f'{gse}: OpenAI response contains an invalid output item.')
+            if item.get('type') != 'message':
+                continue
+            content_list = item.get('content')
+            if not isinstance(content_list, list) or any(not isinstance(content, dict) for content in content_list):
+                raise LLMClassificationError(f'{gse}: OpenAI response contains invalid message content.')
+            for content in content_list:
+                if content.get('type') == 'refusal':
+                    raise LLMClassificationError(f'{gse}: the model declined classification.')
+                if content.get('type') == 'output_text':
+                    texts.append(content.get('text', ''))
+        try:
+            return json.loads(''.join(texts))
+        except (ValueError, TypeError) as exc:
+            raise LLMClassificationError(f'{gse}: LLM output failed structured evidence validation.') from exc
 
     def _classify_result(self, study, samples):
         payload = prepare_payload(study, samples)
@@ -598,36 +645,27 @@ class OpenAIConditionClassifier:
                 'store': False, 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_study_annotations', 'strict': True,
                                     'schema': RESULT_SCHEMA}}}
-        response = self.traced_request(body)
-        if not isinstance(response, dict) or response.get('status') != 'completed':
-            raise LLMClassificationError(f'{payload["gse"]}: OpenAI response was not completed. No rules fallback was applied.')
-        texts = []
-        output = response.get('output')
-        if not isinstance(output, list):
-            raise LLMClassificationError(f'{payload["gse"]}: OpenAI response has no valid output list.')
-        for item in output:
-            if not isinstance(item, dict):
-                raise LLMClassificationError(f'{payload["gse"]}: OpenAI response contains an invalid output item.')
-            if item.get('type') != 'message':
-                continue
-            content_list = item.get('content')
-            if not isinstance(content_list, list) or any(not isinstance(content, dict) for content in content_list):
-                raise LLMClassificationError(f'{payload["gse"]}: OpenAI response contains invalid message content.')
-            for content in content_list:
-                if content.get('type') == 'refusal':
-                    raise LLMClassificationError(f'{payload["gse"]}: the model declined classification.')
-                if content.get('type') == 'output_text':
-                    texts.append(content.get('text', ''))
-        try:
-            result = validate_result(json.loads(''.join(texts)), payload)
-        except LLMClassificationError as exc:
-            raise LLMClassificationError(f'{payload["gse"]}: {exc}') from exc
-        except (ValueError, TypeError) as exc:
-            raise LLMClassificationError(f'{payload["gse"]}: LLM output failed structured evidence validation.') from exc
+        # Only completed, structured answers qualify for one corrective request.
+        # Each worker owns its trace entry even when requests finish out of order.
+        for attempt in (1, 2):
+            entry = {'attempt': attempt}
+            response = self.traced_request(body, entry=entry)
+            raw = self._decode_response(response, payload['gse'])
+            if not isinstance(raw, dict):
+                raise LLMClassificationError(f'{payload["gse"]}: expected a structured annotation object.')
+            try:
+                result = validate_result(raw, payload)
+                break
+            except LLMClassificationError as exc:
+                entry['validation_error'] = str(exc)
+                if attempt == 2:
+                    raise LLMClassificationError(f'{payload["gse"]}: {exc}') from exc
+                body = {**body, 'instructions': body['instructions'] + CORRECTION_INSTRUCTIONS.format(error=exc)}
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
                  'response_id': response.get('id'), 'response_model': response.get('model'),
-                 'prompt_version': PROMPT_VERSION, 'usage': response.get('usage'), 'classification': result,
+                 'prompt_version': PROMPT_VERSION, 'prompt_sha256': entry['prompt_sha256'], 'attempt': attempt,
+                 'usage': response.get('usage'), 'classification': result,
                  'sample_input_format': 'field_defaults_v1' if input_hint else 'records'}
         with NamedTemporaryFile('w', encoding='utf-8', dir=self.cache_dir, suffix='.tmp', delete=False) as stream:
             staged = Path(stream.name)

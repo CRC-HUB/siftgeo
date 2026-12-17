@@ -301,17 +301,27 @@ def prepare_catalog_preview(
         study["contain_cell_lines"] = study["contain_cell_lines"] or any(
             map(geo.sample_has_cell_line, sample_metadata)
         )
-        annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
+        # A failed annotation must never produce an empty or guessed sample assignment.
+        # Keep catalog, merge and cancellation errors outside this per-study boundary.
+        try:
+            annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
+        except (ValueError, OSError) as exc:
+            return None, str(exc).removeprefix(f"{gse}: ") or type(exc).__name__
         study.update(annotation)
-        return {**{field: study.get(field, "") for field in study_fields}, "conditions_by_gsm": by_gsm}
+        row = {field: study.get(field, "") for field in study_fields}
+        return {**row, "conditions_by_gsm": by_gsm}, None
 
     by_gse = {}
+    errors = {}
     cancel = cancel or Event()
     with measure_stage(timings, "annotation"):
-        for gse, study in workflow.completed_studies(included, annotate, cancel, workers):
-            by_gse[gse] = study
-            report(len(by_gse))
-    if len(by_gse) != len(included):
+        for gse, (study, error) in workflow.completed_studies(included, annotate, cancel, workers):
+            if error is not None:
+                errors[gse] = error
+            else:
+                by_gse[gse] = study
+            report(len(by_gse) + len(errors))
+    if len(by_gse) + len(errors) != len(included):
         return None
 
     merge_started = perf_counter()
@@ -329,6 +339,7 @@ def prepare_catalog_preview(
         "archived_reviews": archive,
         "accessions": included,
         "annotations": by_gse,
+        "annotation_errors": {gse: errors[gse] for gse in included if gse in errors},
         "existing_samples": existing_samples,
         "timings": timings,
     }

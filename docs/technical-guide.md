@@ -34,6 +34,12 @@ The Excel preview reads worksheet rows and shared text entries on demand within 
 
 ## Study and sample review
 
+SiftGeo checks each annotation against the cited study or sample field. It can recover the original excerpt when only spacing, capitalization or final punctuation differs. A paraphrase, a quote assembled from separate passages or a citation to the wrong sample still fails validation.
+
+When a completed, structured annotation fails validation, SiftGeo makes at most one additional billable request with the validation error and the same metadata. Refusals, incomplete responses, unreadable JSON and transport failures do not trigger this correction. The private checkpoint records both attempts in `models/calls.jsonl`. Only validated annotations enter the cache.
+
+If a study still fails, its eligibility decision stays unchanged. The draft shows the accession and error separately and includes the other validated studies with resolved conditions. The run stays in review and `results/conditions.csv` records `annotation_failed`. Preparing the tables again reuses valid cached annotations and retries uncached studies. A failed annotation must pass validation before its sample conditions can be reviewed.
+
 For selected studies, SiftGeo helps build a standardized database of the biological metadata reported for each study and its samples. The review records capture sample types, biological material, cohort groups, treatments, and experimental conditions. At the study level, `sample_types` lists the profiled material and model types. Directly profiled patient specimens, including biopsies, use the label `biospecimen` when no more specific material or compartment is reported.
 
 After study eligibility screening and raw integer or RSEM expected count verification, SiftGeo checks what each condition means and which samples belong to it. Resolved studies have `condition_status=resolved`, a JSON list in `conditions`, and its length in `n_of_conditions`. If a group code is undefined or samples cannot be matched to groups, SiftGeo leaves both fields blank and explains the issue in `condition_review_reason`. In **Studies requiring condition review**, you can open the GEO record, exclude the study from the draft, or clarify each sample’s condition and cite the source.

@@ -168,7 +168,11 @@ def results(search, state):
             preview, state["metadata"], preview["condition_decisions"], geo, catalog.SAMPLE_FIELDS
         )
         studies, samples, reviews = tables["studies"], tables["samples"], tables["condition_reviews"]
-        status = "complete" if ready and not tables["unresolved"] else "review"
+        errors = preview.get("annotation_errors", {})
+        for gse in included:
+            if gse in errors:
+                reviews.append({"GEO accession": gse, "Status": "annotation_failed", "Reason": errors[gse]})
+        status = "complete" if ready and not tables["unresolved"] and not errors else "review"
     elif ready and rows and not included:
         status = "complete"
     if overlap_pending(search):
@@ -255,7 +259,9 @@ def snapshot(discovery, state):
                 {
                     "stage": "annotation",
                     "gse": gse,
-                    "status": current["annotations"][gse].get("condition_status", ""),
+                    "status": "annotation_failed"
+                    if gse in current.get("annotation_errors", {})
+                    else current["annotations"][gse].get("condition_status", ""),
                     "source_sha256": current.get("fingerprints", {}).get(gse),
                 }
             )

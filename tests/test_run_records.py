@@ -103,6 +103,57 @@ class RunContracts(unittest.TestCase):
         self.assertEqual(changed["unresolved"], ["GSE1"])
         self.assertEqual(changed["condition_decisions"], {})
 
+    def test_annotation_failure_does_not_block_other_rows_or_become_a_condition_override(self):
+        included = tuple(self.records)
+        state = {
+            "rows": {g: dict(gse=g, decision="include", reason="Verified") for g in included},
+            "metadata": self.metadata,
+        }
+        annotate = self.classifier.classify_with_samples.side_effect
+
+        def fail_one(study, samples):
+            if study["gse"] == "GSE2":
+                raise ValueError("GSE2: Invalid evidence")
+            return annotate(study, samples)
+
+        self.classifier.classify_with_samples.side_effect = fail_one
+        preview = app.prepare_catalog_preview(included, self.metadata, self.classifier)
+        self.assertEqual(preview["annotation_errors"], {"GSE2": "Invalid evidence"})
+        self.assertNotIn("GSE2", preview["annotations"])
+        self.assertEqual(preview["unresolved"], ["GSE1"])
+        self.assertEqual([row["gse"] for row in preview["studies"]], ["GSE3"])
+        state["catalog_preview"] = preview
+        path = runs.save(self.discovery, state)
+        _, resumed = runs.replay(path, self.folder / "partial")
+        self.assertEqual(resumed["catalog_preview"]["annotation_errors"], preview["annotation_errors"])
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["status"], "review")
+            self.assertIn(b"annotation_failed", archive.read("decisions.jsonl"))
+        with (self.folder / "partial/conditions.csv").open() as stream:
+            statuses = {r["GEO accession"]: r["Status"] for r in csv.DictReader(stream)}
+            self.assertEqual(statuses, {"GSE1": "review", "GSE2": "annotation_failed"})
+        with (self.folder / "partial/memberships.csv").open() as stream:
+            self.assertEqual([r["gse"] for r in csv.DictReader(stream)], ["GSE3"])
+        self.classifier.classify_with_samples.side_effect = annotate
+        retried = app.prepare_catalog_preview(included, self.metadata, self.classifier, previous=preview)
+        self.assertFalse(retried["annotation_errors"])
+        self.assertEqual([row["gse"] for row in retried["studies"]], ["GSE2", "GSE3"])
+
+    def test_all_annotations_failed_is_review_not_an_empty_complete_run(self):
+        self.classifier.classify_with_samples.side_effect = OSError("Unavailable")
+        draft = app.prepare_catalog_preview(tuple(self.records), self.metadata, self.classifier)
+        self.assertEqual(set(draft["annotation_errors"]), set(self.records))
+        self.assertFalse(draft["studies"] or draft["samples"] or draft["condition_reviews"])
+        state = {
+            "rows": {g: dict(gse=g, decision="include", reason="Verified") for g in self.records},
+            "metadata": self.metadata,
+            "catalog_preview": draft,
+        }
+        path = runs.save(self.discovery, state)
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["status"], "review")
+        self.assertFalse(runs.replay(path)[1]["catalog_preview"]["studies"])
+
     def test_tamper_missing_files_and_unsafe_output(self):
         archive = runs.save(self.discovery, {})
         with self.assertRaisesRegex(ValueError, "empty"):
