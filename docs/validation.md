@@ -31,16 +31,17 @@ The JSON records fixture and source fingerprints, dependency lock, Python versio
 |---|---:|---:|
 | GEO metadata reads | 17 | 17 |
 | Distinct SRA links | 6 | 6 |
-| Count reads including retries | 16 | 2 |
-| Count cache hits | 0 | 13 |
-| Simulated model requests | 13 | 2 |
-| Model cache hits | 0 | 11 |
+| Studies excluded before count checks | 1 | 1 |
+| Count reads including retries | 15 | 2 |
+| Count cache hits | 0 | 12 |
+| Simulated model requests | 12 | 2 |
+| Model cache hits | 0 | 10 |
 
 CI runs five pairs on Windows and Ubuntu and saves a synthetic JSON report for each OS. Unexpected results, missing cases, changed request counts or replay mismatches fail the check. Timing differences alone do not fail CI because shared runner load varies. For a latency comparison, use the same machine, inputs, worker count and Python environment. Record at least 20 repetitions for a meaningful p95. With five observations, nearest-rank p95 is the maximum. Review both the timings and the work performed before attributing a change to performance.
 
 ## 2. Audit an existing run
 
-Use a trusted private checkpoint. The commands write new files and refuse to overwrite an existing report. Replace `RUN.zip` with the checkpoint path. The ignored `local_rebuild_inputs` folder exists after a local run.
+Use a trusted private checkpoint from a manual download or a command-line run. These commands write new files and refuse to overwrite an existing report. Replace `RUN.zip` with the checkpoint path. The optional output folder `local_rebuild_inputs` is excluded from Git.
 
 ```powershell
 uv run --locked python -m siftgeo evaluate RUN.zip --output local_rebuild_inputs/audit.json

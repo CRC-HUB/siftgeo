@@ -6,8 +6,9 @@ from http.client import HTTPException
 from threading import Event
 from time import perf_counter
 
-from . import conditions, runs, workflow
+from . import conditions, grouping, review_timing, runs, workflow
 from .progress import Journal
+from .execution import MODEL_LIMIT, track_model_calls
 from .policy import CountEvidence, classify_candidate
 
 
@@ -15,13 +16,14 @@ SCREENING_RESULT_VERSION = 4
 RAW_COUNT_RESULT_VERSION = 10
 
 
-def policy_versions(relevance, strategies):
+def policy_versions(relevance, strategies, *, check_raw_counts=True):
     prompt = relevance.STRATEGY_PROMPT_VERSION if strategies else relevance.PROMPT_VERSION
     return {
         "screening_result_version": SCREENING_RESULT_VERSION,
         "raw_count_result_version": RAW_COUNT_RESULT_VERSION,
+        "check_raw_counts": check_raw_counts,
         "library_strategies": strategies,
-        "prompt_version": prompt + relevance.RAW_COUNT_PROMPT_SUFFIX,
+        "prompt_version": prompt + relevance.RAW_COUNT_PROMPT_SUFFIX if check_raw_counts else prompt,
     }
 
 
@@ -63,6 +65,32 @@ def collect_provenance(state, classifier):
         calls.clear()
 
 
+def unchecked_counts():
+    return {
+        "raw_counts": "Not checked",
+        "count_status": "not_checked",
+        "count_terms": "",
+        "count_evidence": "",
+    }
+
+
+def sample_exclusion(geo, records):
+    """Stop on the first decisive GSM. Absence of a match never establishes eligibility."""
+    for checked, (gsm, record) in enumerate(records.items(), start=1):
+        if evidence := geo.disqualifying_specimen(record):
+            role = evidence["role"]
+            return {
+                "decision": "exclude",
+                "screening_method": "sample_exclusion_v1",
+                "samples_checked": checked,
+                "reason": f"{gsm} identifies an ineligible cohort ({evidence['quote']}).",
+                "evidence": [{"gsm": gsm, **evidence}],
+                f"{role}_cohorts_present": "present",
+                **unchecked_counts(),
+            }
+    return None
+
+
 def screen(
     selected,
     classifier,
@@ -79,15 +107,21 @@ def screen(
     library_sources=(),
     discovery=None,
     cancel=None,
+    on_overlap=None,
 ):
+    started = perf_counter()
     if not supports_screening(discovery):
         raise ValueError(
             "The current count verifier supports expression profiling by high throughput sequencing only."
         )
+    check_counts = state.setdefault("check_raw_counts", True)
+    if discovery is not None:
+        discovery["check_raw_counts"] = check_counts
     state.setdefault("batches", []).append(
         {
             "started": runs.utc(),
             "classifier": "llm",
+            "check_raw_counts": check_counts,
             "selected": list(selected),
             "limit": len(selected),
             "prompt_version": state.get("prompt_version"),
@@ -96,12 +130,12 @@ def screen(
     )
     pace = geo.sample_request_pacer()
     stop = cancel or Event()
-    started = perf_counter()
     study_timings = {gse: {} for gse in selected}
     if isinstance(getattr(classifier, "model", None), str):
         state["model"] = classifier.model
     # A running Streamlit session can retain the previous module during deployment.
     prepare_cached = getattr(relevance, "candidate_study_and_samples", None)
+    metadata_options = {} if check_counts else {"check_raw_counts": False}
     cached = discovery.setdefault("metadata", {}) if discovery is not None else {}
 
     journal = Journal(discovery, state)
@@ -120,19 +154,24 @@ def screen(
         try:
             with measure_stage(study_timings[gse], "metadata"):
                 retained = cached.get(gse, {})
+                study = None
                 if retained.get("records") and prepare_cached is not None:
                     series, records = retained["series"], retained["records"]
-                    study, samples = prepare_cached(gse, series, records)
                 elif discovery and discovery.get("frozen"):
                     raise ValueError("Missing frozen GEO metadata. Refresh discovery to fetch the record.")
                 elif (library_sources or library_strategies) and prepare_cached is not None:
                     series, records = discovery_geo_records(gse, pace)
                     cached[gse] = {"series": series, "records": records}
-                    study, samples = prepare_cached(gse, series, records)
                 else:
-                    study, samples, series, records = relevance.fetch_candidate_metadata(gse, pace)
+                    study, samples, series, records = relevance.fetch_candidate_metadata(
+                        gse, pace, **metadata_options
+                    )
                     series = geo.retain_series_metadata(series)
                     cached[gse] = {"series": series, "records": records}
+                if exclusion := sample_exclusion(geo, records):
+                    return exclusion, None, None
+                if study is None:
+                    study, samples = prepare_cached(gse, series, records, **metadata_options)
         except (OSError, HTTPException, ValueError, KeyError) as error:
             warning = None
             if isinstance(error, (OSError, HTTPException)):
@@ -142,15 +181,21 @@ def screen(
 
         if stop.is_set():
             return None
-        with measure_stage(study_timings[gse], "counts"):
-            previous = verified.get(gse)
-            if previous and previous[0] == runs.source_id(cached[gse]):
-                counts = CountEvidence.model_validate(previous[1]).as_row()
-            else:
-                counts = screen_raw_counts(
-                    gse, pace, series=series, records=records, review_preview=classifier.review_count_preview
-                )
-        if counts["raw_counts"] != "Available":
+        counts = unchecked_counts()
+        if check_counts:
+            with measure_stage(study_timings[gse], "counts"):
+                previous = verified.get(gse)
+                if previous and previous[0] == runs.source_id(cached[gse]):
+                    counts = CountEvidence.model_validate(previous[1]).as_row()
+                else:
+                    counts = screen_raw_counts(
+                        gse,
+                        pace,
+                        series=series,
+                        records=records,
+                        review_preview=classifier.review_count_preview,
+                    )
+        if check_counts and counts["raw_counts"] != "Available":
             reason = "No raw integer counts or RSEM expected counts were verified."
             if counts["count_status"] == "lookup_failed":
                 reason = "Count verification failed."
@@ -166,7 +211,9 @@ def screen(
             return None
         try:
             with measure_stage(study_timings[gse], "relevance"):
-                decision = classify_candidate(classifier, study, samples, library_strategies)
+                decision = classify_candidate(
+                    classifier, study, samples, library_strategies, check_raw_counts=check_counts
+                )
         except relevance.CRCRelevanceValidationError as error:
             return (
                 {"decision": "unverified", "reason": str(error), **counts},
@@ -188,7 +235,7 @@ def screen(
         return {**decision, **counts}, metadata, None
 
     def timed_candidate(gse):
-        with measure_stage(study_timings[gse], "elapsed"):
+        with track_model_calls(study_timings[gse]), measure_stage(study_timings[gse], "elapsed"):
             return screen_candidate(gse)
 
     completed = 0
@@ -219,10 +266,12 @@ def screen(
             attempts[gse] = attempts.get(gse, 0) + 1
             event["attempt"] = attempts[gse]
             event["reason_code"] = (
-                "metadata_unverified"
+                "sample_exclusion"
+                if decision.get("screening_method") == "sample_exclusion_v1"
+                else "metadata_unverified"
                 if "count_status" not in decision
                 else decision["count_status"]
-                if decision.get("raw_counts") != "Available"
+                if check_counts and decision.get("raw_counts") != "Available"
                 else "classification_" + decision["decision"]
             )
             if metadata != previous and previous is not None:
@@ -249,29 +298,111 @@ def screen(
         totals.update({k: v for k, v in timings.items() if k != "elapsed"})
     for stage in ("metadata", "counts", "relevance"):
         totals.setdefault(stage, 0.0)
-    state["screen_timing"] = {"elapsed": perf_counter() - started, "stages": totals, "completed": completed}
-    state["batches"][-1].update(
-        completed=completed, interrupted=completed < len(selected), timing=state["screen_timing"]
-    )
-    if workflow.plan_overlap(discovery, state):
-        if not stop.is_set():
-            refresh(discovery, pace, cancel=stop, journal=journal)
-    elif (
-        not stop.is_set()
-        and discovery is not None
-        and discovery.get("overlap_scope") != "eligible"
-        and "read_overlap" in discovery
-        and not discovery.get("frozen")
-    ):
-        refresh(discovery, pace)
+    timing = {
+        "eligibility_elapsed": perf_counter() - started,
+        "stages": totals,
+        "completed": completed,
+        "model_limit": MODEL_LIMIT,
+    }
+    try:
+        eligible = workflow.plan_overlap(discovery, state)
+        repeat_all = (
+            discovery is not None
+            and discovery.get("overlap_scope") != "eligible"
+            and "read_overlap" in discovery
+            and not discovery.get("frozen")
+        )
+        if not stop.is_set() and (eligible or repeat_all):
+            with measure_stage(timing, "overlap_elapsed"):
+                if on_overlap:
+                    on_overlap()
+                if eligible:
+                    refresh(discovery, pace, cancel=stop, journal=journal)
+                else:
+                    refresh(discovery, pace)
+    finally:
+        # The stage totals above sum concurrent workers. Measure the batch independently.
+        timing["elapsed"] = perf_counter() - started
+        state["screen_timing"] = timing
+        state["batches"][-1].update(completed=completed, interrupted=completed < len(selected), timing=timing)
 
 
 def prepare_catalog_preview(
-    included, retained, classifier, *, geo, catalog, atlas, report, previous=None, cancel=None, workers=6
+    included,
+    retained,
+    classifier,
+    *,
+    geo,
+    catalog,
+    atlas,
+    report,
+    previous=None,
+    cancel=None,
+    workers=6,
+    history=None,
+):
+    """Time one real preparation, including failed and cancelled attempts."""
+    started = perf_counter()
+    timings = {"started": runs.utc()}
+    calls = getattr(classifier, "provenance", None)
+    offset = len(calls) if isinstance(calls, list) else 0
+    if not isinstance(classifier, grouping.SampleFirst):
+        supplied = classifier
+        classifier = grouping.SampleFirst(
+            lambda: supplied if supplied is not None else geo.make_condition_classifier("llm"), geo=geo
+        )
+    classifier.decisions.clear()
+    status = "Failed"
+    elapsed, errors = {}, {}
+    try:
+        preview = _build_catalog_preview(
+            included,
+            retained,
+            classifier,
+            timings,
+            elapsed,
+            errors,
+            geo=geo,
+            catalog=catalog,
+            atlas=atlas,
+            report=report,
+            previous=previous,
+            cancel=cancel,
+            workers=workers,
+        )
+        status = "Cancelled" if preview is None else "Partial" if errors else "Complete"
+        return preview
+    finally:
+        timings["elapsed"] = perf_counter() - started
+        calls = classifier.provenance
+        timings["studies"] = review_timing.study_times(
+            included, calls[offset:] if isinstance(calls, list) else [], elapsed, errors, classifier.decisions
+        )
+        if history is not None:
+            item = review_timing.summary(
+                timings, included, retained, getattr(classifier, "model", None), status
+            )
+            history.append(item)
+            review_timing.append_local(item)
+
+
+def _build_catalog_preview(
+    included,
+    retained,
+    classifier,
+    timings,
+    elapsed,
+    errors,
+    *,
+    geo,
+    catalog,
+    atlas,
+    report,
+    previous,
+    cancel,
+    workers,
 ):
     """Build the proposed study and sample rows from the retained GEO records."""
-    started = perf_counter()
-    timings = {}
     records_by_study = {gse: retained[gse]["records"] for gse in included}
     included_samples = {gsm for records in records_by_study.values() for gsm in records}
     with measure_stage(timings, "catalog"):
@@ -314,10 +445,6 @@ def prepare_catalog_preview(
         return {**row, "conditions_by_gsm": by_gsm}, None, perf_counter() - start
 
     by_gse = {}
-    errors = {}
-    elapsed = {}
-    calls = getattr(classifier, "provenance", None)
-    offset = len(calls) if isinstance(calls, list) else 0
     cancel = cancel or Event()
     with measure_stage(timings, "annotation"):
         for gse, (study, error, duration) in workflow.completed_studies(included, annotate, cancel, workers):
@@ -331,25 +458,6 @@ def prepare_catalog_preview(
         return None
 
     merge_started = perf_counter()
-    if isinstance(calls, list):
-        # A classifier may have handled earlier runs. Only count this batch, after workers finish.
-        cached = set()
-        requests = Counter()
-        for call in calls[offset:]:
-            if call.get("cache"):
-                cached.add(call.get("input", {}).get("gse"))
-            elif call.get("gse"):
-                requests[call["gse"]] += 1
-        timings["studies"] = [
-            {
-                "gse": gse,
-                "elapsed": elapsed[gse],
-                "cached": gse in cached,
-                "requests": requests[gse],
-                "failed": gse in errors,
-            }
-            for gse in included
-        ]
     fingerprints = {gse: runs.source_id(retained[gse]) for gse in included}
     archive = dict((previous or {}).get("archived_reviews", {}))
     if previous:
@@ -364,6 +472,8 @@ def prepare_catalog_preview(
         "archived_reviews": archive,
         "accessions": included,
         "annotations": by_gse,
+        "grouping_version": grouping.VERSION if classifier.enabled else "full",
+        "grouping": {g: classifier.decisions[g] for g in included if g in classifier.decisions},
         "condition_policy": conditions.POLICY["version"],
         "vocabulary_sha256": runs.fingerprint(conditions.POLICY),
         "annotation_errors": {gse: errors[gse] for gse in included if gse in errors},
@@ -381,5 +491,4 @@ def prepare_catalog_preview(
     preview.update(workflow.review_tables(preview, retained, decisions, geo, catalog.SAMPLE_FIELDS))
     preview["interpretation_notes"] = conditions.interpretation_notes(by_gse, preview["samples"])
     timings["tables"] = perf_counter() - merge_started
-    timings["elapsed"] = perf_counter() - started
     return preview

@@ -1,11 +1,13 @@
 """Narrow adapters for external I/O. All callers can inject test transports."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from http.client import HTTPException
 from io import BytesIO
 import os
 from threading import Lock
+from time import perf_counter
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, build_opener
@@ -13,7 +15,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 import httpx
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
-from .execution import check_cancelled, model_slots, ncbi_pace, network_slots
+from .execution import add_metric, check_cancelled, model_slots, ncbi_pace, network_slots
 
 
 def transient(exc):
@@ -104,6 +106,21 @@ def entrez_client():
     return EntrezClient()
 
 
+_attempts = ContextVar("openai_http_attempts", default=0)
+
+
+def _count_attempt(request):
+    # HTTPX runs this hook for each send, including SDK-managed transport retries.
+    if _attempts.get():
+        add_metric("transport_retries")
+    _attempts.set(_attempts.get() + 1)
+
+
+def _count_rate_limit(response):
+    if response.status_code == 429:
+        add_metric("rate_limits")
+
+
 class OpenAIClient:
     """One SDK client per classifier, shared by workers. SDK owns transport retries."""
 
@@ -113,6 +130,7 @@ class OpenAIClient:
         self._lock = Lock()
 
     def request(self, body, max_attempts=3):
+        setup = perf_counter()
         from openai import APIError, APIStatusError, OpenAI
 
         with self._lock:
@@ -120,15 +138,36 @@ class OpenAIClient:
                 self._client = OpenAI(
                     api_key=self._key,
                     base_url="https://api.openai.com/v1",
-                    http_client=httpx.Client(follow_redirects=False, timeout=180),
+                    http_client=httpx.Client(
+                        follow_redirects=False,
+                        timeout=180,
+                        event_hooks={"request": [_count_attempt], "response": [_count_rate_limit]},
+                    ),
                     max_retries=max_attempts - 1,
                     timeout=180,
                 )
         try:
+            queued = perf_counter()
+            add_metric("model_setup", queued - setup)
             with model_slots:
+                add_metric("model_wait", perf_counter() - queued)
                 check_cancelled()
-                response = self._client.with_options(max_retries=max_attempts - 1).responses.create(**body)
-            return response.model_dump(mode="json", exclude_none=True)
+                token = _attempts.set(0)
+                add_metric("model_calls")
+                started = perf_counter()
+                try:
+                    response = self._client.with_options(max_retries=max_attempts - 1).responses.create(
+                        **body
+                    )
+                finally:
+                    add_metric("model_response", perf_counter() - started)
+                    _attempts.reset(token)
+            data = response.model_dump(mode="json", exclude_none=True)
+            usage = data.get("usage") or {}
+            for key in ("input_tokens", "output_tokens"):
+                if isinstance(usage.get(key), int):
+                    add_metric(key, usage[key])
+            return data
         except APIStatusError as error:
             raise OSError(f"OpenAI API returned HTTP {error.status_code}.") from None
         except APIError:

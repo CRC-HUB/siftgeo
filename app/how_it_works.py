@@ -42,9 +42,10 @@ SCREEN = """
       biopsies support including the study. When library strategies are selected, the LLM also compares
       the actual method described by the study and samples with those selections, rather than trusting
       the reported GEO strategy alone. Ambiguous evidence goes to manual review.</p>
-    <p>SiftGeo checks for raw integer counts in author-supplied supplementary files first, then in the
-      Series Matrix and finally in NCBI-generated counts. Verified RSEM expected counts are a fallback.
-      Click the accepted, excluded or needs-review bar to see the studies in that outcome.</p>
+    <p>With <strong>Verify raw count availability</strong> selected, SiftGeo checks author-supplied files,
+      the Series Matrix and NCBI-generated counts. Verified RSEM expected counts are a fallback.
+      With the box cleared, screening uses metadata and labels counts <strong>Not checked</strong>.
+      Each setting keeps its own results during the session.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example screening evidence</figcaption>
@@ -61,10 +62,10 @@ REVIEW = """
 <section class="walkthrough-scene" aria-labelledby="review-title">
   <div class="walkthrough-copy">
     <h2 id="review-title">See which samples belong together.</h2>
-    <p>For an eligible study, prepare draft tables at two levels. The study row describes the
-      comparison. The sample rows identify the material and condition for each specimen.</p>
-    <p>Review the assignments before reusing the data. When a condition cannot be resolved,
-      the study is flagged for manual review.</p>
+    <p>SiftGeo first checks the sample labels for each eligible study. The study row shows the
+      groups and the sample rows show which specimens belong to each group.</p>
+    <p>SiftGeo checks assay, material, treatment, study categories and replication locally.
+      The model helps with ambiguous groups or study details. Unresolved conditions go to manual review.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example review tables</figcaption>

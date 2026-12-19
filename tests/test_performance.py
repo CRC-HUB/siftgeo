@@ -2,8 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from csv import DictReader
 from gzip import compress
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from threading import Event, Lock
 from unittest.mock import Mock, patch
@@ -12,7 +13,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from app import main as ui
-from siftgeo import cli, execution, progress, runs, screening, workflow
+from siftgeo import cli, execution, progress, runs, screening, validation, workflow
 from siftgeo.clients import AtlasRepository, OpenAIClient
 from siftgeo.policy import CountEvidence
 import sra_overlap as sra
@@ -151,6 +152,8 @@ def test_simultaneous_geo_requests_share_one_read_but_no_mutable_data():
 
 
 def test_separate_network_and_model_limits():
+    assert execution.model_limit(None) == execution.model_limit("100") == 6
+    assert execution.model_limit("2") == 2
     # Load the SDK before timing worker coordination on a cold Python installation.
     import openai  # noqa: F401
 
@@ -164,18 +167,18 @@ def test_separate_network_and_model_limits():
         with lock:
             active += 1
             peak = max(active, peak)
-            if active == 3:
+            if active == execution.MODEL_LIMIT:
                 at_limit.set()
         assert release.wait(5)
         with lock:
             active -= 1
         return Mock(model_dump=Mock(return_value={"id": "fixture"}))
 
-    clients = [OpenAIClient("unused") for _ in range(6)]
+    clients = [OpenAIClient("unused") for _ in range(8)]
     for client in clients:
         client._client = Mock()
         client._client.with_options.return_value.responses.create.side_effect = request
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         tasks = [pool.submit(c.request, {}) for c in clients]
         try:
             assert at_limit.wait(5)
@@ -184,7 +187,49 @@ def test_separate_network_and_model_limits():
         finally:
             release.set()
         assert all(t.result()["id"] == "fixture" for t in tasks)
-    assert peak == 3
+    assert peak == execution.MODEL_LIMIT
+
+
+def test_openai_retry_measurements_are_per_request_and_per_study():
+    import httpx
+    from siftgeo import clients
+
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"retry-after-ms": "1"}, json={"error": {"message": "slow"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_test",
+                "status": "completed",
+                "object": "response",
+                "output": [],
+                "usage": {"input_tokens": 45, "output_tokens": 6, "total_tokens": 51},
+            },
+        )
+
+    client = OpenAIClient("offline")
+
+    class Offline(httpx.Client):
+        def __init__(self, **kwargs):
+            super().__init__(transport=httpx.MockTransport(respond), **kwargs)
+
+    # Use the installed SDK with a local HTTP transport, including its real retry loop.
+    with patch.object(clients.httpx, "Client", Offline):
+        first, second = {}, {}
+        for metrics in (first, second):
+            with execution.track_model_calls(metrics):
+                client.request({"model": "offline", "input": "test"})
+    assert len(calls) == 3
+    assert first["transport_retries"] == first["rate_limits"] == 1
+    assert second["transport_retries"] == second["rate_limits"] == 0
+    for metrics in (first, second):
+        assert metrics["model_calls"] == 1 and metrics["model_corrections"] == 0
+        assert metrics["input_tokens"] == 45 and metrics["output_tokens"] == 6
+        assert metrics["model_response"] > 0 and metrics["model_wait"] >= 0 and metrics["model_setup"] >= 0
 
 
 def test_fast_count_path_requires_valid_preview_preserves_inventory():
@@ -345,6 +390,102 @@ def test_interrupted_metadata_recovers_only_completed_records_offline(monkeypatc
     journal.write_bytes(journal.read_bytes().replace(b"GSE1", b"GSE3"))
     with pytest.raises(ValueError, match="checksum"):
         progress.recover(journal)
+
+
+@pytest.mark.parametrize(
+    "record,field,quote,role",
+    [
+        (
+            {"characteristics_ch1": ["cell type: Chronic myelogenous leukemia", "treatment: No treatment"]},
+            "characteristics",
+            "cell type: Chronic myelogenous leukemia",
+            "other_cancer",
+        ),
+        (
+            {"characteristics_ch1": ["cell type: AML"], "source_name_ch1": ["primary AML"]},
+            "characteristics",
+            "cell type: AML",
+            "other_cancer",
+        ),
+        (
+            {
+                "title": ["Primary gastric tumor, early-stage (stage I-II), EGC-1"],
+                "source_name_ch1": ["stomach"],
+            },
+            "title",
+            "Primary gastric tumor, early-stage (stage I-II), EGC-1",
+            "other_cancer",
+        ),
+        (
+            {"characteristics_ch1": ["disease: Crohn's disease"]},
+            "characteristics",
+            "disease: Crohn's disease",
+            "other_disease",
+        ),
+        ({"source_name_ch1": ["breast cancer"]}, "source_name", "breast cancer", "other_cancer"),
+    ],
+)
+def test_one_disqualifying_sample_stops_before_counts_and_model(record, field, quote, role):
+    cohort = {"GSM1": {"title": ["CRC"]}, "GSM2": record, "GSM3": {"title": ["Other"]}}
+    search = {
+        "metadata": {"GSE1": {"series": "^SERIES = GSE1", "records": cohort}},
+        "candidates": ["GSE1"],
+        "frozen": True,
+    }
+    state = {"rows": {}, "metadata": {}}
+    model = Mock(provenance=[])
+    counts = Mock(side_effect=AssertionError("count check after disease exclusion"))
+    with (
+        patch.object(geo, "disqualifying_specimen", wraps=geo.disqualifying_specimen) as check,
+        patch.object(ui.relevance, "candidate_study_and_samples") as prepare,
+    ):
+        screening.screen(
+            search["candidates"],
+            model,
+            state,
+            geo=geo,
+            relevance=ui.relevance,
+            discovery=search,
+            discovery_geo_records=None,
+            screen_raw_counts=counts,
+            completed_studies=workflow.completed_studies,
+            report=Mock(),
+            refresh=Mock(),
+            library_strategies=("RNA-Seq",),
+        )
+    assert check.call_count == 2
+    prepare.assert_not_called()
+    counts.assert_not_called()
+    assert not model.mock_calls
+    row = state["rows"]["GSE1"]
+    assert row["decision"] == "exclude" and row["samples_checked"] == 2
+    assert row["raw_counts"] == "Not checked" and "count_verification" not in row
+    assert row[f"{role}_cohorts_present"] == "present"
+    assert row["evidence"] == [{"gsm": "GSM2", "field": field, "quote": quote, "role": role}]
+    assert state["history"][0]["reason_code"] == "sample_exclusion"
+    assert set(state["history"][0]["timing"]) == {"metadata", "elapsed"}
+    assert not validation.audit({**search, "run": {"run_id": "test"}}, state)["flags"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"title": ["Breast cancer comparison"], "source_name_ch1": ["liver"]},
+        {"characteristics_ch1": ["history: breast cancer", "diagnosis: CRC"]},
+        {"characteristics_ch1": ["disease: no evidence of melanoma"]},
+        {"characteristics_ch1": ["treatment: colitis", "cell line: RKO"]},
+        {"characteristics_ch1": ["disease: ulcerative colitis-associated CRC"]},
+        {"characteristics_ch1": ["disease: ulcerative colitis", "tissue: colorectal tumor"]},
+        {"characteristics_ch1": ["disease: colitis", "diagnosis: FAP"]},
+        {"title": ["Normal adjacent tissue"], "characteristics_ch1": ["diagnosis: breast cancer"]},
+        {"characteristics_ch1": ["cell line: HCT116", "disease: gastric cancer"]},
+        {"title": ["Liver metastasis"], "characteristics_ch1": ["primary cancer: colon"]},
+        {"source_name_ch1": ["liver cancer"], "description": ["Metastasis from colon cancer"]},
+        {"title": ["Primary gastric tumor"], "description": ["Possible CRC origin"]},
+    ],
+)
+def test_context_or_conflict_never_causes_early_exclusion(record):
+    assert screening.sample_exclusion(geo, {"GSM1": record}) is None
 
 
 def test_recover_screening_after_abrupt_stop_preserves_attempt_and_evidence(monkeypatch):
@@ -585,7 +726,124 @@ def test_cache_identity_includes_model_and_retained_input_but_ignores_sra():
         assert lookup.call_count == 3
 
 
-def test_streamlit_background_screen_and_draft_wait_for_overlap():
+def test_session_count_cache_ignores_disk_and_cannot_write_even_on_an_empty_cache():
+    series, samples = records("GSE1", None)
+
+    def verify():
+        return ui.screen_raw_counts("GSE1", Mock(), series=series, records=samples)
+
+    with patch.object(
+        checker, "check_rna_seq", return_value={"has_rna_seq_counts": True, "source": "ncbi_generated"}
+    ) as lookup:
+        with execution.session_storage({}):
+            first = verify()
+            assert verify() == first and lookup.call_count == 1
+            assert not checker.COUNT_CACHE_DIR.exists()
+        assert verify() == first and lookup.call_count == 2
+        path = checker.COUNT_CACHE_DIR / "GSE1.json"
+        timestamp = path.stat().st_mtime_ns
+        with execution.session_storage({}):
+            assert verify() == first and lookup.call_count == 3
+        assert path.stat().st_mtime_ns == timestamp
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_screen_wait_includes_overlap_and_chart_and_freezes_on_rerun(background, monkeypatch):
+    now = 100.0
+    sequence = []
+    classifier = Mock(model="offline", provenance=[])
+    chart, download = ui.st.altair_chart, runs.download_bytes
+
+    def factory():
+        nonlocal now
+        now += 0.4
+        return classifier
+
+    def classify(*args, **kwargs):
+        nonlocal now
+        execution.add_metric("model_calls")
+        execution.add_metric("model_wait", 0.75)
+        execution.add_metric("model_response", 32.15)
+        execution.add_metric("input_tokens", 512)
+        execution.add_metric("output_tokens", 8)
+        now += 32.9
+        return {"decision": "include", "reason": "CRC"}
+
+    def overlap(links, pace):
+        nonlocal now
+        now += 8.0
+        sequence.append("overlap")
+        return runinfo(links, pace)
+
+    def enqueue(*args, **kwargs):
+        nonlocal now
+        now += 0.2
+        sequence.append("chart")
+        return chart(*args, **kwargs)
+
+    def archive(*args):
+        if args[1].get("rows"):
+            sequence.append("checkpoint")
+        return download(*args)
+
+    classifier.classify_relevance.side_effect = classify
+    monkeypatch.setattr(screening, "perf_counter", lambda: now)
+    monkeypatch.setattr(ui, "perf_counter", lambda: now)
+    monkeypatch.setattr(geo, "search_accessions", lambda q: iter(["GSE1"]))
+    monkeypatch.setattr(ui, "discovery_geo_records", records)
+    monkeypatch.setattr(ui.relevance.OpenAICRCRelevanceClassifier, "from_env", factory)
+    monkeypatch.setattr(ui.relevance, "candidate_study_and_samples", lambda *a, **kw: ({"gse": "GSE1"}, []))
+    monkeypatch.setattr(sra, "lookup_runinfo", overlap)
+    monkeypatch.setattr(catalog, "read_overlap_catalog", lambda **kw: {})
+    monkeypatch.setattr(ui.st, "altair_chart", enqueue)
+    downloads = Mock(wraps=ui.st.download_button)
+    monkeypatch.setattr(ui.st, "download_button", downloads)
+    monkeypatch.setattr(runs, "download_bytes", archive)
+    test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=15).run()
+    test.button(key="run_search").click().run()
+    test.checkbox(key=ui.CHECK_COUNTS_KEY).uncheck().run()
+    test.checkbox(key="search_background").set_value(background).run()
+    test.button(key="check_crc_relevance").click().run()
+    if ui.jobs.JOB in test.session_state:
+        test.session_state[ui.jobs.JOB].future.result(timeout=6)
+        test.run()
+    assert not test.exception and not test.error
+    assert sequence[:3] == ["overlap", "chart", "checkpoint"]
+    _, saved = runs.replay(test.session_state["checkpoint_bytes"])
+    assert "_outcomes_requested_at" not in saved
+    timing = saved["screen_timing"]
+    assert timing["eligibility_elapsed"] == pytest.approx(32.9)
+    assert timing["overlap_elapsed"] == pytest.approx(8)
+    assert timing["elapsed"] == pytest.approx(40.9)
+    assert timing["outcomes_elapsed"] == pytest.approx(41.5)
+    assert timing["stages"]["model_calls"] == 1
+    assert any("Waiting for a slot 0.75 s" in c.value and "512 input tokens" in c.value for c in test.caption)
+    usage = next(df.value for df in test.dataframe if "API (s)" in df.value.columns)
+    assert usage.loc["GSE1", "API (s)"] == 32.15
+    assert usage.loc["GSE1", "Retries"] == 0
+    review = next(
+        call.kwargs["data"]
+        for call in downloads.call_args_list
+        if call.kwargs.get("file_name") == "geo_crc_relevance_review.csv"
+    )
+    row = next(DictReader(StringIO(review)))
+    assert row["counts_seconds"] == "" and row["check_raw_counts"] == "False"
+    assert row["model_wait_seconds"] == "0.75" and row["model_response_seconds"] == "32.15"
+    assert row["input_tokens"] == "512" and row["transport_retries"] == "0"
+    assert any("**Screening time** · 41.5 s" in m.value for m in test.markdown)
+    assert any("Read overlap 8.0 s" in c.value for c in test.caption)
+    now += 100
+    selection = {"selection": {ui.SELECTION_NAME: [{"outcome": "Accepted"}]}}
+    with patch.object(ui.st, "altair_chart", return_value=selection):
+        test.toggle(key="show_crc_screening_rationale").set_value(True).run()
+        assert test.button(key="clear_screening_outcome").label == "Show all studies"
+    assert any("**Screening time** · 41.5 s" in m.value for m in test.markdown)
+    assert sequence.count("checkpoint") == 1
+    classifier.classify_relevance.assert_called_once()
+
+
+@pytest.mark.parametrize("check_counts", [True, False])
+def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
     classifier = Mock(model="fixture", provenance=[])
     classifier.classify_relevance.return_value = {"decision": "include", "reason": "CRC"}
     annotation = Mock(provenance=[])
@@ -610,6 +868,7 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap():
         test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=15).run()
         test.checkbox(key="search_defer_overlap").check()
         test.button(key="run_search").click().run()
+        test.checkbox(key=ui.CHECK_COUNTS_KEY).set_value(check_counts).run()
         test.checkbox(key="search_background").check().run()
         for key in ("check_crc_relevance", "prepare_catalog_preview", "finish_retrieval"):
             test.button(key=key).click().run()
@@ -618,15 +877,23 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap():
                 test.session_state[ui.jobs.JOB].future.result(timeout=6)
                 test.run()
             assert not test.exception and not test.error
-            search, state = runs.replay(test.session_state["checkpoint_path"])
+            assert not runs.RUNS.exists() and not checker.COUNT_CACHE_DIR.exists()
+            search, state = runs.replay(test.session_state["checkpoint_bytes"])
+            assert state["check_raw_counts"] is check_counts
+            assert "overlap_elapsed" not in state["screen_timing"]
+            assert state["screen_timing"]["outcomes_elapsed"] >= state["screen_timing"]["elapsed"]
+            assert test.checkbox(key=ui.CHECK_COUNTS_KEY).value is check_counts
             status, files = runs.results(search, state)
             assert state["rows"]["GSE1"]["decision"] == "include"
             if key == "prepare_catalog_preview":
                 assert status == "partial"
+                assert len(state["review_attempts"]) == 1
+                assert state["review_attempts"][0]["status"] == "Complete"
                 assert len(state["catalog_preview"]["studies"]) == 1
                 assert b"GSE1" not in files["results/studies.csv"]
         assert status == "complete"
         assert b"GSE1" in files["results/studies.csv"]
+        assert len(state["review_attempts"]) == 1
         classifier.classify_relevance.assert_called_once()
         annotation.classify_with_samples.assert_called_once()
 
@@ -673,5 +940,6 @@ def test_streamlit_background_discovery_cancel_and_continue(monkeypatch):
         assert not test.exception
         assert test.session_state[ui.DISCOVERY_RESULT_KEY]["overlap_status"] == "ready"
         assert (
-            runs.replay(test.session_state["checkpoint_path"])[0]["read_overlap"]["candidate_verified"] == 2
+            runs.replay(test.session_state["checkpoint_bytes"])[0]["read_overlap"]["candidate_verified"] == 2
         )
+        assert not runs.RUNS.exists()

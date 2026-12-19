@@ -2373,6 +2373,55 @@ CRC_SAMPLE_NON_TUMOR = re.compile(
     r'\b(?:normal|healthy|benign|non ?(?:tumou?r(?:ous)?|cancer(?:ous)?|malignant|neoplastic)|'
     r'cancer free|tumou?r free|adjacent tissue|adjacent mucosa|adjacent to (?:the )?tumou?r)\b'
 )
+# Early screening requires a specimen label, not a mention in free text.
+PRIMARY_NON_CRC_TUMOR = re.compile(
+    rf'primary (?:{NON_CRC_CANCER_SITE}) (?:tumou?r|{MALIGNANCY})'
+    r'(?:, (?:early|advanced|late) stage(?: \(stage [ivx0-9 ]+\))?(?:, [a-z0-9 ]+)?)?'
+)
+LEUKEMIA_LABEL = re.compile(r'(?:acute|chronic) (?:myeloid|myelogenous|lymphoid|lymphocytic|lymphoblastic) leuka?emia')
+AMBIGUOUS_SPECIMEN = re.compile(
+    r'\b(?:m?crc|larc|fap|adenomas?|polyps?|polyposis|metasta\w*|history|comorbid\w*|'
+    r'controls?|suspected|possible|negative|no(?! treatment\b)|without|non|unaffected|unconfirmed)\b'
+)
+
+
+def disqualifying_specimen(record):
+    """Return a source-grounded exclusion only for unambiguous profiled material."""
+    fields = {key: field_values(record, EXPORT_FIELDS[key]) for key in ('characteristics', 'source_name', 'title')}
+    for field, text in fields.items():
+        for quote in text.splitlines():
+            name, label = '', quote
+            if field == 'characteristics':
+                key, _, label = quote.partition(':')
+                name = normalize_seq_text(key)
+                if name not in SAMPLE_DIAGNOSIS_FIELDS and name not in DISEASE_COHORT_FIELDS:
+                    continue
+            value = normalize_seq_text(label)
+            # A bare title may just name an experimental arm. A primary tumor
+            # explicitly identifies the specimen even when the tissue is just an organ.
+            if PRIMARY_NON_CRC_TUMOR.fullmatch(value):
+                role = 'other_cancer'
+            elif field == 'title':
+                continue
+            elif (NON_CRC_CANCER.fullmatch(value) or LEUKEMIA_LABEL.fullmatch(value)
+                  or (value == 'aml' and name in ('cell type', 'diagnosis', 'disease', 'cancer type'))
+                  or (name in PRIMARY_CANCER_FIELDS and NON_CRC_CANCER_TYPE.fullmatch(value))):
+                role = 'other_cancer'
+            elif NON_CRC_DISEASE.fullmatch(value):
+                role = 'other_disease'
+            else:
+                continue
+            # Conflicting labels in this same GSM need the full assessment.
+            description = field_values(record, EXPORT_FIELDS['description'])
+            context = normalize_seq_text('\n'.join((*fields.values(), description)))
+            if ((CRC_SAMPLE_SITE.search(context) and CRC_SAMPLE_TUMOR.search(context))
+                    or any(pattern.search(context) for pattern in
+                           (CRC_TOPIC, CRC_KNOWN_CELL_LINE, CRC_SAMPLE_NON_TUMOR, AMBIGUOUS_SPECIMEN))):
+                return None
+            return {'field': field, 'quote': quote, 'role': role}
+    return None
+
+
 CRC_SAMPLE_SITE_FIELDS = {
     'tissue', 'tissue type', 'organ', 'site', 'sample site', 'sampling site',
     'primary site', 'anatomical site', 'tissue of origin', 'origin', 'material', 'source', 'source name',
@@ -3161,8 +3210,11 @@ def saved_samples_by_study(sample_csv, accessions):
 
 
 def make_condition_classifier(mode):
+    if mode == 'sample-first':
+        from siftgeo.grouping import SampleFirst
+        return SampleFirst(lambda: make_condition_classifier('llm'), geo=sys.modules[__name__])
     if mode != 'llm':
-        raise ValueError('Study annotations now use the LLM. Legacy rules are separate from discovery.')
+        raise ValueError('Select sample-first grouping or full LLM annotation.')
     # Lazy import keeps unrelated metadata audits and app helpers independent
     # of API credentials/dependencies.
     try:
@@ -4171,8 +4223,8 @@ def main():
     search_parser.add_argument('--limit', type=int, help='Target eligible new studies (default: 10) or condition review studies (default: 5)')
     search_parser.add_argument('--mode', choices=('discovery', 'screening'),
                                help='Record candidates only or run the paired catalog pipeline')
-    search_parser.add_argument('--condition-classifier', choices=('llm',), default='llm',
-                               help='Study annotation classifier (OpenAI LLM)')
+    search_parser.add_argument('--condition-classifier', choices=('sample-first', 'llm'), default='sample-first',
+                               help='Group and annotate locally with LLM fallback, or request full LLM annotation')
     search_parser.add_argument('--crc-relevance', choices=('rules', 'llm'), default='rules',
                                help='CRC eligibility gate; opt in to the new LLM gate after reviewing the pilot')
     search_parser.add_argument('--only-unresolved', action='store_true',

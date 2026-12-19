@@ -13,7 +13,7 @@ import zipfile
 import httpx
 from app import main as app
 from scripts import import_atlas_catalog as importer
-from siftgeo import catalog, cli, consistency, matrix, runs, screening
+from siftgeo import catalog, cli, consistency, matrix, runs, screening, validation, workflow
 from siftgeo.clients import EntrezClient, OpenAIClient
 from siftgeo.policy import CountEvidence
 
@@ -98,7 +98,11 @@ class RunContracts(unittest.TestCase):
             return annotate(study, samples)
 
         self.classifier.classify_with_samples.side_effect = record
-        draft = app.prepare_catalog_preview(("GSE2", "GSE3"), self.metadata, self.classifier)
+        history = []
+        draft = app.prepare_catalog_preview(("GSE2", "GSE3"), self.metadata, self.classifier, history=history)
+        self.assertEqual(history[0]["source"], "Mixed")
+        self.assertEqual(history[0]["elapsed"], draft["timings"]["elapsed"])
+        self.assertEqual([history[0][k] for k in ("cached", "fresh", "calls", "repairs")], [1, 1, 2, 1])
         details = draft["timings"]["studies"]
         self.assertEqual(
             [(d["gse"], d["cached"], d["requests"]) for d in details], [("GSE2", True, 0), ("GSE3", False, 2)]
@@ -108,9 +112,42 @@ class RunContracts(unittest.TestCase):
             "rows": {g: dict(gse=g, decision="exclude" if g == "GSE1" else "include") for g in self.records},
             "metadata": self.metadata,
             "catalog_preview": draft,
+            "review_attempts": history,
         }
         _, restored = runs.replay(runs.save(self.discovery, state))
         self.assertEqual(restored["catalog_preview"]["timings"], draft["timings"])
+        self.assertEqual(restored["review_attempts"], history)
+        with (self.folder / "review_timings.csv").open(encoding="utf-8", newline="") as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), 1)
+
+    def test_failed_and_cancelled_preparations_keep_wall_time_without_replacing_the_last_draft(self):
+        from threading import Event
+
+        history = []
+        self.classifier.provenance = []
+        with patch.object(app.supabase_catalog, "preview_inputs", side_effect=OSError("Unavailable")):
+            with self.assertRaisesRegex(OSError, "Unavailable"):
+                app.prepare_catalog_preview(("GSE2",), self.metadata, self.classifier, history=history)
+        self.assertEqual(history[0]["status"], "Failed")
+        self.assertIsNotNone(history[0]["catalog"])
+        self.assertIsNone(history[0]["annotation"])
+        stop = Event()
+        stop.set()
+        result = screening.prepare_catalog_preview(
+            ("GSE2",),
+            self.metadata,
+            self.classifier,
+            geo=geo,
+            catalog=app.supabase_catalog,
+            atlas=app.AtlasRepository(app.supabase_catalog),
+            report=lambda n: None,
+            history=history,
+            cancel=stop,
+        )
+        self.assertIsNone(result)
+        self.assertEqual([item["status"] for item in history], ["Failed", "Cancelled"])
+        self.assertTrue(all(item["elapsed"] >= 0 and item["calls"] == 0 for item in history))
+        self.classifier.classify_with_samples.assert_not_called()
 
     def test_offline_comparison_reports_study_drift_separately_from_sample_assignments(self):
         baseline = self._annotation_archive()
@@ -366,6 +403,75 @@ class RunContracts(unittest.TestCase):
             classifier.classify_relevance.call_args.kwargs,
             {"check_raw_counts": True, "library_strategies": ("RNA-Seq",)},
         )
+
+    def test_switching_count_modes_keeps_overlap_and_manual_reviews_separate(self):
+        search = self.discovery
+        app.st.session_state[app.DISCOVERY_RESULT_KEY] = search
+        search.update(overlap_scope="eligible", overlap_status="awaiting_screening")
+        checked = app.screening_workspace(search, (), True)
+        checked["rows"]["GSE1"] = {"decision": "uncertain", "raw_counts": "Available"}
+        checked["metadata"]["GSE1"] = self.metadata["GSE1"]
+        checked["manual_decisions"]["GSE1"] = "include"
+        search.update(overlap_candidates=["GSE1"], read_overlap={"pairs": []}, overlap_status="ready")
+        unchecked = app.screening_workspace(search, (), False)
+        self.assertEqual(unchecked["rows"], {})
+        self.assertNotIn("read_overlap", search)
+        self.assertEqual(search["overlap_status"], "awaiting_screening")
+        unchecked["rows"]["GSE1"] = {"decision": "exclude"}
+        search.update(overlap_candidates=[], overlap_status="pending")
+        self.assertIs(app.screening_workspace(search, (), True), checked)
+        self.assertEqual(search["overlap_candidates"], ["GSE1"])
+        self.assertEqual(search["overlap_status"], "ready")
+        self.assertEqual(search["read_overlap"], {"pairs": []})
+        self.assertIs(app.screening_workspace(search, (), False), unchecked)
+        self.assertEqual(unchecked["manual_decisions"], {})
+        self.assertEqual(search["overlap_status"], "pending")
+
+    def test_counts_off_survives_retry_manual_review_and_checkpoint_replay(self):
+        self.discovery["library_strategies"] = ("RNA-Seq",)
+        path = runs.save(self.discovery, {})
+        classifier = Mock(model="fixture", provenance=[])
+        classifier.classify_relevance.side_effect = [
+            app.relevance.CRCRelevanceValidationError("invalid evidence"),
+            {"decision": "uncertain", "reason": "Unclear origin"},
+            {
+                "decision": "include",
+                "reason": "Eligible",
+                "evidence": [{"field": "title", "gsm": "GSM20", "quote": "Public specimen"}],
+            },
+        ]
+        with (
+            patch.object(app.relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=classifier),
+            patch.object(app.supp_file_checker, "check_rna_seq", side_effect=AssertionError("count lookup")),
+            patch.object(
+                app.supp_file_checker, "reported_raw_count_files", side_effect=AssertionError("count reports")
+            ),
+        ):
+            first = cli.screen(path, 1, check_raw_counts=False)
+            retried = cli.screen(first, 1, retry=True)
+            final = cli.screen(retried, 1)
+            with self.assertRaisesRegex(ValueError, "Changing count verification"):
+                cli.screen(final, 1, check_raw_counts=True)
+        self.assertEqual(classifier.classify_relevance.call_count, 3)
+        for request in classifier.classify_relevance.call_args_list:
+            self.assertEqual(request.kwargs, {"check_raw_counts": False, "library_strategies": ("RNA-Seq",)})
+        found, state = runs.replay(final)
+        self.assertNotEqual(validation.identity(found, "GSE1"), validation.identity(self.discovery, "GSE1"))
+        self.assertFalse(state["check_raw_counts"])
+        self.assertTrue(all(not batch["check_raw_counts"] for batch in state["batches"]))
+        self.assertTrue(all("counts" not in event["timing"] for event in state["history"]))
+        self.assertEqual(state["rows"]["GSE2"]["raw_counts"], "Not checked")
+        self.assertNotIn("missing_count_verification", validation.audit(found, state)["flags"])
+        self.assertIn("unsupported_method", validation.audit(found, state)["flags"])
+        state["manual_decisions"] = {"GSE1": "include"}
+        self.assertEqual(workflow.effective_screening_row(state, "GSE1")["decision"], "include")
+        self.assertEqual(
+            workflow.effective_screening_row({**state, "check_raw_counts": True}, "GSE1")["decision"],
+            "uncertain",
+        )
+        _, files = runs.results(found, state)
+        self.assertEqual(len(files["results/counts.csv"].splitlines()), 1)
+        self.assertFalse(json.loads(files["results/reconciliation.json"])["check_raw_counts"])
 
     def test_matrix_coverage_integer_validation_and_truncation(self):
         ids = [f"GSM{i}" for i in range(42)]

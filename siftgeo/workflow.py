@@ -2,6 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from itertools import islice
 from threading import Event
 import json
@@ -149,7 +150,7 @@ def discover(
                     if batch:
                         report("libraries")
                         for rank, gse in batch:
-                            active[pool.submit(check, gse)] = (rank, gse)
+                            active[pool.submit(copy_context().run, check, gse)] = (rank, gse)
                 if not active:
                     break
                 finished, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -290,7 +291,7 @@ def completed_studies(items, process, stop, workers=6):
             while True:
                 if not stop.is_set():
                     for item in islice(pending, workers - len(active)):
-                        active[pool.submit(process_study, stop, process, item)] = item
+                        active[pool.submit(copy_context().run, process_study, stop, process, item)] = item
                 if not active:
                     break
                 finished, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -310,13 +311,19 @@ def completed_studies(items, process, stop, workers=6):
                     future.cancel()
 
 
+def can_manually_include(state, gse):
+    row = state["rows"][gse]
+    skipped = state.get("check_raw_counts") is False and row.get("count_status") == "not_checked"
+    return gse in state["metadata"] and (row.get("raw_counts") == "Available" or skipped)
+
+
 def effective_screening_row(state, gse):
     """Apply manual review without replacing the original screening evidence."""
     row = state["rows"][gse]
     manual = state.get("manual_decisions", {}).get(gse)
     if row["decision"] != "uncertain" or manual not in ("include", "exclude"):
         return row
-    if manual == "include" and (row.get("raw_counts") != "Available" or gse not in state["metadata"]):
+    if manual == "include" and not can_manually_include(state, gse):
         return row
     reason = "Manually included after review." if manual == "include" else "Manually excluded after review."
     return {**row, "decision": manual, "reason": reason}

@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from . import runs, workflow
+from .execution import session_cache
 
 
 class Journal:
@@ -13,7 +14,7 @@ class Journal:
 
     def __init__(self, search, state):
         self.path = None
-        if search and "run" in search:
+        if session_cache.get() is None and search and "run" in search:
             folder = runs.RUNS / str(UUID(search["run"]["run_id"]))
             folder.mkdir(parents=True, exist_ok=True)
             self.path = folder / "progress.jsonl"

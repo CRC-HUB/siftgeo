@@ -46,6 +46,7 @@ def _snapshot(path):
         "parent_id": search["run"].get("parent_id"),
         "catalog_sha256": runs.fingerprint(draft["existing_samples"]),
         "policy": draft.get("condition_policy"),
+        "grouping_version": draft.get("grouping_version", "full"),
         "vocabulary_sha256": draft.get("vocabulary_sha256"),
         "status": status,
         "studies": len(studies),

@@ -43,6 +43,9 @@ def identity(search, gse):
         "policy_version": config.get("policy_version", 1),
         "rubric": "siftgeo-eligibility-v1",
     }
+    # Keep old verified-count reference sheets valid, never apply them to a different question.
+    if search.get("check_raw_counts") is False:
+        policy["check_raw_counts"] = False
     return {
         "gse": gse,
         "source_sha256": runs.source_id(search["metadata"].get(gse, {})),
@@ -195,7 +198,8 @@ def audit(search, state):
         if not str(row.get("reason") or "").strip():
             flags["missing_reason"].append(gse)
         evidence = row.get("count_verification", {})
-        if outcome == "include" and evidence.get("status") != "present":
+        skipped = state.get("check_raw_counts") is False and row.get("count_status") == "not_checked"
+        if outcome == "include" and not skipped and evidence.get("status") != "present":
             flags["missing_count_verification"].append(gse)
         if outcome in BINARY and not (outcome == "exclude" and evidence.get("status") == "absent"):
             citations = row.get("evidence") or []
@@ -222,6 +226,7 @@ def audit(search, state):
         "run_id": search["run"]["run_id"],
         "model": state.get("model"),
         "prompt_version": state.get("prompt_version"),
+        "check_raw_counts": state.get("check_raw_counts", True),
         "candidates": len(search["candidates"]),
         "automated": {k: counts[k] for k in OUTCOMES},
         "manual_overrides_ignored": len(state.get("manual_decisions", {})),

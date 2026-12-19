@@ -86,7 +86,7 @@ def discover(
     return path
 
 
-def screen(path, limit, retry=False):
+def screen(path, limit, retry=False, *, check_raw_counts=None):
     discovery, state = runs.replay(path)
     if discovery.get("pending_stage"):
         raise ValueError("Continue the interrupted discovery before screening.")
@@ -106,7 +106,19 @@ def screen(path, limit, retry=False):
     )
     discovery["frozen"] = True
     strategies = discovery["library_strategies"]
-    for key, value in screening.policy_versions(relevance, strategies).items():
+    saved_mode = state.get("check_raw_counts", discovery.get("check_raw_counts", True))
+    if check_raw_counts is None:
+        check_raw_counts = saved_mode
+    if state.get("rows") and check_raw_counts != saved_mode:
+        raise ValueError(
+            "Changing count verification requires a discovery checkpoint without screening decisions."
+        )
+    if not state.get("rows") and check_raw_counts != saved_mode:
+        # A discovery-only download may already have the checkbox's initial policy.
+        state = {}
+    for key, value in screening.policy_versions(
+        relevance, strategies, check_raw_counts=check_raw_counts
+    ).items():
         if state.setdefault(key, value) != value:
             raise ValueError("Incompatible screening versions. Refresh discovery first.")
     rows = state.setdefault("rows", {})
@@ -165,9 +177,18 @@ def discover_command(
 
 
 @app.command("screen")
-def screen_command(archive: Path, limit: int = typer.Option(..., min=1), retry: bool = False):
-    """Screen pending candidates using live count evidence and OpenAI. Retry only unverified studies."""
-    print(screen(archive, limit, retry))
+def screen_command(
+    archive: Path,
+    limit: int = typer.Option(..., min=1),
+    retry: bool = False,
+    check_raw_counts: bool | None = typer.Option(
+        None,
+        "--check-raw-counts/--no-check-raw-counts",
+        help="Verify count availability by default. Continuing a screen retains its original setting.",
+    ),
+):
+    """Screen pending candidates. Retry only unverified studies."""
+    print(screen(archive, limit, retry, check_raw_counts=check_raw_counts))
 
 
 @app.command()

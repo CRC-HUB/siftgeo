@@ -1,5 +1,6 @@
 """Offline regression tests for the Streamlit accession-discovery app."""
 
+import csv
 from gzip import compress
 from io import BufferedReader, BytesIO
 from pathlib import Path
@@ -25,6 +26,8 @@ APP = Path(__file__).resolve().parents[1] / "app.py"
 
 class SearchBuilderTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch('siftgeo.clients.OpenAIClient.request',
+                                side_effect=AssertionError('App tests must use an offline model transport')))
         cache = TemporaryDirectory()
         self.addCleanup(cache.cleanup)
         self.enterContext(patch.object(app.runs, "RUNS", Path(cache.name) / "runs"))
@@ -418,7 +421,77 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, app.RELEVANCE_WORKERS)
             self.assertTrue(failure_reported.is_set())
 
-    def test_optional_screen_uses_current_polyp_policy_and_shared_cache(self):
+    def test_optional_counts_keep_independent_screening_results_and_review_tables(self):
+        series = ('^SERIES = GSE8\n!Series_title = Biopsies\n'
+                  '!Series_sample_id = GSM1\n!Series_sample_id = GSM2\n')
+        records = {f'GSM{i}': {'title': [name], 'characteristics_ch1': [f'condition: {name}']}
+                   for i, name in enumerate(['Control', 'Drug'], 1)}
+        response = {'decision': 'include', 'crc_samples_present': 'present',
+                    'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'absent',
+                    'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
+                    'reason': 'CRC cohort', 'evidence': [
+                        {'gsm': 'GSM1', 'field': 'title', 'quote': 'Control', 'role': 'crc_cohort'}]}
+        transport = Mock(return_value={'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(response)}]}]})
+        model = relevance.OpenAICRCRelevanceClassifier('', 'test-model', transport=transport)
+        self.count_checker.return_value = {'has_rna_seq_counts': False, 'has_rsem_expected_counts': False}
+        with (
+            patch.object(geo, 'search_accessions', return_value=iter(['GSE8'])),
+            patch.object(geo, 'fetch_series_and_samples', return_value=(series, records)) as fetch,
+            patch.object(geo, 'make_condition_classifier', side_effect=AssertionError('unexpected annotation')),
+            patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=model),
+            patch.object(app.supp_file_checker, 'reported_raw_count_files', return_value={}) as reports,
+            patch.object(app.st, 'download_button', wraps=app.st.download_button) as downloads,
+        ):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            self.assertTrue(test.checkbox(key=app.CHECK_COUNTS_KEY).value)
+            test.checkbox(key=app.CHECK_COUNTS_KEY).uncheck().run()
+            transport.assert_not_called()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception or test.error)
+            state = test.session_state[app.RELEVANCE_RESULT_KEY]
+            self.assertFalse(state['check_raw_counts'])
+            self.assertEqual(state['prompt_version'], relevance.PROMPT_VERSION)
+            self.assertEqual(state['rows']['GSE8']['decision'], 'include')
+            self.assertNotIn('counts', state['history'][0]['timing'])
+            self.assertEqual(state['history'][0]['reason_code'], 'classification_include')
+            self.assertEqual(test.dataframe[1].value.iloc[0]['raw_counts'], 'Not checked')
+            self.count_checker.assert_not_called()
+            reports.assert_not_called()
+            transport.assert_called_once()
+            request = transport.call_args.args[0]
+            self.assertNotIn('raw_count_reports', json.loads(request['input']))
+            self.assertNotIn('raw_count_file', request['text']['format']['schema']['properties'])
+            self.assertNotIn(relevance.RAW_COUNT_INSTRUCTIONS, request['instructions'])
+            exported = {c.kwargs['file_name']: c.kwargs['data'] for c in downloads.call_args_list}
+            row = next(csv.DictReader(exported['geo_crc_relevance_review.csv'].splitlines()))
+            self.assertEqual((row['check_raw_counts'], row['raw_counts'], row['counts_seconds']),
+                             ('False', 'Not checked', ''))
+            self.assertIn('geo_crc_candidates_counts_unchecked.csv', exported)
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception or test.error)
+            search, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
+            self.assertFalse(search['check_raw_counts'] or saved['check_raw_counts'])
+            self.assertEqual(saved['catalog_preview']['studies'][0]['count_status'], 'not_checked')
+            test.checkbox(key=app.CHECK_COUNTS_KEY).check().run()
+            self.assertFalse(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'])
+            self.count_checker.assert_not_called()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception or test.error)
+            self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE8']['decision'], 'exclude')
+            self.count_checker.assert_called_once()
+            test.checkbox(key=app.CHECK_COUNTS_KEY).uncheck().run()
+            self.assertFalse(test.exception or test.error)
+            _, restored = app.runs.replay(test.session_state['checkpoint_bytes'])
+            self.assertEqual(restored['rows'], saved['rows'])
+            self.assertEqual(restored['catalog_preview']['accessions'], ('GSE8',))
+            fetch.assert_called_once()
+            transport.assert_called_once()
+            self.assertFalse(app.runs.RUNS.exists())
+
+    def test_optional_screen_reuses_validated_results_only_within_one_session(self):
         study = {'gse': 'GSE1000', 'title': 'Colorectal adenomas', 'sample_count': 1,
                  'geo_overall_design': 'A colorectal tubular adenoma was profiled.'}
         samples = [{'gsm': 'GSM1', 'title': 'FAP colorectal adenoma',
@@ -434,7 +507,7 @@ class SearchBuilderTests(unittest.TestCase):
             {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]})
         with TemporaryDirectory() as folder:
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'test-model', folder, transport=transport)
-            with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000'])), \
+            with patch.object(geo, 'search_accessions', side_effect=lambda query: iter(['GSE1000'])), \
                  patch.object(relevance, 'fetch_candidate_metadata', return_value=(study, samples, '', {})), \
                  patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory:
                 test = self.make_app()
@@ -456,7 +529,17 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
                 test.button(key='check_crc_relevance').click().run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
-                transport.assert_called_once()  # valid on-disk classification reused
+                transport.assert_called_once()
+                self.assertEqual(list(Path(folder).iterdir()), [])
+                self.assertEqual(list(app.supp_file_checker.COUNT_CACHE_DIR.iterdir()), [])
+                self.assertIsInstance(test.session_state["checkpoint_bytes"], bytes)
+                other = self.make_app()
+                other.button(key="run_search").click().run()
+                other.button(key="check_crc_relevance").click().run()
+                self.assertFalse(other.exception or other.error)
+                self.assertEqual(transport.call_count, 2)
+                self.assertEqual(list(Path(folder).iterdir()), [])
+                self.assertEqual(list(app.supp_file_checker.COUNT_CACHE_DIR.iterdir()), [])
 
     def test_legacy_excel_count_preview_handles_gzip_and_checks_units(self):
         checker = app.supp_file_checker
@@ -647,6 +730,8 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.exception)
             table = test.dataframe[1]
             self.assertNotIn('reason', table.value.columns)
+            self.assertEqual(table.value['verification_issue'].tolist()[:4],
+                             ['', '', 'Screened GSE2102', 'Screened GSE2103'])
             self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
             test.toggle(key='show_crc_screening_rationale').set_value(True).run()
             self.assertFalse(test.exception)
@@ -980,6 +1065,69 @@ class SearchBuilderTests(unittest.TestCase):
                     result = checker.supplementary_counts(gse, Mock(), verify_rsem=True)
                 self.assertIs(result.rsem.available is True, expected)
 
+    def test_confirmed_line_keeps_count_gate_and_displays_column_mismatch(self):
+        def metadata(gse, pace):
+            gsm = 'GSM' + gse[3:]
+            series = (f'^SERIES = {gse}\n!Series_sample_id = {gsm}\n'
+                      '!Series_overall_design = RNA-seq of RKO cells.\n!Series_summary = HNSCC models.')
+            return series, {gsm: {'title': ['Treated cells'], 'characteristics_ch1': ['cell line: RKO'],
+                                  'source_name_ch1': ['RKO'], 'library_strategy': ['RNA-Seq'],
+                                  'library_source': ['TRANSCRIPTOMIC'], 'library_selection': ['cDNA'],
+                                  'molecule_ch1': ['total RNA'], 'data_processing': ['gene counts'],
+                                  'extract_protocol_ch1': ['Total RNA was isolated for bulk RNA sequencing.']}}
+
+        def verify(gse, *args, **kwargs):
+            if gse == 'GSE22':
+                return {'has_rna_seq_counts': False, 'has_rsem_expected_counts': False}
+            return {'has_rna_seq_counts': True, 'source': 'submitter_supplementary',
+                    'coverage': {'expected_samples': 1, 'observed_samples': 2, 'unresolved_columns': ['A', 'B']}}
+
+        self.count_checker.side_effect = verify
+        transport = Mock(side_effect=AssertionError('unnecessary model call'))
+        model = relevance.OpenAICRCRelevanceClassifier('', 'offline', transport=transport)
+        with (
+            patch.object(geo, 'search_accessions', return_value=iter(['GSE21', 'GSE22'])),
+            patch.object(geo, 'fetch_series_and_samples', side_effect=metadata),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=model),
+        ):
+            test = self.make_app()
+            test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.exception)
+            state = test.session_state[app.RELEVANCE_RESULT_KEY]
+            self.assertEqual(state['rows']['GSE21']['decision'], 'include')
+            self.assertEqual(state['rows']['GSE22']['decision'], 'exclude')
+            self.assertIn('GSE21', state['metadata'])
+            self.assertEqual(self.count_checker.call_count, 2)
+            transport.assert_not_called()
+            self.assertTrue(any('GSE21' in w.value and 'column-to-sample' in w.value for w in test.warning))
+
+    def test_disease_exclusion_shows_skipped_checks_and_cited_sample(self):
+        series = '^SERIES = GSE9\n!Series_sample_id = GSM9'
+        records = {'GSM9': {'title': ['Specimen 1'], 'characteristics_ch1': ['diagnosis: gastric cancer'],
+                            'library_strategy': ['RNA-Seq']}}
+        classifier = Mock(provenance=[])
+        with (
+            patch.object(geo, 'search_accessions', return_value=iter(['GSE9'])),
+            patch.object(geo, 'fetch_series_and_samples', return_value=(series, records)),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
+        ):
+            test = self.make_app()
+            test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            test.toggle(key='show_crc_screening_rationale').set_value(True).run()
+            self.assertFalse(test.exception)
+            self.count_checker.assert_not_called()
+            classifier.classify_relevance.assert_not_called()
+            row = test.dataframe[1].value.iloc[0]
+            self.assertEqual(row['decision'], 'exclude')
+            for key in ('raw_counts', 'library_strategy_match', 'actual_strategy_match'):
+                self.assertEqual(row[key], 'Not checked')
+            self.assertIn('GSM9', row['reason'])
+            self.assertEqual(test.dataframe[2].value.iloc[0]['Excerpt'], 'diagnosis: gastric cancer')
+
     def test_crc_screening_requires_the_selected_library_strategy(self):
         strategies = {
             'GSE1000': {'GSM1': 'rna seq', 'GSM9': 'RNA-Seq'},
@@ -1122,6 +1270,7 @@ class SearchBuilderTests(unittest.TestCase):
                 # The invalid response and its one retry for GSE1003 were never cached.
                 self.assertEqual(transport.call_count, 11)
                 self.assertEqual(search.call_count, 3)
+                self.assertEqual(list(Path(folder).iterdir()), [])  # Includes failed validation attempts.
 
     def test_invalid_study_response_does_not_stop_remaining_candidates(self):
         classifier = Mock()
@@ -1153,6 +1302,18 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
             self.assertNotIn('Retry previously unverified studies', [checkbox.label for checkbox in test.checkbox])
             self.assertEqual(classifier.classify_relevance.call_count, 2)
+            test.button(key='retry_unverified').click().run()
+            self.assertFalse(test.exception or test.error)
+            _, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
+            self.assertEqual(len(saved['batches']), 2)
+            self.assertTrue(all('outcomes_elapsed' in b['timing'] for b in saved['batches']))
+            self.assertTrue(any('across 2 batches' in m.value for m in test.markdown))
+            # Older checkpoints recorded the eligibility phase only.
+            state = test.session_state[app.RELEVANCE_RESULT_KEY]
+            state['screen_timing'] = {'elapsed': 32.9, 'completed': 1, 'stages': {}}
+            test.run()
+            self.assertTrue(any('**Eligibility checks only** · 32.9 s' in m.value for m in test.markdown))
+            self.assertFalse(any('**Screening time**' in m.value for m in test.markdown))
 
     def test_invalid_family_archives_fall_back_to_validated_brief_records(self):
         series = '^SERIES = GSE7\n!Series_sample_id = GSM8\n!Series_sample_id = GSM9\n'
@@ -1228,6 +1389,64 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(errors.to_dict('records'), [{'GEO accession': 'GSE12', 'Annotation error': 'Invalid citation'}])
             self.assertEqual(test.dataframe[-2].value['gse'].tolist(), ['GSE11'])
             self.assertEqual(test.dataframe[-1].value['gsm'].tolist(), ['GSM11'])
+            attempts = test.session_state[app.RELEVANCE_RESULT_KEY]["review_attempts"]
+            self.assertEqual([entry["status"] for entry in attempts], ["Partial"])
+            test.run()
+            self.assertEqual(len(test.session_state["_review_time_history"]), 1)
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception or test.error)
+            self.assertEqual(len(test.session_state["_review_time_history"]), 2)
+            self.assertEqual(len(test.session_state[app.RELEVANCE_RESULT_KEY]["review_attempts"]), 2)
+
+    def test_default_review_uses_samples_without_credentials_then_offers_full_study_annotation(self):
+        records = {
+            'GSM1': {'title': ['Control'], 'characteristics_ch1': ['condition: Control']},
+            'GSM2': {'title': ['Drug'], 'characteristics_ch1': ['condition: Drug']},
+        }
+        def metadata(gse, pace):
+            return {'gse': gse, 'title': gse, 'sample_count': 2, 'contain_cell_lines': False}, [], '', records
+
+        screen = Mock()
+        screen.classify_relevance.return_value = {'decision': 'include', 'reason': 'Eligible'}
+        classifier = Mock(provenance=[])
+        classifier.classify_with_samples.return_value = (
+            {'condition_status': 'resolved', 'conditions': '["Control", "Drug"]', 'n_of_conditions': 2,
+             'study_category': 'Treatments', 'contain_treatment': True},
+            {'GSM1': 'Control', 'GSM2': 'Drug'})
+        with (
+            patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
+            patch.object(geo, 'search_accessions', side_effect=lambda query: iter(['GSE11'])),
+            patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=screen),
+            patch.object(geo, 'make_condition_classifier', return_value=classifier) as create,
+        ):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            self.assertFalse(test.toggle(key='review_full_annotation').value)
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception or test.error)
+            create.assert_not_called()
+            state = test.session_state[app.RELEVANCE_RESULT_KEY]
+            preview = state['catalog_preview']
+            self.assertEqual(preview['grouping']['GSE11']['source'], 'samples')
+            self.assertEqual(preview['grouping']['GSE11']['fields'], ['Condition'])
+            self.assertIn('technical_replicates', preview['grouping']['GSE11']['annotations'])
+            self.assertEqual(state['review_attempts'][-1]['source'], 'Local')
+            self.assertEqual(state['review_attempts'][-1]['calls'], 0)
+            self.assertEqual(preview['studies'][0]['study_category'], '')
+            self.assertEqual(test.dataframe[-1].value['condition'].tolist(), ['Control', 'Drug'])
+            _, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
+            self.assertFalse(app.runs.RUNS.exists())
+            self.assertEqual(saved['catalog_preview']['grouping'], preview['grouping'])
+            test.toggle(key='review_full_annotation').set_value(True).run()
+            create.assert_not_called()
+            test.button(key='prepare_catalog_preview').click().run()
+            self.assertFalse(test.exception or test.error)
+            create.assert_called_once_with('llm')
+            classifier.classify_with_samples.assert_called_once()
+            self.assertEqual(test.dataframe[-2].value['study_category'].tolist(), ['Treatments'])
+            self.assertEqual(test.dataframe[-1].value['condition'].tolist(), ['Control', 'Drug'])
 
     def test_catalog_preview_annotates_included_studies_and_preserves_sample_memberships(self):
         candidates = ['GSE10', 'GSE11', 'GSE12', 'GSE13']
@@ -1322,8 +1541,12 @@ class SearchBuilderTests(unittest.TestCase):
             draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
             self.assertEqual(draft['unresolved'], [])
             self.assertEqual(draft['condition_reviews'][0]['Status'], 'excluded')
-            with patch.dict(os.environ, SIFTGEO_RESUME=str(test.session_state["checkpoint_path"])):
+            self.assertFalse(app.runs.RUNS.exists())
+            downloaded = app.runs.RUNS.parent / 'manual-download.zip'
+            downloaded.write_bytes(test.session_state["checkpoint_bytes"])
+            with patch.dict(os.environ, SIFTGEO_RESUME=str(downloaded)):
                 reopened = self.make_app()
+                self.assertFalse(app.runs.RUNS.exists())
                 self.assertFalse(reopened.error)
                 restored = reopened.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual(restored["catalog_preview"]["condition_decisions"],draft["condition_decisions"])

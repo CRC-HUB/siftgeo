@@ -1,9 +1,11 @@
 """Process-wide limits for shared providers and session-owned background work."""
 
 from concurrent.futures import CancelledError, Future
-from contextvars import ContextVar
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from threading import BoundedSemaphore, Event, Lock, Thread
+import os
 import time
 
 
@@ -48,10 +50,50 @@ class Pacer:
 metadata_reads = SingleFlight()
 ncbi_pace = Pacer(0.4)
 network_slots = BoundedSemaphore(6)
-model_slots = BoundedSemaphore(3)
+
+
+def model_limit(value):
+    """A deployment may lower the process-wide ceiling for a smaller API quota."""
+    return int(value) if value in ("1", "2", "3", "4", "5", "6") else 6
+
+
+MODEL_LIMIT = model_limit(os.getenv("SIFTGEO_MODEL_CONCURRENCY"))
+model_slots = BoundedSemaphore(MODEL_LIMIT)
+_model_metrics = ContextVar("screening_model_metrics", default=None)
+
+
+@contextmanager
+def track_model_calls(timings):
+    """Bind counters to one worker's study, including count previews, never the shared classifier."""
+    token = _model_metrics.set(timings)
+    try:
+        yield
+    finally:
+        _model_metrics.reset(token)
+        if timings.get("model_calls"):
+            for key in ("model_corrections", "transport_retries", "rate_limits"):
+                timings.setdefault(key, 0)
+
+
+def add_metric(key, value=1):
+    metrics = _model_metrics.get()
+    if metrics is not None:
+        metrics[key] = metrics.get(key, 0) + value
 
 
 _cancel = ContextVar("provider_cancel", default=None)
+# None selects CLI storage. An empty dictionary is a new, isolated Streamlit session.
+session_cache = ContextVar("siftgeo_session_cache", default=None)
+
+
+@contextmanager
+def session_storage(cache):
+    """Carry only a session-owned cache through the workflow, outside the exported run."""
+    token = session_cache.set(cache)
+    try:
+        yield
+    finally:
+        session_cache.reset(token)
 
 
 def process_study(stop, process, item):
@@ -73,6 +115,7 @@ class Job:
     """A single background operation. Only the caller interacts with Streamlit."""
 
     def __init__(self, operation):
+        self.started = time.perf_counter()
         self.cancel = Event()
         self.future = Future()
         self.lock = Lock()
@@ -85,7 +128,7 @@ class Job:
             except BaseException as exc:
                 self.future.set_exception(exc)
 
-        Thread(target=run, name="siftgeo-job", daemon=True).start()
+        Thread(target=copy_context().run, args=(run,), name="siftgeo-job", daemon=True).start()
 
     def update(self, message, candidates=None, warning=None):
         with self.lock:

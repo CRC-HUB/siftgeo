@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock
 
 from app import main as app  # noqa: F401 - configure legacy script imports
+from siftgeo.execution import track_model_calls
 import llm_crc_relevance as relevance
 
 
@@ -97,8 +98,12 @@ class ActualStrategyValidationTests(unittest.TestCase):
         transport = Mock(side_effect=[self.model_response(bad), self.model_response(self.result)])
         with TemporaryDirectory() as folder:
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'gpt-6-luna', folder, transport=transport)
-            for _ in range(2):
-                self.assertEqual(classifier.classify_relevance(self.study, self.samples, library_strategies=['RNA-Seq'])['decision'], 'include')
+            first, repeat = {}, {}
+            for metrics in (first, repeat):
+                with track_model_calls(metrics):
+                    self.assertEqual(classifier.classify_relevance(self.study, self.samples, library_strategies=['RNA-Seq'])['decision'], 'include')
+            self.assertEqual(first['model_corrections'], 1)
+            self.assertEqual(repeat, {'model_cache_hits': 1})
             self.assertEqual(transport.call_count, 2)
             retry = transport.call_args_list[1].args[0]
             self.assertIn('previous structured result failed validation', retry['instructions'])
@@ -167,6 +172,109 @@ class ActualStrategyValidationTests(unittest.TestCase):
         self.assertNotIn('requested_library_strategies', payload)
         self.assertEqual(relevance.apply_strategy_check(relevance.validate_result(result, payload))['decision'], 'include')
 
+    def cell_line_case(self, line='RKO'):
+        study = {**self.study, 'title': 'Colorectal cancer cell models',
+                 'geo_summary': 'Background work used unrelated HNSCC cells.',
+                 'geo_overall_design': f'{line} RNA-seq libraries were prepared from treated and untreated cultures.'}
+        samples = [
+            {**s, 'title': f'{line} replicate {i}', 'characteristics': f'cell line: {line}',
+             'source_name': line, 'description': 'RNA-seq of cell cultures',
+             'library_source': 'transcriptomic', 'library_selection': 'cDNA', 'molecule': 'total RNA',
+             'extract_protocol': 'Total RNA was isolated from pooled cells for RNA-seq.',
+             'data_processing': 'Gene counts were obtained with featureCounts.'}
+            for i, s in enumerate(self.samples)
+        ]
+        return study, samples
+
+    def test_sample_design_agreement_ignores_summary_and_cites_each_gsm(self):
+        study, samples = self.cell_line_case('HCT116')
+        study['geo_overall_design'] = 'RNA-seq data for treated and untreated human CRC cells.'
+        for sample in samples:
+            sample['characteristics'] += '\ncell type: Human colorectal cancer cells'
+            sample['extract_protocol'] = 'TRIzol reagent for extraction.\nRNAseq.'
+            sample['molecule'] = 'polyA RNA'
+        payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
+        self.assertNotIn('HNSCC', json.dumps(payload))
+        self.assertEqual(payload, relevance.prepare_payload(
+            {**study, 'geo_summary': 'Different background.'}, samples, library_strategies=['RNA-Seq']))
+        transport = Mock(side_effect=AssertionError('unnecessary model call'))
+        classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', transport=transport)
+        result = classifier.classify_relevance(study, samples, library_strategies=['RNA-Seq'], check_raw_counts=True)
+        self.assertEqual(result['decision'], 'include')
+        self.assertEqual(result['screening_method'], 'sample_design_v1')
+        self.assertEqual(result['actual_strategy_check']['status'], 'matched')
+        self.assertEqual([item['gsm'] for item in result['evidence']], ['GSM1', 'GSM2', ''])
+        self.assertEqual(result['evidence'][-1]['field'], 'overall_design')
+        self.assertTrue(all(e['quote'] == 'cell line: HCT116' for e in result['evidence'][:-1]))
+        transport.assert_not_called()
+
+    def test_known_line_with_matched_rna_libraries_keeps_independent_strategy_checks(self):
+        study, samples = self.cell_line_case()
+        study['geo_overall_design'] += ' RNA-seq libraries are matched to separate ribosome profiling samples.'
+        samples[-1]['description'] = 'Matched RNA-seq for ribosome profiling'
+        # With a second assay mentioned, a generic RNA-seq label is insufficient.
+        payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
+        self.assertIsNone(relevance.verified_cell_line_result(payload))
+        for sample in samples:
+            sample['extract_protocol'] += ' Bulk RNA sequencing using a stranded RNA library kit.'
+        payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
+        result = relevance.verified_cell_line_result(payload)
+        self.assertEqual(result['decision'], 'include')
+        self.assertEqual(result['evidence'][0]['quote'], 'cell line: RKO')
+        for change in ({'description': 'Ribosome profiling'}, {'description': 'Single-cell RNA-seq'},
+                       {'library_strategy': 'miRNA-Seq'}, {'extract_protocol': ''}, {'data_processing': ''}):
+            with self.subTest(change=change):
+                changed = [samples[0], {**samples[1], **change}]
+                payload = relevance.prepare_payload(study, changed, library_strategies=['RNA-Seq'])
+                self.assertIsNone(relevance.verified_cell_line_result(payload))
+        payload = relevance.prepare_payload(study, samples, library_strategies=['miRNA-Seq'])
+        self.assertIsNone(relevance.verified_cell_line_result(payload))
+
+    def test_citation_recovery_requires_real_agreeing_samples_and_method_validation(self):
+        study, samples = self.cell_line_case()
+        samples[1]['extract_protocol'] = ''
+        response = copy.deepcopy(self.result)
+        response['evidence'] = [{'gsm': '', 'field': 'title', 'quote': study['title'], 'role': 'crc_cohort'}]
+        response['actual_strategy_check']['evidence'] = [
+            {'strategy': 'RNA-Seq', 'gsm': '', 'field': 'overall_design', 'quote': 'RKO RNA-seq libraries'}]
+        payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
+        transport = Mock(return_value=self.model_response(response))
+        with TemporaryDirectory() as folder:
+            classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', folder, transport=transport)
+            for _ in range(2):
+                row = classifier.classify_relevance(study, samples, library_strategies=['RNA-Seq'])
+                self.assertEqual([e['gsm'] for e in row['evidence'] if e['gsm']], ['GSM1', 'GSM2'])
+        transport.assert_called_once()
+        self.assertNotIn('HNSCC', transport.call_args.args[0]['input'])
+        bad = copy.deepcopy(response)
+        bad['evidence'][0]['quote'] = 'Invented title'
+        with self.assertRaisesRegex(ValueError, 'must quote'):
+            relevance.validate_result(bad, payload)
+        bad = copy.deepcopy(response)
+        bad['actual_strategy_check']['evidence'] = []
+        with self.assertRaisesRegex(ValueError, 'independent methodological evidence'):
+            relevance.validate_result(bad, payload)
+        for change in ({'characteristics': ''}, {'characteristics': 'cell line: RKO-extra'},
+                       {'characteristics': 'cell line: RKO\ndisease: gastric cancer'},
+                       {'source_name': 'HeLa'}, {'title': 'lung adenocarcinoma'}):
+            with self.subTest(change=change):
+                mixed = [samples[0], {**samples[1], **change}]
+                payload = relevance.prepare_payload(study, mixed, library_strategies=['RNA-Seq'])
+                self.assertEqual(payload['summary'], study['geo_summary'])
+                self.assertIsNone(relevance.verified_cell_line_result(payload))
+                with self.assertRaisesRegex(ValueError, 'title alone'):
+                    relevance.validate_result(copy.deepcopy(response), payload)
+
+    def test_design_disagreement_or_incomplete_roster_prevents_local_inclusion(self):
+        study, samples = self.cell_line_case()
+        for change in ({'geo_overall_design': 'RNA-seq of HeLa cells.'}, {'sample_count': 3},
+                       {'geo_overall_design': 'RNA-seq of RKO cells and gastric cancer samples.'},
+                       {'geo_overall_design': ''}):
+            with self.subTest(change=change):
+                payload = relevance.prepare_payload({**study, **change}, samples)
+                self.assertEqual(payload['summary'], study['geo_summary'])
+                self.assertIsNone(relevance.verified_cell_line_result(payload))
+
     def test_missing_sample_roster_remains_uncertain_without_a_request(self):
         transport = Mock()
         with TemporaryDirectory() as folder:
@@ -175,6 +283,49 @@ class ActualStrategyValidationTests(unittest.TestCase):
         self.assertEqual(result['decision'], 'uncertain')
         self.assertEqual(result['actual_strategy_check']['status'], 'uncertain')
         transport.assert_not_called()
+
+    def test_repeated_alternate_protocol_is_lossless_and_never_replaces_original_evidence(self):
+        protocols = ['Protocol A. ' * 50] * 4 + ['Protocol B. ' * 50] * 3 + ['', '{"ref":"0"}']
+        samples = [{**self.samples[0], 'gsm': f'GSM{i}', 'extract_protocol': text}
+                   for i, text in enumerate(protocols, 1)]
+        payload = relevance.prepare_payload({**self.study, 'sample_count': len(samples)}, samples,
+                                            library_strategies=['RNA-Seq'])
+        original = copy.deepcopy(payload)
+        data, hint = relevance.screening_input(payload)
+        self.assertLess(len(data) + len(hint), sum(map(len, relevance.serialize_study_input(payload))))
+        wire = json.loads(data)
+        self.assertIn('shared_text', hint)
+        decoded = []
+        for sample in wire['samples']:
+            fields = {**wire['sample_field_defaults'], **sample}
+            decoded.append({k: wire['shared_text'][v['ref']] if isinstance(v, dict) else v
+                            for k, v in fields.items()})
+        self.assertEqual(decoded, original['samples'])
+        self.assertEqual(payload, original)
+
+    def test_multiple_known_lines_need_independent_evidence_for_each_sample(self):
+        study, samples = self.cell_line_case('LoVo')
+        samples[1] = self.cell_line_case('SW480')[1][1]
+        study['geo_overall_design'] = 'RNA-seq of LoVo and SW480 colorectal cancer cell lines.'
+        for s in samples:
+            s['characteristics'] += '\ncell type: epithelial cell'
+            s['extract_protocol'] = 'Total RNA was extracted. Stranded mRNA libraries were prepared.'
+            s['data_processing'] = 'Reads were aligned with STAR.'
+        def local(rows, design=study['geo_overall_design']):
+            return relevance.verified_cell_line_result(relevance.prepare_payload(
+                {**study, 'geo_overall_design': design}, rows, library_strategies=['RNA-Seq']))
+        result = local(samples)
+        self.assertEqual(result['decision'], 'include')
+        self.assertEqual([e['gsm'] for e in result['evidence']], ['GSM1', 'GSM2', ''])
+        self.assertEqual({e['gsm'] for e in result['actual_strategy_check']['evidence']}, {'GSM1', 'GSM2'})
+        self.assertIsNone(local(samples, 'RNA-seq of LoVo colorectal cancer cells.'))
+        for change in ({'source_name': 'HeLa'}, {'characteristics': 'cell line: Unknown'},
+                       {'characteristics': 'cell line: SW480\ntissue: liver'},
+                       {'data_processing': ''}, {'description': 'Single nucleus RNA-seq'},
+                       {'library_strategy': 'miRNA-Seq'}, {'title': 'LoVo sample'},
+                       {'extract_protocol': 'RNA was extracted.'}):
+            with self.subTest(change=change):
+                self.assertIsNone(local([samples[0], {**samples[1], **change}]))
 
 
 if __name__ == '__main__':

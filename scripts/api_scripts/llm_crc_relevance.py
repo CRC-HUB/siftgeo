@@ -1,18 +1,22 @@
 """Evidence-validated CRC eligibility screening of public GEO metadata only."""
 
 import copy
+from collections import Counter
 import hashlib
 from itertools import islice
 import json
 import logging
 import re
-from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from jsonschema import Draft202012Validator
 
+import fetch_geo_data as geo
 from fetch_geo_data import GEO_REPORTED_STRATEGIES
+from siftgeo.cache import read_entry, write_entry
+from siftgeo.execution import add_metric, session_cache
 from siftgeo.evidence import normalize_quote, source_evidence_quote
+from siftgeo.policy import concordant_crc_samples, expression_method_evidence
 
 from llm_condition_classifier import (
     CACHE_ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
@@ -34,7 +38,7 @@ whole numbers supports raw counts if the headers and any GEO notes give no indic
 estimation. GEO does not have to label those counts as raw. Use the supplied sample labels when present.
 Exclude normalized values, annotation columns, and differential statistics.
 When the evidence is insufficient or the table lacks the requested count units, return an empty count_columns list."""
-PROMPT_VERSION = 'geo-crc-relevance-v7'
+PROMPT_VERSION = 'geo-crc-relevance-v8'
 STUDY_FIELDS = ('title', 'summary', 'overall_design')
 SAMPLE_FIELDS = ('title', 'characteristics', 'source_name')
 # Keep these independent method descriptions separate from the reported strategy.
@@ -174,10 +178,15 @@ def prepare_payload(study, samples, *, library_strategies=(), check_raw_counts=F
         seen.add(gsm)
         records.append({'gsm': gsm, **{field: str(sample.get(field) or '') for field in fields}})
     payload = {'gse': gse, 'title': str(study.get('title') or ''),
-               'summary': str(study.get('geo_summary') or study.get('summary') or ''),
                'overall_design': str(study.get('geo_overall_design') or study.get('overall_design') or ''),
                'expected_sample_count': expected,
                'samples': sorted(records, key=lambda row: int(row['gsm'][3:]))}
+    # Keep the original Series intact for replay. A concordant sample list and
+    # design make the summary unnecessary for both screening and its cache key.
+    cohort = concordant_crc_samples(payload, geo)
+    payload['summary'] = '' if cohort else str(study.get('geo_summary') or study.get('summary') or '')
+    if cohort:
+        payload['sample_design_agreement'] = {'crc_cell_line': cohort['line']}
     if library_strategies:
         payload['requested_library_strategies'] = sorted(set(library_strategies))
     if check_raw_counts:
@@ -192,6 +201,14 @@ def prompt_configuration(payload):
         version, instructions, schema = STRATEGY_PROMPT_VERSION, STRATEGY_INSTRUCTIONS, STRATEGY_RESULT_SCHEMA
     else:
         version, instructions, schema = PROMPT_VERSION, INSTRUCTIONS, RESULT_SCHEMA
+    if 'sample_design_agreement' in payload:
+        version += '-sample-design-v1'
+        instructions += (
+            '\nThe sample characteristics and overall design agree. The summary is omitted. '
+            'A nonempty crc_cell_line is an exact match in the local CRC cell-line reference. '
+            'Cite the original characteristics of a specific GSM for the profiled cohort. '
+            'Assess the sequencing method independently and report any competing sample evidence.'
+        )
     if 'raw_count_reports' in payload:
         return (version + RAW_COUNT_PROMPT_SUFFIX, instructions + RAW_COUNT_INSTRUCTIONS,
                 object_schema({**schema['properties'], 'raw_count_file': {'type': 'string'}}))
@@ -207,6 +224,63 @@ def payload_fingerprint(payload, model):
 
 def complete_roster(payload):
     return payload['expected_sample_count'] > 0 and len(payload['samples']) == payload['expected_sample_count']
+
+
+def screening_input(payload):
+    """Share repeated overrides as well as the most frequent value of each GSM field."""
+    serialized, hint = serialize_study_input(payload)
+    if not hint:
+        return serialized, hint
+    wire = json.loads(serialized)
+    rows = wire['samples']
+    # Use typed references so GEO strings cannot masquerade as dictionary keys.
+    repeated = Counter(value for row in rows for key, value in row.items()
+                       if key != 'gsm' and len(value) >= 60)
+    refs = {value: str(i) for i, (value, n) in enumerate(repeated.items()) if n > 1}
+    if not refs:
+        return serialized, hint
+    for row in rows:
+        for field, value in row.items():
+            if field != 'gsm' and value in refs:
+                row[field] = {'ref': refs[value]}
+    wire['shared_text'] = {key: value for value, key in refs.items()}
+    compact = json_text(wire)
+    extra = '\nReplace each {"ref":"N"} object with the exact string shared_text["N"] before reading its GSM field.'
+    if len(compact) + len(extra) >= len(serialized):
+        return serialized, hint
+    return compact, hint + extra
+
+
+def verified_cell_line_result(payload):
+    """Resolve known CRC lines locally only if every requested check is supported."""
+    if not payload.get('sample_design_agreement', {}).get('crc_cell_line'):
+        return None
+    cohort = concordant_crc_samples(payload, geo)
+    if not cohort or not cohort['line']:
+        return None
+    result = {
+        'decision': 'include', 'crc_samples_present': 'present',
+        'healthy_colorectal_samples_present': 'absent', POLYP_FIELD: 'absent',
+        'other_cancer_cohorts_present': 'absent', 'other_disease_cohorts_present': 'absent',
+        'reason': f"All samples identify colorectal cancer cells ({cohort['line'].upper()}), consistent with the overall design.",
+        'evidence': cohort['evidence'],
+    }
+    if 'raw_count_reports' in payload:
+        result['raw_count_file'] = ''
+    if 'requested_library_strategies' in payload:
+        if 'RNA-Seq' not in payload['requested_library_strategies']:
+            return None
+        methods = expression_method_evidence(payload, geo)
+        if not methods:
+            return None
+        result['strategy_check'] = {'status': 'matched', 'gsm': payload['samples'][0]['gsm']}
+        result['actual_strategy_check'] = {
+            'status': 'matched', 'coverage': 'complete', 'strategies': ['RNA-Seq'],
+            'reason': 'RNA extraction, sequencing and expression processing support RNA-Seq for every sample.',
+            'evidence': methods,
+        }
+    checked = apply_strategy_check(validate_result(result, payload))
+    return {**checked, 'screening_method': 'sample_design_v1'}
 
 
 def normalize_strategy(value):
@@ -331,7 +405,12 @@ def validate_result(result, payload):
             raise LLMClassificationError('Inclusion requires a complete roster, eligible colorectal samples, and no disqualifying cohorts.')
         if not any(e['role'] in ('crc_cohort', 'healthy_colorectal_cohort', POLYP_ROLE) and (e['gsm'] or e['field'] in ('summary', 'overall_design'))
                    for e in result['evidence']):
-            raise LLMClassificationError('CRC inclusion requires evidence about the actual profiled cohort, not title alone.')
+            # A validated title quote is insufficient. Recover exact GSM evidence
+            # independently, without relaxing validation of any supplied quote.
+            cohort = concordant_crc_samples(payload, geo) if crc == 'present' else None
+            if not cohort:
+                raise LLMClassificationError('CRC inclusion requires evidence about the actual profiled cohort, not title alone.')
+            result['evidence'].extend(cohort['evidence'])
     elif decision == 'exclude':
         if not invalidating:
             raise LLMClassificationError('CRC exclusion requires a disqualifying sample or confirmed absence of eligible samples.')
@@ -377,7 +456,9 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
     def record_validation_failure(self, payload, fingerprint, version, attempt, error, response, raw_result):
         self.provenance.append({'gse':payload['gse'], 'fingerprint':fingerprint, 'attempt':attempt,
                                 'validation_error':str(error), 'prompt_version':version})
-        """Record the failed model output and its cited GEO fields without logging credentials."""
+        # Streamlit already has the request, response and validation error in its session history.
+        if session_cache.get() is not None:
+            return
         folder = self.cache_dir / 'validation_failures'
         LOGGER.warning('Screening validation failed for %s (attempt %s): %s', payload['gse'], attempt, error)
         cited_fields = []
@@ -438,20 +519,25 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 result['actual_strategy_check'] = {'status': 'uncertain', 'coverage': 'uncertain',
                                                    'strategies': [], 'reason': 'Incomplete sample list.', 'evidence': []}
             return result
-        serialized, input_hint = serialize_study_input(payload)
+        if local := verified_cell_line_result(payload):
+            return local
+        serialized, input_hint = screening_input(payload)
         if len(serialized) > self.max_input_chars:
             raise LLMClassificationError('CRC relevance metadata exceeds the configured input limit; no GSMs were truncated.')
         fingerprint = payload_fingerprint(payload, self.model)
         cache_path = self.cache_dir / f'{payload["gse"]}_{fingerprint}.json'
-        if cache_path.is_file():
-            try:
-                saved = json.loads(cache_path.read_text(encoding='utf-8'))
+        try:
+            cached = read_entry(cache_path)
+            if cached is not None:
+                saved = json.loads(cached)
                 if saved['fingerprint'] != fingerprint or saved['model'] != self.model:
                     raise ValueError('Mismatched cache provenance.')
                 self.provenance.append({'cache': True, 'input':payload, 'record':saved})
-                return apply_strategy_check(validate_result(saved['classification'], payload))
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise LLMClassificationError('Cached CRC relevance result failed validation.') from exc
+                checked = apply_strategy_check(validate_result(saved['classification'], payload))
+                add_metric('model_cache_hits')
+                return checked
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise LLMClassificationError('Cached CRC relevance result failed validation.') from exc
         version, instructions, schema = prompt_configuration(payload)
         body = {'model': self.model, 'instructions': instructions + input_hint, 'input': serialized, 'store': False,
                 'max_output_tokens': min(self.max_output_tokens, 4000),
@@ -461,6 +547,8 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
         # Transport errors and refused/incomplete/non-JSON responses are not retried here.
         max_attempts = 2 if library_strategies else 1
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                add_metric('model_corrections')
             response = self.traced_request(body)
             raw_result = None
             try:
@@ -476,32 +564,25 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 if attempt == max_attempts:
                     raise CRCRelevanceValidationError(str(error)) from error
                 body = {**body, 'instructions': instructions + input_hint + STRATEGY_RETRY_INSTRUCTIONS.format(error=error)}
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         saved = {'fingerprint': fingerprint, 'gse': payload['gse'], 'model': self.model,
                  'prompt_version': version, 'response_id': response.get('id'), 'response_model': response.get('model'),
                  'usage': response.get('usage'), 'classification': result,
-                 'sample_input_format': 'field_defaults_v1' if input_hint else 'records'}
-        with NamedTemporaryFile('w', encoding='utf-8', dir=self.cache_dir, suffix='.tmp', delete=False) as stream:
-            staged = Path(stream.name)
-            json.dump(saved, stream, ensure_ascii=False, indent=2)
-        try:
-            staged.replace(cache_path)
-        finally:
-            staged.unlink(missing_ok=True)
+                 'sample_input_format': ('shared_text_v1' if 'shared_text' in input_hint else
+                                         'field_defaults_v1' if input_hint else 'records')}
+        write_entry(cache_path, json.dumps(saved, ensure_ascii=False, indent=2).encode('utf-8'))
         return apply_strategy_check(result)
 
 
-def fetch_candidate_metadata(gse, pace):
+def fetch_candidate_metadata(gse, pace, *, check_raw_counts=True):
     """Fetch the Series and its entire GSM roster; retain records for later stages."""
     import fetch_geo_data as geo
     series, records = geo.fetch_series_and_samples(gse, pace)
-    study, samples = candidate_study_and_samples(gse, series, records)
+    study, samples = candidate_study_and_samples(gse, series, records, check_raw_counts=check_raw_counts)
     return study, samples, series, records
 
 
-def candidate_study_and_samples(gse, series, records):
+def candidate_study_and_samples(gse, series, records, *, check_raw_counts=True):
     import fetch_geo_data as geo
-    from supp_file_checker import reported_raw_count_files
 
     study = geo.study_row(gse, series, use_summary=False)
     if not study['geo_species']:
@@ -509,7 +590,9 @@ def candidate_study_and_samples(gse, series, records):
                    geo.field_values(record, geo.EXPORT_FIELDS['organism']).splitlines())
         study['geo_species'] = '; '.join(dict.fromkeys(species))
     study['geo_summary'] = '\n'.join(geo.series_values(series, 'summary'))
-    study['raw_count_reports'] = reported_raw_count_files(gse, series, records)
+    if check_raw_counts:
+        from supp_file_checker import reported_raw_count_files
+        study['raw_count_reports'] = reported_raw_count_files(gse, series, records)
     fields = (*METHOD_SAMPLE_FIELDS, 'library_strategy')
     samples = [{'gsm': gsm, **{field: geo.field_values(record, geo.EXTRACT_PROTOCOLS if field == 'extract_protocol'
                                                       else geo.EXPORT_FIELDS[field])

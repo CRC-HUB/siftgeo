@@ -7,7 +7,7 @@ import re
 
 import streamlit as st
 
-from siftgeo import catalog
+from siftgeo import catalog, review_timing
 
 
 def _short_value(field, value):
@@ -82,23 +82,142 @@ def display_rows(studies, samples, groups):
     return study_rows, sample_rows
 
 
+def seconds(value):
+    if value is None:
+        return "—"
+    if 0 < value < 0.01:
+        return "<0.01 s"
+    if value >= 60:
+        minutes, rest = divmod(round(value), 60)
+        return f"{minutes} min {rest:02d} s"
+    return f"{value:.2f} s"
+
+
+def render_history(attempts, preview):
+    """Pool summaries only in this Streamlit session. Each checkpoint keeps its own attempts."""
+    records = st.session_state.setdefault("_review_time_history", {})
+    for item in attempts:
+        records[item["started"] or item["id"]] = item
+    if not records:
+        return
+    history = list(records.values())
+    if attempts:
+        latest = attempts[-1]
+        text = f"**Review preparation time** · {seconds(latest['elapsed'])}"
+        if latest["status"] != "Complete":
+            text += f" · {latest['status']}"
+        if latest["cached"] is not None:
+            if latest.get("local"):
+                text += f" · {latest['local']} of {latest['studies']} processed locally"
+                if latest["cached"]:
+                    text += f" · {latest['cached']} cached"
+            else:
+                text += f" · {latest['cached']} of {latest['studies']} cached"
+            text += f" · {latest['calls']} model call" + ("" if latest["calls"] == 1 else "s")
+        st.markdown(text)
+        if latest.get("log_unavailable"):
+            st.warning("The local timing log could not be updated. This session still has the measurement.")
+        with st.expander("Review preparation time breakdown"):
+            st.caption(
+                f"Catalog lookup {seconds(latest['catalog'])} · Annotation {seconds(latest['annotation'])} · "
+                f"Table assembly {seconds(latest['tables'])}"
+            )
+            timing = (preview or {}).get("timings", {})
+            if timing.get("started") == latest["started"] and timing.get("studies"):
+                render_timing(timing["studies"])
+            if latest["status"] in ("Failed", "Cancelled") and preview:
+                st.caption("The tables below are from the previous preparation.")
+
+    with st.expander(f"Review timing history ({len(history)})"):
+        if attempts:
+            typical = [
+                f"{source} {seconds(value)} ({n} run{'s' if n != 1 else ''})"
+                for source, n, value in review_timing.typical_times(history, latest)
+            ]
+            if typical:
+                studies = "study" if latest["studies"] == 1 else "studies"
+                samples = "sample" if latest["samples"] == 1 else "samples"
+                st.markdown(
+                    f"**Median for {latest['studies']} {studies} and {latest['samples']} {samples}** · "
+                    + " · ".join(typical)
+                )
+        st.caption(
+            "This session and any restored runs. Medians compare completed preparations "
+            "with the same model and batch size. Mixed runs are listed separately."
+        )
+        rows = [
+            {
+                "Started (UTC)": h["started"][:19].replace("T", " ") if h["started"] else "Earlier draft",
+                "Source": h["source"],
+                "Total (s)": round(h["elapsed"], 3),
+                "Studies": h["studies"],
+                "Samples": h["samples"],
+                "Local": h.get("local"),
+                "Cached": h["cached"],
+                "Model calls": h["calls"],
+                "Repairs": h["repairs"],
+                "Status": h["status"],
+                "Model": h["model"],
+            }
+            for h in reversed(history)
+        ]
+        st.dataframe(rows, hide_index=True, width="stretch")
+        st.download_button(
+            "Download review timings (CSV)",
+            data=review_timing.history_csv(history),
+            file_name="siftgeo_review_timings.csv",
+            mime="text/csv",
+            on_click="ignore",
+        )
+
+
 def render_timing(details):
     """Distinguish the annotation wall time from overlapping study tasks."""
     rows = []
     for item in details:
         source = "Cached" if item["cached"] else "OpenAI" if item["requests"] else "Local"
+        if item.get("local"):
+            source = "Local"
         rows.append(
             {
                 "Study": item["gse"],
                 "Source": source if not item["failed"] else source + " (failed)",
                 "Model calls": item["requests"],
-                "Seconds": round(item["elapsed"], 2),
+                "Seconds": round(item["elapsed"], 3) if item["elapsed"] is not None else None,
             }
         )
     st.caption(
         "Study times can overlap. Cached annotations use no model calls. A citation repair adds one call."
     )
     st.dataframe(rows, hide_index=True, width="stretch")
+
+
+def render_grouping(preview):
+    decisions = preview.get("grouping", {})
+    if not decisions:
+        return
+    if any("annotations" in d for d in decisions.values()):
+        st.caption(
+            "Replicate flags describe the evidence in GEO. T means documented, F means the records "
+            "do not establish that type of replication. Blank fields are unresolved."
+        )
+    with st.expander("How groups were assigned"):
+        for gse in preview["accessions"]:
+            decision = decisions.get(gse, {})
+            if decision.get("source") == "samples":
+                detail = "Sample metadata · " + ", ".join(decision["fields"])
+            elif decision.get("source") == "fallback":
+                detail = "Study-level check · " + decision["reason"]
+            elif decision.get("source") == "invalid":
+                detail = decision["reason"]
+            else:
+                detail = "Full study annotation"
+            st.text(f"{gse} · {detail}")
+            if decision.get("annotations") or decision.get("model_fields"):
+                for name, reason in decision.get("annotations", {}).items():
+                    st.text(f"    {name.replace('_', ' ').capitalize()} · {reason}")
+                for name, reason in decision.get("model_fields", {}).items():
+                    st.text(f"    {name.replace('_', ' ').capitalize()} · Model check · {reason}")
 
 
 @st.fragment
@@ -110,6 +229,7 @@ def render_tables(preview, hidden):
             groups[row["gse"]] = details
     full = bool(groups) and st.toggle(
         "Show full condition labels",
+        value=False,
         key="review_full_conditions",
         help="Switch between short labels and the full text in the saved study and sample tables.",
     )

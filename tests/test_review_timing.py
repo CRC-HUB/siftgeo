@@ -1,0 +1,91 @@
+"""Review timing is scoped to the current user and distinct from scientific results."""
+
+import csv
+import io
+
+from siftgeo import review_timing, runs
+from app.review import seconds
+
+
+def sample_attempt():
+    return review_timing.summary(
+        {
+            "started": "2026-02-17T09:23:04+00:00",
+            "elapsed": 16.57,
+            "catalog": 0.54,
+            "annotation": 16,
+            "tables": 0.01,
+            "studies": [{"gse": "GSE1", "cached": False, "requests": 2}],
+        },
+        ["GSE1"],
+        {"GSE1": {"records": {"GSM1": {"title": "Private sample"}}}},
+        "example",
+        "Complete",
+    )
+
+
+def test_medians_separate_cache_and_fresh_exclude_incomplete_or_different_workloads():
+    entry = sample_attempt()
+    history = [
+        entry,
+        dict(entry, elapsed=10),
+        dict(entry, source="Cached", elapsed=0.2),
+        dict(entry, source="Mixed", elapsed=8),
+        dict(entry, status="Failed", elapsed=600),
+        dict(entry, status="Cancelled", elapsed=500),
+        dict(entry, status="Partial", elapsed=900),
+        dict(entry, studies=2, elapsed=80),
+        dict(entry, samples=300, elapsed=30),
+        dict(entry, model="different", elapsed=1),
+    ]
+    assert list(review_timing.typical_times(history, entry)) == [
+        ("Fresh", 2, (16.57 + 10) / 2),
+        ("Cached", 1, 0.2),
+    ]
+
+
+def test_timing_download_contains_only_aggregate_measurements():
+    text = review_timing.history_csv([sample_attempt()])
+    assert "GSE1" not in text and "GSM1" not in text and "Private sample" not in text
+    (row,) = list(csv.DictReader(io.StringIO(text)))
+    assert row["elapsed_seconds"] == "16.57"
+    assert row["annotation_seconds"] == "16"
+    assert row["fresh"] == "1" and row["calls"] == "2" and row["repairs"] == "1"
+    assert row["started_utc"] == "2026-02-17T09:23:04+00:00"
+
+
+def test_previous_checkpoint_without_timestamp_migrates_once_and_missing_data_stays_unknown():
+    state = {
+        "catalog_preview": {"accessions": ["GSE1"], "timings": {"elapsed": 9.5}},
+        "metadata": {"GSE1": {"records": {"GSM1": {}}}},
+    }
+    (attempt,) = review_timing.history_for(state)
+    assert attempt["source"] == "Unknown" and attempt["calls"] is None and attempt["started"] is None
+    assert review_timing.history_for(state) == [attempt]
+    assert review_timing.history_for({}) == []
+
+
+def test_stage_display_keeps_subsecond_times_and_missing_measurements_distinct():
+    assert seconds(None) == "—"
+    assert seconds(0.004) == "<0.01 s"
+    assert seconds(0.844) == "0.84 s"
+    assert seconds(63.6) == "1 min 04 s"
+
+
+def test_private_log_keeps_multiple_preparations_and_a_single_header(tmp_path, monkeypatch):
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
+    item = sample_attempt()
+    review_timing.append_local(item)
+    review_timing.append_local(dict(item, started="2026-02-18T09:23:04+00:00"))
+    data = (runs.RUNS / "review_timings.csv").read_text()
+    assert data.count("started_utc") == 1
+    assert len(list(csv.DictReader(io.StringIO(data)))) == 2
+    assert "GSE1" not in data and "GSM1" not in data
+
+
+def test_unavailable_timing_log_does_not_interrupt_review(tmp_path, monkeypatch):
+    monkeypatch.setattr(runs, "RUNS", tmp_path)
+    (tmp_path / "review_timings.csv").mkdir()
+    item = sample_attempt()
+    review_timing.append_local(item)
+    assert item["log_unavailable"] and item["status"] == "Complete"

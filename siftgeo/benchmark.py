@@ -39,10 +39,15 @@ def check_results(search, state, expected, overlap, warm):
             sequence.insert(0, rule["first"])
         require_equal(g + " attempts", [e["after"]["decision"] for e in attempts], sequence)
         require_equal(g + " decision", row["decision"], rule["decision"])
-        evidence = row["count_verification"]
-        require_equal(g + " count unit", evidence["unit"], rule["unit"])
-        require_equal(g + " count status", evidence["status"], rule.get("status", "present"))
-        require_equal(g + " missing samples", evidence["missing_samples"], rule.get("missing", []))
+        if rule.get("reason_code") == "sample_exclusion":
+            require_equal(g + " decisive sample", row["evidence"][0]["gsm"], rule["evidence_gsm"])
+            require_equal(g + " count status", row["count_status"], "not_checked")
+            require_equal(g + " count evidence", row.get("count_verification"), None)
+        else:
+            evidence = row["count_verification"]
+            require_equal(g + " count unit", evidence["unit"], rule["unit"])
+            require_equal(g + " count status", evidence["status"], rule.get("status", "present"))
+            require_equal(g + " missing samples", evidence["missing_samples"], rule.get("missing", []))
         if "actual" in rule:
             require_equal(g + " method", row["actual_strategy_check"]["status"], rule["actual"])
         if "reason_code" in rule:
@@ -125,7 +130,9 @@ def run_once(providers, root, workers):
     calls = providers.calls.copy()
     calls["count_retries"] = len(retry)
     calls["model_validation_failures"] = sum("validation_error" in m for m in state.get("models", []))
-    calls["count_cache_hits"] = len(state["history"]) - calls["count_reads"]
+    calls["sample_exclusions"] = sum(e.get("reason_code") == "sample_exclusion" for e in state["history"])
+    checked = sum("counts" in e.get("timing", {}) for e in state["history"])
+    calls["count_cache_hits"] = checked - calls["count_reads"]
     calls["model_cache_hits"] = sum(m.get("cache") is True for m in state.get("models", []))
     return restored, replayed, clock, dict(calls)
 
@@ -168,10 +175,11 @@ def benchmark(*, repeats=5, workers=6):
                     "metadata_reads": 17,
                     "unique_sra_links": 6,
                     "model_validation_failures": 2,
-                    "count_reads": 16 if mode == "cold" else 2,
-                    "model_requests": 13 if mode == "cold" else 2,
-                    "model_cache_hits": 0 if mode == "cold" else 11,
-                    "count_cache_hits": 0 if mode == "cold" else 13,
+                    "sample_exclusions": 1,
+                    "count_reads": 15 if mode == "cold" else 2,
+                    "model_requests": 12 if mode == "cold" else 2,
+                    "model_cache_hits": 0 if mode == "cold" else 10,
+                    "count_cache_hits": 0 if mode == "cold" else 12,
                 }.items():
                     require_equal(mode + " " + key, calls[key], budget)
                 current = {g: row["decision"] for g, row in state["rows"].items()}

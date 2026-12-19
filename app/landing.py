@@ -33,7 +33,7 @@ REVIEW_GUIDE = """
     <dt>Screen study eligibility</dt>
     <dd>Check disease relevance, sequencing method and count availability. Select an outcome to review its studies.</dd>
     <dt>Prepare study and sample tables</dt>
-    <dd>Review sample types, treatments, and experimental groups for eligible studies with verified counts.</dd>
+    <dd>See group assignments, study details and the evidence for each annotation.</dd>
   </dl>
   <a href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html" target="_blank" rel="noopener noreferrer">
     GEO search documentation <span aria-hidden="true">↗</span>

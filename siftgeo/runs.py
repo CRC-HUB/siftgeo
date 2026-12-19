@@ -69,7 +69,7 @@ def environment():
         ).strip()
 
     try:
-        commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
+        commit, dirty = git("rev-parse", "HEAD"), bool(git("--no-optional-locks", "status", "--porcelain"))
     except (OSError, subprocess.SubprocessError):
         commit = dirty = None
     code = {
@@ -195,6 +195,8 @@ def results(search, state):
     }
     if "overlap_status" in search:
         summary["overlap_status"] = search["overlap_status"]
+    if "check_raw_counts" in state:
+        summary["check_raw_counts"] = state["check_raw_counts"]
     if "overlap_scope" in search:
         summary["overlap_scope"] = search["overlap_scope"]
         comparison = (
@@ -238,9 +240,9 @@ def snapshot(discovery, state):
             discovery["atlas_index_sha256"] = fingerprint(discovery["cohort_metadata"])
         search["atlas_index_sha256"] = discovery["atlas_index_sha256"]
     metadata = {k: discovery.get(k, {}) for k in ("metadata", "sra_lookup", "rejected_metadata", "saved")}
-    retained = {
-        k: v for k, v in state.items() if k not in ("chart_generation", "screen_timing", "history", "models")
-    }
+    # A monotonic clock reading is valid only in the live process. Persist batch durations instead.
+    transient = {"chart_generation", "screen_timing", "history", "models", "_outcomes_requested_at"}
+    retained = {k: v for k, v in state.items() if k not in transient}
     for key in ("catalog_preview", "previous_preview"):
         if preview := retained.get(key):
             retained[key] = {
@@ -293,7 +295,21 @@ def snapshot(discovery, state):
     return files
 
 
+def _write_archive(target, files):
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=2) as archive:
+        for key, data in files.items():
+            archive.writestr(key, data)
+
+
+def download_bytes(discovery, state):
+    """Build a portable checkpoint entirely in memory for the download button."""
+    with io.BytesIO() as stream:
+        _write_archive(stream, snapshot(discovery, state))
+        return stream.getvalue()
+
+
 def save(discovery, state, root=None):
+    """Persist a command-line checkpoint, including interruption recovery."""
     files = snapshot(discovery, state)
     folder = (root or RUNS) / str(uuid.UUID(discovery["run"]["run_id"]))
     folder.mkdir(parents=True, exist_ok=True)
@@ -301,9 +317,7 @@ def save(discovery, state, root=None):
     with NamedTemporaryFile(dir=folder, delete=False) as stream:
         tmp = Path(stream.name)
     try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=2) as archive:
-            for key, data in files.items():
-                archive.writestr(key, data)
+        _write_archive(tmp, files)
         os.replace(tmp, target)
         (folder / "progress.jsonl").unlink(missing_ok=True)
     finally:
@@ -313,7 +327,7 @@ def save(discovery, state, root=None):
 
 def replay(path, output=None):
     """Verify integrity and independently rebuild review tables in memory."""
-    with zipfile.ZipFile(path) as archive:
+    with zipfile.ZipFile(io.BytesIO(path) if isinstance(path, bytes) else path) as archive:
         if len(set(archive.namelist())) != len(archive.namelist()):
             raise ValueError("Duplicate run entries")
         manifest = Manifest.model_validate_json(archive.read("manifest.json"))

@@ -39,6 +39,204 @@ def library_match(records, filters, field_values, fields, missing_material):
     return "unverified" if missing else "matched"
 
 
+def _line_id(value):
+    return re.sub(r" cells?$", "", value).replace(" ", "")
+
+
+def concordant_crc_samples(payload, geo):
+    """Ground a CRC cohort in every GSM and the Series design, never the title alone."""
+    design = geo.normalize_seq_text(payload["overall_design"])
+    if not design or not payload["samples"] or len(payload["samples"]) != payload["expected_sample_count"]:
+        return None
+    citations = []
+    lines = set()
+    context = [design, payload.get("title", "")]
+    for sample in payload["samples"]:
+        line, label = "", ""
+        needs_line = False
+        for item in sample["characteristics"].splitlines():
+            key, _, value = item.partition(":")
+            name, value = geo.normalize_seq_text(key), geo.normalize_seq_text(value)
+            if name in geo.CELL_LINE_FIELDS:
+                value = re.sub(r" cells?$", "", value)
+                if line or not geo.CRC_KNOWN_CELL_LINE.fullmatch(value):
+                    return None
+                line = _line_id(value)
+                label = item
+            elif name in geo.CRC_SAMPLE_SITE_FIELDS:
+                if not (
+                    geo.CRC_SAMPLE_TUMOR_DESCRIPTION.fullmatch(value)
+                    or value in {"colon", "rectum", "large intestine; colon", "cell line"}
+                ):
+                    return None
+            elif (
+                name == "cell type"
+                and not geo.CRC_SAMPLE_TUMOR_DESCRIPTION.fullmatch(value)
+                and (
+                    value in {"epithelial", "epithelial cell", "epithelial cells", "cancer cells"}
+                    or re.fullmatch(
+                        r"(?:human )?(?:colorectal|colon|rectal) (?:cancer|(?:adeno)?carcinoma)"
+                        r"(?: epithelial)? (?:cell lines?|cells?)",
+                        value,
+                    )
+                )
+            ):
+                needs_line = True
+            elif name in geo.CLINICAL_COHORT_FIELDS | geo.PRIMARY_CANCER_FIELDS | {
+                "cell type",
+                "primary diagnosis",
+            }:
+                if not (
+                    geo.CRC_SAMPLE_TUMOR_DESCRIPTION.fullmatch(value)
+                    or re.fullmatch(r"(?:human )?crc(?: cells?)?", value)
+                ):
+                    return None
+                label = label or item
+        source = geo.normalize_seq_text(sample["source_name"])
+        if (
+            not label
+            or (needs_line and not line)
+            or (
+                source
+                and not geo.CRC_SAMPLE_TUMOR_DESCRIPTION.fullmatch(source)
+                and not (
+                    line
+                    and (
+                        _line_id(source) == line
+                        or source in {"colon", "rectum", "large intestine; colon", "cell line"}
+                    )
+                )
+            )
+        ):
+            return None
+        if line and any(
+            _line_id(m[0]) != line
+            for m in geo.CELL_LINE_NAME.finditer(
+                geo.normalize_seq_text(
+                    " ".join(sample.get(k, "") for k in ("title", "characteristics", "description"))
+                )
+            )
+        ):
+            return None
+        lines.add(line)
+        context.extend(
+            sample.get(field, "") for field in ("title", "source_name", "characteristics", "description")
+        )
+        citations.append(
+            {"gsm": sample["gsm"], "field": "characteristics", "quote": label, "role": "crc_cohort"}
+        )
+    if len(lines) > 1 and "" in lines:
+        return None
+    line = ", ".join(sorted(lines))
+    text = geo.normalize_seq_text("\n".join(context))
+    if any(p.search(text) for p in (geo.NON_CRC_CANCER, geo.NON_CRC_DISEASE, geo.CRC_SAMPLE_NON_TUMOR)):
+        return None
+    if re.search(
+        r"\b(?:aml|hnscc|nsclc|scc23|polyp\w*|adenomas?|fap|co ?culture\w*|without|not|non crc)\b", text
+    ):
+        return None
+    if any(_line_id(m[0]) not in lines for m in geo.CELL_LINE_NAME.finditer(text)):
+        return None
+    design_lines = {_line_id(m[0]) for m in geo.CELL_LINE_NAME.finditer(design)}
+    if len(lines) > 1 and lines != design_lines:
+        return None
+    # Require a specimen or library context, not a mention of CRC as motivation.
+    crc_material = re.search(
+        rf"\b{geo.CRC_TOPIC_TERMS} (?:cells?|cell lines?|tissues?|tumou?rs?|samples?|biopsies)\b", design
+    )
+    named_material = line and re.search(
+        rf"\b{re.escape(line)} (?:parental|cells?|cell lines?|(?:m?rna\s*seq(?:uencing)? )?libraries|samples?)\b",
+        design,
+    )
+    if not (named_material or crc_material or (lines == design_lines and geo.RNA_SEQ.search(design))):
+        return None
+    citations.append(
+        {"gsm": "", "field": "overall_design", "quote": payload["overall_design"], "role": "crc_cohort"}
+    )
+    return {"line": line, "evidence": citations}
+
+
+# A matched RNA library can be the input for a separate footprinting experiment.
+# Only remove explicit comparisons before checking for a competing assay.
+_MATCHED_RNA = re.compile(
+    r"\bmatched ribo seq rna libraries\b|\bmatched rna seq for ribosome profiling\b"
+    r"|\brna seq libraries are matched to (?:\w+ ){0,6}ribosome profiling samples\b"
+)
+
+
+def expression_method_evidence(payload, geo):
+    """Require independent RNA-seq, extraction and gene-count evidence for every library."""
+    design = geo.normalize_seq_text(payload["overall_design"])
+    citations = []
+    for sample in payload["samples"]:
+        protocol = sample["extract_protocol"]
+        methods = geo.normalize_seq_text(protocol)
+        processing = geo.normalize_seq_text(sample["data_processing"])
+        text = geo.normalize_seq_text(" ".join([design, payload["title"], *sample.values()]))
+        text = _MATCHED_RNA.sub("", text)
+        # A whole-transcriptome library protocol and alignment can establish the
+        # assay even when the submitter never mentions a downloadable count file.
+        library = re.search(
+            r"\b(?:m?rna|transcriptome)(?: \(mrna\))? librar(?:y|ies)\b|\btranscriptome sequencing\b",
+            methods,
+        )
+        quantification = re.search(
+            r"\b(?:gene(?: level)?(?: read)? counts?|featurecounts|htseq count|gene expression quantification)\b",
+            processing,
+        )
+        aligned = re.search(r"\b(?:star|hisat2|aligned|mapped)\b", processing)
+        direct = geo.RNA_SEQ.search(methods) and geo.RNA_SEQ.search(design) and quantification
+        conventional = (
+            library
+            and (quantification or aligned)
+            and (
+                geo.RNA_SEQ.search(design)
+                or "transcriptome profiling" in design
+                or (quantification and "transcriptome sequencing" in methods)
+            )
+            and not re.search(r"\b(?:polysomes?|footprints?|spatial|targeted|amplicon)\b", text)
+        )
+        if (
+            library_value(sample["library_strategy"]) != "rna seq"
+            or library_value(sample["library_source"]) != "transcriptomic"
+            or library_value(sample["library_selection"]) != "cdna"
+            or library_value(sample["molecule"]) not in {"polya rna", "total rna", "mrna"}
+            or not (direct or conventional)
+            or not (
+                geo.RNA_EXTRACTION.search(methods)
+                or re.search(r"\btrizol\b[^.;]{0,70}\bextraction\b", methods)
+                or re.search(r"\blys(?:ed|is)\b[^.;]{0,70}\btrizol\b", methods)
+            )
+            or any(
+                p.search(text)
+                for p in (
+                    geo.BULK_DEFAULT_BLOCKER,
+                    geo.RIBO_SEQ_METHOD,
+                    geo.OTHER_RNA_METHOD,
+                    geo.CELL_RESOLVED_CONTEXT,
+                    geo.CELL_COUNTS,
+                    geo.SINGLE_CELL_RNA,
+                    geo.OTHER_FOOTPRINTING_ASSAY,
+                    geo.SPATIAL_RNA_METHOD,
+                )
+            )
+            or geo.classify_seq_type(sample, protocol, [design]) != geo.BULK_SEQ
+        ):
+            return None
+        citations.append(
+            {"strategy": "RNA-Seq", "gsm": sample["gsm"], "field": "extract_protocol", "quote": protocol}
+        )
+        citations.append(
+            {
+                "strategy": "RNA-Seq",
+                "gsm": sample["gsm"],
+                "field": "data_processing",
+                "quote": sample["data_processing"],
+            }
+        )
+    return citations
+
+
 class CountEvidence(BaseModel):
     gse: str = Field(pattern=r"^GSE\d+$")
     unit: Literal["integer", "rsem_expected", "unknown"]
@@ -148,8 +346,8 @@ class CountEvidence(BaseModel):
         }
 
 
-def classify_candidate(classifier, study, samples, strategies):
-    options = {"check_raw_counts": True}
+def classify_candidate(classifier, study, samples, strategies, *, check_raw_counts=True):
+    options = {"check_raw_counts": check_raw_counts}
     if strategies:
         options["library_strategies"] = strategies
     return classifier.classify_relevance(study, samples, **options)

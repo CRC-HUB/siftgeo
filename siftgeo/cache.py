@@ -7,9 +7,34 @@ from tempfile import NamedTemporaryFile
 from time import time
 
 from . import runs, screening
+from .execution import session_cache
 from .policy import CountEvidence
 
 COUNT_CACHE_MAX_AGE = 24 * 60 * 60
+
+
+def read_entry(path):
+    """A session never falls through to files on a cache miss."""
+    memory = session_cache.get()
+    if memory is not None:
+        return memory.get(path)
+    return path.read_bytes() if path.is_file() else None
+
+
+def write_entry(path, data):
+    """Use immutable serialized entries for independent validation on each read."""
+    memory = session_cache.get()
+    if memory is not None:
+        memory[path] = data
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_bytes(data)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def cacheable(row):
@@ -39,7 +64,10 @@ class CacheRepository:
 
     def read(self, path, key):
         try:
-            saved = json.loads(path.read_bytes())
+            data = read_entry(path)
+            if data is None:
+                return None
+            saved = json.loads(data)
             age = self.clock() - saved["verified_at"]
             if saved["fingerprint"] == key and 0 <= age < COUNT_CACHE_MAX_AGE:
                 counts = saved["counts"]
@@ -53,15 +81,8 @@ class CacheRepository:
 
     def save(self, path, key, counts):
         with suppress(OSError):
-            path.parent.mkdir(parents=True, exist_ok=True)
             data = runs.encode({"fingerprint": key, "verified_at": self.clock(), "counts": counts})
-            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-                temp = Path(stream.name)
-            try:
-                temp.write_bytes(data)
-                temp.replace(path)
-            finally:
-                temp.unlink(missing_ok=True)
+            write_entry(path, data)
 
     def verify(self, gse, pace, *, series=None, records=None, review_preview=None):
         path = None
