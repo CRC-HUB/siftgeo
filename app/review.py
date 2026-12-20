@@ -7,7 +7,7 @@ import re
 
 import streamlit as st
 
-from siftgeo import catalog, review_timing
+from siftgeo import catalog, replicates
 
 
 def _short_value(field, value):
@@ -82,142 +82,46 @@ def display_rows(studies, samples, groups):
     return study_rows, sample_rows
 
 
-def seconds(value):
-    if value is None:
-        return "—"
-    if 0 < value < 0.01:
-        return "<0.01 s"
-    if value >= 60:
-        minutes, rest = divmod(round(value), 60)
-        return f"{minutes} min {rest:02d} s"
-    return f"{value:.2f} s"
+def _review_columns(rows):
+    if "treatment_status" not in rows[0]:
+        return {}
+    return {
+        "intervention_type": st.column_config.TextColumn(
+            "Intervention type",
+            help="Gene perturbation covers changes to DNA or gene expression. The Method column "
+            "distinguishes knockout, knockdown, overexpression and other methods. "
+            "Treatment status is recorded separately. "
+            "No intervention means the comparison has no experimental manipulation. "
+            "Unknown means the available evidence is insufficient.",
+        ),
+        "intervention_method": st.column_config.TextColumn("Method"),
+        "intervention_target": st.column_config.TextColumn(
+            "Target, agent or marker",
+            help="Reported gene targets, agents, sorting markers and reporters. See individual samples for each comparison.",
+        ),
+        "treatment_status": st.column_config.TextColumn(
+            "Treatment status",
+            help="Present means a treatment was documented. Absent requires explicit "
+            "evidence of no treatment. Not reported means information is missing. Unclear means the evidence "
+            "is ambiguous or conflicting. Gene perturbation alone does not establish treatment.",
+        ),
+        "treatment_type": st.column_config.TextColumn("Treatment type"),
+    }
 
 
-def render_history(attempts, preview):
-    """Pool summaries only in this Streamlit session. Each checkpoint keeps its own attempts."""
-    records = st.session_state.setdefault("_review_time_history", {})
-    for item in attempts:
-        records[item["started"] or item["id"]] = item
-    if not records:
-        return
-    history = list(records.values())
-    if attempts:
-        latest = attempts[-1]
-        text = f"**Review preparation time** · {seconds(latest['elapsed'])}"
-        if latest["status"] != "Complete":
-            text += f" · {latest['status']}"
-        if latest["cached"] is not None:
-            if latest.get("local"):
-                text += f" · {latest['local']} of {latest['studies']} processed locally"
-                if latest["cached"]:
-                    text += f" · {latest['cached']} cached"
-            else:
-                text += f" · {latest['cached']} of {latest['studies']} cached"
-            text += f" · {latest['calls']} model call" + ("" if latest["calls"] == 1 else "s")
-        st.markdown(text)
-        if latest.get("log_unavailable"):
-            st.warning("The local timing log could not be updated. This session still has the measurement.")
-        with st.expander("Review preparation time breakdown"):
-            st.caption(
-                f"Catalog lookup {seconds(latest['catalog'])} · Annotation {seconds(latest['annotation'])} · "
-                f"Table assembly {seconds(latest['tables'])}"
-            )
-            timing = (preview or {}).get("timings", {})
-            if timing.get("started") == latest["started"] and timing.get("studies"):
-                render_timing(timing["studies"])
-            if latest["status"] in ("Failed", "Cancelled") and preview:
-                st.caption("The tables below are from the previous preparation.")
-
-    with st.expander(f"Review timing history ({len(history)})"):
-        if attempts:
-            typical = [
-                f"{source} {seconds(value)} ({n} run{'s' if n != 1 else ''})"
-                for source, n, value in review_timing.typical_times(history, latest)
-            ]
-            if typical:
-                studies = "study" if latest["studies"] == 1 else "studies"
-                samples = "sample" if latest["samples"] == 1 else "samples"
-                st.markdown(
-                    f"**Median for {latest['studies']} {studies} and {latest['samples']} {samples}** · "
-                    + " · ".join(typical)
-                )
-        st.caption(
-            "This session and any restored runs. Medians compare completed preparations "
-            "with the same model and batch size. Mixed runs are listed separately."
-        )
-        rows = [
-            {
-                "Started (UTC)": h["started"][:19].replace("T", " ") if h["started"] else "Earlier draft",
-                "Source": h["source"],
-                "Total (s)": round(h["elapsed"], 3),
-                "Studies": h["studies"],
-                "Samples": h["samples"],
-                "Local": h.get("local"),
-                "Cached": h["cached"],
-                "Model calls": h["calls"],
-                "Repairs": h["repairs"],
-                "Status": h["status"],
-                "Model": h["model"],
-            }
-            for h in reversed(history)
-        ]
-        st.dataframe(rows, hide_index=True, width="stretch")
-        st.download_button(
-            "Download review timings (CSV)",
-            data=review_timing.history_csv(history),
-            file_name="siftgeo_review_timings.csv",
-            mime="text/csv",
-            on_click="ignore",
-        )
-
-
-def render_timing(details):
-    """Distinguish the annotation wall time from overlapping study tasks."""
-    rows = []
-    for item in details:
-        source = "Cached" if item["cached"] else "OpenAI" if item["requests"] else "Local"
-        if item.get("local"):
-            source = "Local"
-        rows.append(
-            {
-                "Study": item["gse"],
-                "Source": source if not item["failed"] else source + " (failed)",
-                "Model calls": item["requests"],
-                "Seconds": round(item["elapsed"], 3) if item["elapsed"] is not None else None,
-            }
-        )
-    st.caption(
-        "Study times can overlap. Cached annotations use no model calls. A citation repair adds one call."
-    )
-    st.dataframe(rows, hide_index=True, width="stretch")
-
-
-def render_grouping(preview):
-    decisions = preview.get("grouping", {})
-    if not decisions:
-        return
-    if any("annotations" in d for d in decisions.values()):
-        st.caption(
-            "Replicate flags describe the evidence in GEO. T means documented, F means the records "
-            "do not establish that type of replication. Blank fields are unresolved."
-        )
-    with st.expander("How groups were assigned"):
-        for gse in preview["accessions"]:
-            decision = decisions.get(gse, {})
-            if decision.get("source") == "samples":
-                detail = "Sample metadata · " + ", ".join(decision["fields"])
-            elif decision.get("source") == "fallback":
-                detail = "Study-level check · " + decision["reason"]
-            elif decision.get("source") == "invalid":
-                detail = decision["reason"]
-            else:
-                detail = "Full study annotation"
-            st.text(f"{gse} · {detail}")
-            if decision.get("annotations") or decision.get("model_fields"):
-                for name, reason in decision.get("annotations", {}).items():
-                    st.text(f"    {name.replace('_', ' ').capitalize()} · {reason}")
-                for name, reason in decision.get("model_fields", {}).items():
-                    st.text(f"    {name.replace('_', ' ').capitalize()} · Model check · {reason}")
+def _display_exposure(row):
+    if "treatment_status" not in row:
+        return row
+    shown = {k: v for k, v in row.items() if k != "contain_treatment"}
+    for key in ("treatment_status", "treatment_type"):
+        value = shown[key]
+        if value.startswith("{"):
+            continue
+        if key == "treatment_type" and value in ("none_reported", "not_reported"):
+            shown[key] = "Unspecified" if row["treatment_status"] == "present" else ""
+        else:
+            shown[key] = "; ".join(part.replace("_", " ").capitalize() for part in value.split("; "))
+    return shown
 
 
 @st.fragment
@@ -236,8 +140,13 @@ def render_tables(preview, hidden):
     shown, sample_rows = (studies, samples) if full else display_rows(studies, samples, groups)
     studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
     with studies_tab:
-        study_rows = [{k: v for k, v in row.items() if k not in hidden} for row in shown]
-        leading = ["gse", "n_of_conditions", "conditions"]
+        study_rows = [_display_exposure({k: v for k, v in row.items() if k not in hidden}) for row in shown]
+        for row in study_rows:
+            for key in replicates.FIELDS:
+                if key in row:
+                    row[key] = replicates.display(row[key], preview.get("replicate_version"))
+        columns = _review_columns(study_rows)
+        leading = ["gse", "n_of_conditions", "conditions", *columns]
         st.dataframe(
             study_rows,
             hide_index=True,
@@ -247,8 +156,40 @@ def render_tables(preview, hidden):
                 "gse": "Study",
                 "n_of_conditions": "Groups",
                 "conditions": st.column_config.TextColumn("Conditions", width="large"),
+                **columns,
+                **{
+                    key: st.column_config.TextColumn(
+                        key.replace("_", " ").capitalize(),
+                        help="Yes means documented. No requires explicit evidence of absence. "
+                        "Unknown means the sources are insufficient or conflicting.",
+                    )
+                    for key in ("technical_replicates", "biological_replicates")
+                    if key in study_rows[0]
+                },
             },
         )
+        for row in study_rows:
+            gse = row["gse"]
+            source = preview.get("replicate_sources", {}).get(gse)
+            pairs = preview.get("possible_pairs", {}).get(gse)
+            if pairs:
+                message = f"{gse} · Sample labels suggest {len(pairs)} tumor–normal pairs."
+                if source and source.get("reported_pairs"):
+                    message += f" The publication reports {source['reported_pairs']} pairs."
+                st.warning(message + " Verify patient IDs before paired analysis.")
+            if source:
+                st.caption(f"{gse} · [Replication evidence]({source['url']}) · {source['excerpt']}")
+            if pairs:
+                with st.expander(f"Check possible pairs for {gse}"):
+                    st.caption(
+                        "These matches use sample titles and tissue labels. No patient IDs were assigned."
+                    )
+                    st.dataframe(
+                        list(pairs.values()),
+                        hide_index=True,
+                        width="stretch",
+                        column_config={"normal": "Normal sample", "tumor": "Tumor sample"},
+                    )
         if groups:
             gse = (
                 next(iter(groups)) if len(groups) == 1 else st.selectbox("Condition breakdown", list(groups))
@@ -268,10 +209,13 @@ def render_tables(preview, hidden):
             for note in info["notes"]:
                 st.caption(note)
     with samples_tab:
+        sample_rows = [_display_exposure(row) for row in sample_rows]
+        columns = _review_columns(sample_rows)
+        leading = ["gsm", "condition", *columns]
         st.dataframe(
             sample_rows,
             hide_index=True,
             width="stretch",
-            column_order=["gsm", "condition", *(k for k in sample_rows[0] if k not in ("gsm", "condition"))],
-            column_config={"condition": st.column_config.TextColumn("Condition", width="medium")},
+            column_order=leading + [k for k in sample_rows[0] if k not in leading],
+            column_config={"condition": st.column_config.TextColumn("Condition", width="medium"), **columns},
         )

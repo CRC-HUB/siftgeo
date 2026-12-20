@@ -59,6 +59,8 @@ def discover(
         library_strategies=tuple(sorted(config["library_strategy"])),
         excluded_ids=exclude,
         defer_overlap=defer_overlap,
+        manual_accessions=(previous or {}).get("manual_accessions", ()),
+        manual_only=(previous or {}).get("manual_only", False),
         run_options=dict(config=config, original=original or config, parent=parent, widgets=widgets),
     )
     if previous is not None:

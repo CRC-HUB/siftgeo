@@ -12,6 +12,7 @@ import zipfile
 
 import httpx
 from app import main as app
+from tests import mock_interventions
 from scripts import import_atlas_catalog as importer
 from siftgeo import catalog, cli, consistency, matrix, runs, screening, validation, workflow
 from siftgeo.clients import EntrezClient, OpenAIClient
@@ -51,14 +52,22 @@ class RunContracts(unittest.TestCase):
 
         def annotation(study, samples):
             if study["gse"] == "GSE1":
-                return {"condition_status": "review", "conditions": "", "n_of_conditions": None}, {}
-            return {"condition_status": "resolved", "conditions": '["Control"]', "n_of_conditions": 1}, {
-                "GSM20": "Control"
-            }
+                return {
+                    "interventions_by_gsm": mock_interventions("GSM20"),
+                    "condition_status": "review",
+                    "conditions": "",
+                    "n_of_conditions": None,
+                }, {}
+            return {
+                "interventions_by_gsm": mock_interventions("GSM20"),
+                "condition_status": "resolved",
+                "conditions": '["Control"]',
+                "n_of_conditions": 1,
+            }, {"GSM20": "Control"}
 
         self.classifier.classify_with_samples.side_effect = annotation
 
-    def _annotation_archive(self, category="Genetics", labels=("MOCK", "KO")):
+    def _annotation_archive(self, category="Genetics", labels=("MOCK", "KO"), intervention=None):
         gse = "GSE2"
         self.records[gse]["GSM21"] = {"title": ["Another specimen"]}
         self.metadata[gse]["study"]["sample_count"] = 2
@@ -70,10 +79,17 @@ class RunContracts(unittest.TestCase):
             "metadata": self.metadata,
         }
         mapping = dict(zip(self.records[gse], labels))
+        answers = mock_interventions(*mapping)
+        if intervention:
+            gsm, kind, method, target = intervention
+            answers[gsm].update(
+                intervention_type=kind, intervention_method=method, intervention_target=target
+            )
         classifier = Mock()
         classifier.classify_with_samples.return_value = (
             {
                 "study_category": category,
+                "interventions_by_gsm": answers,
                 "condition_status": "resolved",
                 "conditions": json.dumps(list(dict.fromkeys(labels))),
                 "n_of_conditions": len(set(labels)),
@@ -83,6 +99,82 @@ class RunContracts(unittest.TestCase):
         state["catalog_preview"] = app.prepare_catalog_preview((gse,), self.metadata, classifier)
         runs.begin(self.discovery)
         return runs.save(self.discovery, state)
+
+    def test_review_uses_model_labels_and_never_falls_back_to_local_interventions(self):
+        with patch.object(
+            app.interventions, "sample_fields", side_effect=AssertionError("Local classification")
+        ):
+            path = self._annotation_archive(labels=("GENE1 KO", "Control"))
+            _, replayed = runs.replay(path)
+        preview = replayed["catalog_preview"]
+        self.assertEqual(preview["studies"][0]["intervention_type"], "Unknown")
+        self.assertNotIn("interventions_by_gsm", preview["studies"][0])
+        self.classifier.classify_with_samples.side_effect = None
+        self.classifier.classify_with_samples.return_value = (
+            {"conditions": '["Control"]'},
+            {"GSM20": "Control"},
+        )
+        draft = app.prepare_catalog_preview(("GSE3",), self.metadata, self.classifier)
+        self.assertIn("GSE3", draft["annotation_errors"])
+        self.assertFalse(draft["studies"])
+
+    def test_review_interventions_replay_and_previous_catalog_export(self):
+        path = self._annotation_archive(
+            labels=("GENE1 KO", "Control"),
+            intervention=("GSM20", "Gene perturbation", "Knockout", "GENE1"),
+        )
+        search, state = runs.replay(path, self.folder / "v3")
+        with (self.folder / "v3/studies.csv").open() as stream:
+            study = next(csv.DictReader(stream))
+        self.assertEqual(study["intervention_type"], "Gene perturbation")
+        self.assertEqual(study["intervention_method"], "Knockout")
+        self.assertEqual(study["treatment_status"], "not_reported")
+        with (self.folder / "v3/studies_samples.csv").open() as stream:
+            samples = {r["gsm"]: r for r in csv.DictReader(stream)}
+        self.assertEqual(samples["GSM20"]["intervention_type"], "Gene perturbation")
+        self.assertEqual(samples["GSM20"]["intervention_target"], "GENE1")
+        self.assertEqual(samples["GSM21"]["intervention_target"], "")
+        imported, _ = importer.load_catalog(self.folder / "v3/studies.csv")
+        self.assertEqual(imported[0][importer.STUDY_FIELDS.index("intervention_target")], "GENE1")
+        state["catalog_preview"].pop("intervention_version")
+        older = runs.download_bytes(search, state)
+        with zipfile.ZipFile(io.BytesIO(older)) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["catalog_version"], 2)
+        _, previous = runs.replay(older, self.folder / "v2")
+        self.assertNotIn("intervention_target", previous["catalog_preview"]["studies"][0])
+        importer.load_catalog(self.folder / "v2/studies.csv")
+
+    def test_previous_model_draft_replays_with_its_original_intervention_label(self):
+        path = self._annotation_archive(labels=("Control", "GENE1 knockdown"))
+        search, state = runs.replay(path)
+        draft = state["catalog_preview"]
+        draft["intervention_version"] = "llm-v1"
+        draft["annotations"]["GSE2"]["interventions_by_gsm"]["GSM21"].update(
+            intervention_type="Gene expression perturbation",
+            intervention_method="Knockdown",
+            intervention_target="GENE1",
+        )
+        draft.update(app.condition_review_tables(draft, state["metadata"], {}))
+        _, restored = runs.replay(runs.download_bytes(search, state))
+        self.assertEqual(
+            restored["catalog_preview"]["studies"][0]["intervention_type"], "Gene expression perturbation"
+        )
+
+    def test_sorting_export_and_previous_intervention_policy_replay(self):
+        path = self._annotation_archive(
+            labels=("Unsorted control", "FACS-sorted for GFP"),
+            intervention=("GSM21", "Cell sorting", "FACS", "GFP"),
+        )
+        search, state = runs.replay(path, self.folder / "sorted")
+        draft = state["catalog_preview"]
+        self.assertEqual(draft["studies"][0]["intervention_method"], "FACS")
+        with (self.folder / "sorted/studies_samples.csv").open() as stream:
+            targets = {r["gsm"]: r["intervention_target"] for r in csv.DictReader(stream)}
+        self.assertEqual(targets, {"GSM20": "", "GSM21": "GFP"})
+        draft["intervention_version"] = 1
+        legacy = runs.download_bytes(search, state)
+        _, previous = runs.replay(legacy, self.folder / "legacy")
+        self.assertEqual(previous["catalog_preview"]["studies"][0]["intervention_type"], "Unknown")
 
     def test_annotation_timings_distinguish_cache_and_repairs_in_the_current_batch(self):
         self.classifier.provenance = [{"gse": "GSE2", "cache": False}]

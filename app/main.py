@@ -23,9 +23,9 @@ import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
 import supp_file_checker  # noqa: E402
 import metadata_cache  # noqa: E402
-from siftgeo import workflow, runs, screening, grouping, review_timing  # noqa: E402
+from siftgeo import workflow, runs, screening, review_timing, interventions  # noqa: E402
 from siftgeo.workflow import effective_screening_row  # noqa: E402
-from siftgeo.clients import AtlasRepository  # noqa: E402
+from siftgeo.clients import AtlasRepository, OpenAIClient  # noqa: E402
 from siftgeo.execution import session_storage  # noqa: E402
 from siftgeo.cache import CacheRepository, COUNT_CACHE_MAX_AGE  # noqa: E402, F401
 from siftgeo.policy import library_match  # noqa: E402
@@ -113,12 +113,14 @@ def study_library_match(records, filters):
 
 
 def discover_candidates(query, *, limit=DEFAULT_LIMIT, library_sources=(), library_strategies=(),
-                        on_progress=None, on_candidates=None, defer_overlap=False, run_options=None, cancel=None):
+                        on_progress=None, on_candidates=None, defer_overlap=False, run_options=None, cancel=None,
+                        manual_accessions=(), manual_only=False):
     return workflow.discover(query, geo=geo, atlas=AtlasRepository(supabase_catalog),
         read_records=discovery_geo_records, populate=metadata_cache.populate, complete=completed_studies,
         limit=limit, library_sources=library_sources, library_strategies=library_strategies,
         workers=RELEVANCE_WORKERS, on_progress=on_progress, on_candidates=on_candidates,
-        defer_overlap=defer_overlap, run_options=run_options, cancel=cancel)
+        defer_overlap=defer_overlap, run_options=run_options, cancel=cancel,
+        manual_accessions=manual_accessions, manual_only=manual_only)
 
 
 def read_overlap_counts(result, candidate_count):
@@ -136,10 +138,16 @@ def retrieval_controls(discovery):
         st.warning("Discovery paused. Continue retrieval before screening. Completed records will be reused.")
         label = "Continue discovery"
     elif status == "awaiting_screening":
-        st.info("SRA overlap will be checked automatically for included studies after screening.")
+        if discovery.get("defer_overlap"):
+            st.info("Read overlap can be checked for included studies after screening.")
+        else:
+            st.info("SRA overlap will be checked automatically for included studies after screening.")
         label = "Check all candidates now"
     elif status == "pending":
-        st.info("Read overlap is pending. Screening can proceed. Check overlap before exporting accepted studies.")
+        if discovery.get("overlap_scope") == "eligible":
+            st.info("You can prepare review tables now. Check read overlap for included studies to enable final exports.")
+        else:
+            st.info("Screen first to check only included studies, or check all candidates now.")
         label = "Check read overlap"
     elif status in ("failed", "unavailable") or any(v.get("reason") for v in discovery.get("sra_lookup", {}).values()):
         label = "Retry read overlap"
@@ -200,7 +208,11 @@ def render_discovery_results(result):
             st.caption(f"Library filters skipped {filtered['mismatch']:,} studies with nonmatching values "
                        f"and {filtered['unverified']:,} with incomplete sample metadata.")
         if result["candidates"]:
-            st.caption(f"{len(result['candidates']):,} of {result['limit']:,} requested")
+            manual = set(result.get("manual_accessions", ())).intersection(result["candidates"])
+            if manual:
+                st.caption("Added by accession · " + ", ".join(g for g in result["candidates"] if g in manual))
+            else:
+                st.caption(f"{len(result['candidates']):,} of {result['limit']:,} requested")
             st.dataframe({"gse": result["candidates"]}, hide_index=True, width="stretch", height="auto")
             st.download_button("Download new accessions (CSV)",
                                data="gse\n" + "\n".join(result["candidates"]) + "\n",
@@ -371,6 +383,56 @@ def screening_workspace(discovery, library_strategies, check_counts):
     return state
 
 
+def render_screening_details(timing, wait, stages, check_counts, times):
+    if wait is not None:
+        st.caption("Measured from the app receiving the click until it queues the chart. "
+                   "Network delivery and browser rendering can add time.")
+    if "eligibility_elapsed" in timing:
+        overlap = timing.get("overlap_elapsed")
+        overlap_time = f"{overlap:.1f} s" if overlap is not None else "skipped"
+        phases = (f"Eligibility checks {timing['eligibility_elapsed']:.1f} s "
+                  f"· Read overlap {overlap_time}")
+        if wait is not None:
+            other = max(0, wait - timing['eligibility_elapsed'] - (overlap or 0))
+            phases += f" · App setup and results {other:.1f} s"
+        st.caption(phases)
+    count_time = f"{stages.get('counts', 0):.1f} s" if check_counts else "skipped"
+    st.caption(f"Eligibility work for {timing['completed']} studies, summed across parallel workers "
+               f"· GEO metadata {stages.get('metadata', 0):.1f} s · Count verification "
+               f"{count_time} · Eligibility assessment {stages.get('relevance', 0):.1f} s")
+    if "model_limit" in timing:
+        st.markdown(f"**OpenAI requests** · {stages.get('model_calls', 0)} calls "
+                    f"· {stages.get('model_cache_hits', 0)} cached eligibility results "
+                    f"· Up to {timing['model_limit']} simultaneous requests")
+        st.caption(f"Client setup {stages.get('model_setup', 0):.2f} s "
+                   f"· Waiting for a slot {stages.get('model_wait', 0):.2f} s "
+                   f"· API responses {stages.get('model_response', 0):.2f} s "
+                   f"· {stages.get('input_tokens', 0):,} input tokens "
+                   f"· {stages.get('output_tokens', 0):,} output tokens")
+        st.caption(f"{stages.get('model_corrections', 0)} evidence corrections "
+                   f"· {stages.get('transport_retries', 0)} API retries "
+                   f"· {stages.get('rate_limits', 0)} rate limit responses. "
+                   "API time includes retry delays. These totals are part of the work above.")
+    if any(times.values()):
+        st.caption("Latest attempt per study, in seconds. Times exclude waiting for a worker. "
+                   "A blank stage was skipped.")
+        breakdown = pd.DataFrame.from_dict(times, orient="index").reindex(
+            columns=["elapsed", "metadata", "counts", "relevance"])
+        breakdown.columns = ["Total", "GEO metadata", "Count checks", "Eligibility"]
+        if len(breakdown) > 20:
+            st.caption("Showing the 20 slowest studies. The review CSV includes all timings.")
+        st.table(breakdown.nlargest(20, "Total").style.format("{:.2f}", na_rep=""))
+        if any(t.get("model_calls") for t in times.values()):
+            st.markdown("**OpenAI usage by study**")
+            usage = pd.DataFrame.from_dict(
+                {g: t for g, t in times.items() if t.get("model_calls")}, orient="index"
+            ).reindex(columns=["model_calls", "model_setup", "model_wait", "model_response", "input_tokens",
+                               "output_tokens", "model_corrections", "transport_retries", "rate_limits"])
+            usage.columns = ["Calls", "Setup (s)", "Wait (s)", "API (s)", "Input tokens", "Output tokens",
+                             "Corrections", "Retries", "HTTP 429"]
+            st.dataframe(usage.sort_values("API (s)", ascending=False).round(2))
+
+
 def render_relevance_screen(discovery, *, library_strategies=()):
     """An explicit, separately billable step; never publish to curated CSVs."""
     candidates = discovery['candidates']
@@ -397,6 +459,10 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         show_rationale = st.toggle("Show screening rationale", key="show_crc_screening_rationale",
                                    help="Show the short reason for each decision and supporting GEO evidence.")
         pending = [gse for gse in candidates if gse not in rows]
+        manual = set(discovery.get("manual_accessions", ()))
+        pending.sort(key=lambda gse: gse not in manual)
+        if limit < len(pending) and manual.intersection(pending):
+            st.caption("Studies added by accession are screened first.")
         st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
         if check_counts:
             st.caption("A clear non-CRC disease sample excludes the study before count checks or model calls. "
@@ -462,54 +528,11 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                 else:
                     timing_area.markdown(f"**Eligibility checks only** · {timing['elapsed']:.1f} s · "
                                          "This batch did not record the full wait.")
-                with timing_area.expander("Screening time breakdown"):
-                    if wait is not None:
-                        st.caption("Measured from the app receiving the click until it queues the chart. "
-                                   "Network delivery and browser rendering can add time.")
-                    if "eligibility_elapsed" in timing:
-                        overlap = timing.get("overlap_elapsed")
-                        overlap_time = f"{overlap:.1f} s" if overlap is not None else "skipped"
-                        phases = (f"Eligibility checks {timing['eligibility_elapsed']:.1f} s "
-                                  f"· Read overlap {overlap_time}")
-                        if wait is not None:
-                            other = max(0, wait - timing['eligibility_elapsed'] - (overlap or 0))
-                            phases += f" · App setup and results {other:.1f} s"
-                        st.caption(phases)
-                    count_time = f"{stages.get('counts', 0):.1f} s" if check_counts else "skipped"
-                    st.caption(f"Eligibility work for {timing['completed']} studies, summed across parallel workers "
-                               f"· GEO metadata {stages.get('metadata', 0):.1f} s · Count verification "
-                               f"{count_time} · Eligibility assessment {stages.get('relevance', 0):.1f} s")
-                    if "model_limit" in timing:
-                        st.markdown(f"**OpenAI requests** · {stages.get('model_calls', 0)} calls "
-                                    f"· {stages.get('model_cache_hits', 0)} cached eligibility results "
-                                    f"· Up to {timing['model_limit']} simultaneous requests")
-                        st.caption(f"Client setup {stages.get('model_setup', 0):.2f} s "
-                                   f"· Waiting for a slot {stages.get('model_wait', 0):.2f} s "
-                                   f"· API responses {stages.get('model_response', 0):.2f} s "
-                                   f"· {stages.get('input_tokens', 0):,} input tokens "
-                                   f"· {stages.get('output_tokens', 0):,} output tokens")
-                        st.caption(f"{stages.get('model_corrections', 0)} evidence corrections "
-                                   f"· {stages.get('transport_retries', 0)} API retries "
-                                   f"· {stages.get('rate_limits', 0)} rate limit responses. "
-                                   "API time includes retry delays. These totals are part of the work above.")
-                    if any(times.values()):
-                        st.caption("Latest attempt per study, in seconds. Times exclude waiting for a worker. "
-                                   "A blank stage was skipped.")
-                        breakdown = pd.DataFrame.from_dict(times, orient="index").reindex(
-                            columns=["elapsed", "metadata", "counts", "relevance"])
-                        breakdown.columns = ["Total", "GEO metadata", "Count checks", "Eligibility"]
-                        if len(breakdown) > 20:
-                            st.caption("Showing the 20 slowest studies. The review CSV includes all timings.")
-                        st.table(breakdown.nlargest(20, "Total").style.format("{:.2f}", na_rep=""))
-                        if any(t.get("model_calls") for t in times.values()):
-                            st.markdown("**OpenAI usage by study**")
-                            usage = pd.DataFrame.from_dict(
-                                {g: t for g, t in times.items() if t.get("model_calls")}, orient="index"
-                            ).reindex(columns=["model_calls", "model_setup", "model_wait", "model_response", "input_tokens",
-                                               "output_tokens", "model_corrections", "transport_retries", "rate_limits"])
-                            usage.columns = ["Calls", "Setup (s)", "Wait (s)", "API (s)", "Input tokens", "Output tokens",
-                                             "Corrections", "Retries", "HTTP 429"]
-                            st.dataframe(usage.sort_values("API (s)", ascending=False).round(2))
+                details = timing_area.expander("Screening time breakdown", key="screen_time_details",
+                                               on_change="rerun")
+                if details.open:
+                    with details:
+                        render_screening_details(timing, wait, stages, check_counts, times)
             # Queue the chart and its timing before building the in-memory download.
             if save_batch:
                 checkpoint(state)
@@ -734,18 +757,16 @@ def render_catalog_preview(candidates, state):
 
     with st.container(key="catalog_preview_panel"):
         section_header("Review studies and samples", "DRAFT")
-        st.caption("SiftGeo groups samples and checks study details locally. Ambiguous groups or fields "
-                   "can trigger a billable model call and one citation repair. Validated results are reused in this session.")
-        full = st.toggle("Full study annotation (LLM)", key="review_full_annotation", value=False,
-                         help="Use the original workflow for all studies, including study categories, "
-                              "treatment and replicate annotations. This may make additional billable calls.")
+        st.caption("The LLM uses GEO study and sample metadata to assign groups, interventions and study details. "
+                   "Curated publication excerpts can support replicate calls. "
+                   "Each uncached study uses a billable request and may need one more to repair citations. "
+                   "Validated results are reused in this session.")
         preview = state.get('catalog_preview')
         history = review_timing.history_for(state)
         if st.button("Prepare review tables", key="prepare_catalog_preview", icon=":material/table_view:"):
             classifier = None
             try:
-                classifier = grouping.SampleFirst(lambda: geo.make_condition_classifier('llm'), enabled=not full,
-                                                   geo=geo, screened=state["rows"])
+                classifier = geo.make_condition_classifier('review')
                 if st.session_state.get("search_background") is True:
                     discovery = st.session_state[DISCOVERY_RESULT_KEY]
                     def background(job):
@@ -783,10 +804,13 @@ def render_catalog_preview(candidates, state):
                 checkpoint(state)
                 st.session_state[RELEVANCE_RESULT_KEY] = state
 
-        review.render_history(history, preview)
         if (preview and not state.get('changed_studies') and preview['accessions'] == included and 'annotations' in preview
                 and all('conditions_by_gsm' in row for row in preview['annotations'].values())):
-            review.render_grouping(preview)
+            if preview.get("intervention_version") != interventions.MODEL_VERSION:
+                st.info("This draft uses earlier intervention categories. Preparing the tables again uses "
+                        "the new categories and may incur model charges.")
+            if history and history[-1]["status"] in ("Failed", "Cancelled"):
+                st.warning("The latest preparation did not finish. These tables are from the previous draft.")
             if errors := preview.get('annotation_errors'):
                 st.warning("Some annotations failed. These studies remain eligible but are missing from the draft. "
                            "Preparing the tables again retries failed studies and reuses validated cached annotations.")
@@ -889,9 +913,9 @@ def widget_defaults(config_path=DEFAULT_SEARCH_CONFIG):
     return defaults
 
 
-def draft_configuration(values):
+def draft_configuration(values, *, accession=None):
     """Build a YAML-compatible draft and validate it with the discovery script."""
-    terms = list(dict.fromkeys(term.strip() for term in values["search_terms"] if term.strip()))
+    terms = [accession] if accession else list(dict.fromkeys(term.strip() for term in values["search_terms"] if term.strip()))
     categories, groups, exact = (values[key] for key in STRATEGY_KEYS)
     selected_exact = set(exact)
     narrowed_groups = {group for group_map in GEO_LIBRARY_STRATEGY_GROUPS.values()
@@ -1013,6 +1037,71 @@ def render_workspace():
     }
 
 
+def matches_search(result, query, limit, sources, strategies):
+    if (result.get("library_sources"), result.get("library_strategies")) != (sources, strategies):
+        return False
+    config = result.get("run", {}).get("config")
+    if result.get("manual_only"):
+        return (config["species"] == st.session_state["search_species"].strip()
+                and assay_label(config["assay"]) == st.session_state["search_experiment_type"])
+    saved_query = result["query"]
+    if result.get("frozen") and config and saved_query == build_search_query(config):
+        saved_query = build_search_query({**config, "assay": assay_label(config["assay"])})
+    return (saved_query, result.get("limit")) == (query, limit)
+
+
+def warm_screening_client(config):
+    if screening.supports_screening({"run": {"config": config}}):
+        try:
+            api_key, _ = relevance.OpenAICRCRelevanceClassifier.credentials()
+        except (OSError, ValueError):
+            # Discovery remains usable if the local model configuration cannot be read.
+            return
+        if api_key:
+            OpenAIClient.for_session(api_key).warm_up()
+
+
+def add_study(value, query, limit):
+    gse = workflow.study_accession(value)
+    current = st.session_state.get(DISCOVERY_RESULT_KEY)
+    draft, config = draft_configuration(st.session_state, accession=gse)
+    sources = tuple(sorted(config["library_source"]))
+    strategies = tuple(sorted(config["library_strategy"]))
+    if current:
+        if gse in current["candidates"]:
+            raise ValueError(f"{gse} is already in this run.")
+        if current.get("frozen") or current.get("pending_stage"):
+            raise ValueError("Start a live search or finish discovery before adding a study.")
+        if not matches_search(current, query, limit, sources, strategies):
+            raise ValueError("The search settings changed. Restore them to add to this run or start a new search.")
+    settings = dict(config={**config, "limit": 1}, original={**draft, "limit": 1},
+                    widgets={k: v for k, v in st.session_state.items() if k.startswith("search_")})
+    warm_screening_client(config)
+    found = discover_candidates(build_search_query(config), limit=1, library_sources=sources,
+                                library_strategies=strategies, run_options=settings,
+                                defer_overlap=current["defer_overlap"] if current else st.session_state["search_defer_overlap"],
+                                manual_accessions=(gse,), manual_only=True)
+    if gse not in found["candidates"]:
+        status = dict(found["visited"]).get(gse)
+        if status == "saved":
+            raise ValueError(f"{gse} is already saved in CRC Atlas.")
+        if status == "mismatch":
+            raise ValueError(f"{gse} has samples that do not match the selected library filters.")
+        if status == "unverified":
+            raise ValueError(f"Could not verify the sample metadata for {gse}. Check the library filters or retry.")
+        raise ValueError(f"Could not find a public {gse} record matching the selected organism and experiment type.")
+    updated = workflow.append_study(current, found, geo) if current else found
+    state = st.session_state.get(RELEVANCE_RESULT_KEY, {}) if current else {}
+    # Build the portable checkpoint before replacing a working session.
+    data = runs.download_bytes(updated, state)
+    if not current:
+        clear_relevance_state()
+    st.session_state.pop(DISCOVERY_ERROR_KEY, None)
+    st.session_state[DISCOVERY_RESULT_KEY] = updated
+    st.session_state["checkpoint_bytes"] = data
+    return gse, len(updated["metadata"][gse]["records"])
+
+
 def render_search_form():
     try:
         defaults = widget_defaults()
@@ -1022,8 +1111,9 @@ def render_search_form():
         st.stop()
 
     def reset_defaults():
+        st.session_state.pop("study_accession", None)
         st.session_state["search_background"] = False
-        st.session_state["search_defer_overlap"] = False
+        st.session_state["search_defer_overlap"] = True
         st.session_state.pop("checkpoint_bytes", None)
         for key, value in defaults.items():
             st.session_state[key] = list(value) if isinstance(value, list) else value
@@ -1035,6 +1125,7 @@ def render_search_form():
         if key not in st.session_state:
             st.session_state[key] = list(value) if isinstance(value, list) else value
 
+    direct = st.container()
     with st.container(key="gse_panel"):
         st.multiselect(
             "Search terms", options=defaults["search_terms"], key="search_terms",
@@ -1110,9 +1201,10 @@ def render_search_form():
         try:
             draft, resolved = draft_configuration(st.session_state)
         except ValueError as error:
-            search_error = str(error)
             if not any(term.strip() for term in st.session_state["search_terms"]):
-                search_error = "Add at least one search term to run GEO discovery."
+                st.caption("Add a search term to run a keyword search, or add a study by GEO accession above.")
+            else:
+                search_error = str(error)
         else:
             sources = resolved.get("library_source", [])
             strategies = resolved.get("library_strategy", [])
@@ -1145,9 +1237,27 @@ def render_search_form():
     with st.expander("Execution options"):
         st.checkbox("Run in background", key="search_background",
                     help="Monitor or cancel discovery, read checks, screening and annotation while they run.")
-        st.checkbox("Check read overlap manually", key="search_defer_overlap",
-                    help="By default, SRA runs after eligibility screening for included studies. "
-                         "Select this to check all candidates on demand before export.")
+        st.checkbox("Defer read overlap until export", key="search_defer_overlap", value=True,
+                    help="Screen and prepare review tables first. Use Check read overlap before exporting. "
+                         "Clear this option before searching to run the check automatically after screening.")
+    with direct.expander("Add a study by GEO accession", icon=":material/add:"):
+        st.caption("Add one public study to this run without a keyword search. Organism, experiment type "
+                   "and library filters still apply. Screening is a separate step.")
+        with st.form("add_study_form", border=False):
+            entry, submit = st.columns([3, 1], vertical_alignment="bottom")
+            value = entry.text_input("GEO Series ID or link", key="study_accession",
+                                     placeholder="GSE138202 or an NCBI GEO link", max_chars=512)
+            add = submit.form_submit_button("Add study", key="add_study", width="stretch")
+        if add:
+            try:
+                with st.spinner("Checking GEO and CRC Atlas…"):
+                    gse, size = add_study(value, query, limit)
+            except (OSError, HTTPException, ValueError, KeyError, TypeError, csv.Error) as error:
+                st.error(f"Study not added. {error}")
+            else:
+                st.success(f"Added {gse} with {size:,} sample{'s' if size != 1 else ''}.")
+        if st.session_state.get(DISCOVERY_RESULT_KEY, {}).get("manual_accessions"):
+            st.caption("Run GEO search starts a new list. Use Add study to keep adding to this one.")
     with st.container(horizontal=True, vertical_alignment="center", key="sift_search_actions"):
         run_search = st.button("Run GEO search", key="run_search", type="primary",
                                icon=":material/search:", disabled=query is None)
@@ -1155,7 +1265,15 @@ def render_search_form():
     st.caption("Results and cached checks stay in this session. Download a checkpoint before refreshing "
                "if you want to keep your work. A new session may repeat billable requests.")
     if query is None:
-        return
+        current = st.session_state.get(DISCOVERY_RESULT_KEY)
+        if not current or not current.get("manual_only"):
+            return
+        try:
+            _, manual_config = draft_configuration(st.session_state, accession=current["manual_accessions"][0])
+        except ValueError:
+            return
+        sources = manual_config["library_source"]
+        strategies = manual_config["library_strategy"]
     library_sources = tuple(sorted(sources))
     library_strategies = tuple(sorted(strategies))
     progress = SearchProgress(with_library_filters=bool(library_sources or library_strategies)) if run_search else None
@@ -1171,6 +1289,7 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
         clear_relevance_state()
         try:
             draft, resolved = draft_configuration(st.session_state)
+            warm_screening_client(resolved)
             settings = dict(config={**resolved, "limit": limit}, original={**draft, "limit": limit},
                             widgets={k:v for k,v in st.session_state.items() if k.startswith("search_")})
             options = dict(limit=limit, library_sources=library_sources, library_strategies=library_strategies,
@@ -1202,12 +1321,7 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
         st.error(f"GEO discovery failed. {error[1]}")
     result = st.session_state.get(DISCOVERY_RESULT_KEY)
     if result:
-        saved_query = result["query"]
-        config = result.get("run", {}).get("config")
-        if result.get("frozen") and config and saved_query == build_search_query(config):
-            saved_query = build_search_query({**config, "assay": assay_label(config["assay"])})
-        if (saved_query, result.get("limit"), result.get("library_sources"),
-                result.get("library_strategies")) == search_parameters:
+        if matches_search(result, *search_parameters):
             render_discovery_results(result)
             with st.expander("Run record and reviewer"):
                 st.text_input("Reviewer ID (optional)", key="reviewer")

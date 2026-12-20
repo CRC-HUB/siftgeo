@@ -256,13 +256,17 @@ def test_frozen_workflow_review_replay_and_import(tmp_path):
         "GSM900000019": "Tumor",
     }
 
+    from tests import mock_interventions
+
     def annotate(study, samples):
+        interventions = mock_interventions(*(s["gsm"] for s in samples))
         if study["gse"] == included[0]:
-            return {"condition_status": "review", "conditions": ""}, {}
+            return {"interventions_by_gsm": interventions, "condition_status": "review", "conditions": ""}, {}
         mapping = {sample["gsm"]: annotations[sample["gsm"]] for sample in samples}
         return {
             "condition_status": "resolved",
             "conditions": json.dumps(list(mapping.values())),
+            "interventions_by_gsm": interventions,
             "n_of_conditions": len(mapping),
         }, mapping
 

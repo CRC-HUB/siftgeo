@@ -3,7 +3,9 @@
 import json
 from collections import defaultdict
 
-SCHEMA_VERSION = 2
+from . import interventions
+
+SCHEMA_VERSION = 3
 LEGACY_STUDY_FIELDS = (
     "gse",
     "title",
@@ -59,6 +61,9 @@ EXTENDED_FIELDS = (
     "condition_review_reason",
 )
 STUDY_FIELDS = LEGACY_STUDY_FIELDS + EXTENDED_FIELDS
+# Keep v2 field order for replay and for queries against existing Atlas installations.
+IMPORT_STUDY_FIELDS = STUDY_FIELDS + interventions.STUDY_FIELDS
+IMPORT_SAMPLE_FIELDS = SAMPLE_FIELDS + interventions.SAMPLE_FIELDS
 CLI_FIELDS = set(STUDY_FIELDS) - {"comparisons"}
 ATLAS_FIELDS = CLI_FIELDS - {
     "count_status",
@@ -80,7 +85,29 @@ def validate_frames(studies, samples):
             schema.validate(pd.DataFrame(records))
         except pa.errors.SchemaError as error:
             raise ValueError(f"Invalid or duplicate {field} accession.") from error
-    return memberships(studies, samples)
+    links = memberships(studies, samples)
+    for study in studies:
+        status = study.get("treatment_status")
+        if status and status not in interventions.STATUSES:
+            raise ValueError(f"{study['gse']} has an invalid treatment status.")
+    for sample in samples:
+        ids = json.loads(sample["gse_ids"])
+        for field in interventions.SAMPLE_FIELDS:
+            value = sample.get(field)
+            if not value:
+                continue
+            values = {ids[0]: value} if len(ids) == 1 else json.loads(value)
+            if (
+                not isinstance(values, dict)
+                or not values.keys() <= set(ids)
+                or any(
+                    not isinstance(v, str)
+                    or (field == "treatment_status" and v not in interventions.STATUSES)
+                    for v in values.values()
+                )
+            ):
+                raise ValueError(f"{sample['gsm']} has invalid study-specific {field}.")
+    return links
 
 
 def memberships(studies, samples, *, subset=False):

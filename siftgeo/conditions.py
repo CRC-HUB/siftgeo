@@ -182,7 +182,7 @@ def _reported_labels(records, axes, assignments):
     return None
 
 
-def reported_conditions(axes, assignments, samples):
+def reported_conditions(axes, assignments, samples, *, model_only=False):
     """Separate recognizable author labels from interpretation of the underlying procedures."""
     records = {s["gsm"]: characteristics(s) for s in samples}
     reasons = []
@@ -192,7 +192,7 @@ def reported_conditions(axes, assignments, samples):
         for group in axis["groups"]:
             label = canonical(group["label"])
             # A familiar name alone cannot rescue an unsupported or contradictory mapping.
-            explicit = _explicit(label, [records[g] for g in group["gsms"]])
+            explicit = not model_only and _explicit(label, [records[g] for g in group["gsms"]])
             meaning = group["interpretation"]
             if not explicit and (not meaning["interpretable"] or OPAQUE.fullmatch(label)):
                 reason = meaning["reason"].strip() or "The group code needs a documented meaning."
@@ -200,11 +200,11 @@ def reported_conditions(axes, assignments, samples):
     if reasons:
         return None, "Unclear condition labels: " + "; ".join(reasons)
 
-    if genotypes := _genotype_conditions(records, axes, assignments, samples):
+    if not model_only and (genotypes := _genotype_conditions(records, axes, assignments, samples)):
         return genotypes, ""
     # Match a complete structured representation to the validated GSM partition. Never
     # derive assignments from row order, sample numbers, or the model's preferred wording.
-    if reported := _reported_labels(records, axes, assignments):
+    if not model_only and (reported := _reported_labels(records, axes, assignments)):
         return reported, ""
     stable = {}
     for name, row in assignments.items():

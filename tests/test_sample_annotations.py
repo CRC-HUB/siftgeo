@@ -69,7 +69,7 @@ def test_all_catalog_fields_are_local_and_grouping_is_unchanged():
         "treatment_type": "drug_treatment",
         "study_category": "Cell Biology; Treatments",
         "biological_replicates": "T",
-        "technical_replicates": "F",
+        "technical_replicates": "",
     }
     evidence = classifier.decisions["GSE90"]["annotations"]
     assert set(evidence) == set(annotations.FIELDS) and "screening" in evidence["seq_type"]
@@ -86,13 +86,13 @@ def test_genetic_perturbation_and_mock_do_not_establish_treatment(exposure):
 @pytest.mark.parametrize(
     "label,expected",
     [
-        ("biol rep", ("T", "F")),
-        ("technical replicate", ("F", "T")),
-        ("rep", ("F", "F")),
-        ("batch", ("F", "F")),
-        ("clone", ("F", "F")),
-        ("lane", ("F", "F")),
-        ("patient id:", ("T", "F")),
+        ("biol rep", ("T", "")),
+        ("technical replicate", ("", "T")),
+        ("rep", ("", "")),
+        ("batch", ("", "")),
+        ("clone", ("", "")),
+        ("lane", ("", "")),
+        ("patient id:", ("T", "")),
     ],
 )
 def test_replicate_type_requires_explicit_evidence_in_the_same_group(label, expected):
@@ -104,9 +104,49 @@ def test_replicate_type_requires_explicit_evidence_in_the_same_group(label, expe
         )
         for i in (1, 2)
     ]
-    for mapping, flags in [({"GSM1": "a", "GSM2": "a"}, expected), ({"GSM1": "a", "GSM2": "b"}, ("F", "F"))]:
+    for mapping, flags in [({"GSM1": "a", "GSM2": "a"}, expected), ({"GSM1": "a", "GSM2": "b"}, ("", ""))]:
         assessed = annotations.assess(study(), rows, mapping)
         assert (assessed.values["biological_replicates"], assessed.values["technical_replicates"]) == flags
+
+
+def test_possible_pairs_need_consistent_tissues_and_complete_matching_labels():
+    from siftgeo import replicates
+
+    rows = [
+        sample(i, "tissue: " + ("Normal" if title.endswith("A") else "Tumor"), title=title)
+        for i, title in enumerate(("S2A", "S3A", "S2B", "S3B"), 1)
+    ]
+    pairs = replicates.possible_pairs(rows)
+    assert pairs == {"S2": {"normal": "S2A", "tumor": "S2B"}, "S3": {"normal": "S3A", "tumor": "S3B"}}
+    assert replicates.possible_pairs(rows[::-1]) == pairs
+    labels = {"GSM1": "Normal", "GSM2": "Normal", "GSM3": "Tumor", "GSM4": "Tumor"}
+    values = annotations.assess(study(), rows, labels).values
+    assert values["biological_replicates"] == values["technical_replicates"] == ""
+    assert not replicates.possible_pairs(rows[:-1])
+    assert not replicates.possible_pairs([*rows, rows[0]])
+    assert not replicates.possible_pairs([*rows[:3], dict(rows[3], characteristics="tissue: Normal")])
+    assert not replicates.possible_pairs([dict(r, title="Rep1") for r in rows])
+    assert not replicates.possible_pairs(rows[::2])
+    assert not replicates.possible_pairs([dict(r, characteristics="cell line: HCT116") for r in rows])
+    assert (
+        len(replicates.possible_pairs([dict(r, title=t) for r, t in zip(rows, ["N1", "N2", "T1", "T2"])]))
+        == 2
+    )
+
+
+def test_legacy_flags_and_silent_metadata_never_imply_absence():
+    from siftgeo import replicates
+
+    assert replicates.display("F", None) == "Unknown"
+    assert replicates.display("", replicates.VERSION) == "Unknown"
+    assert replicates.display("T", None) == "Yes"
+    assert replicates.display("F", replicates.VERSION) == "No"
+    info = annotations.assess(
+        study(geo_overall_design="No technical replicates were reported."),
+        [sample(1, "tissue: Tumor")],
+        {"GSM1": "Tumor"},
+    )
+    assert info.values["technical_replicates"] == ""
 
 
 def test_design_negation_and_conflicting_replication_do_not_create_a_positive_flag():

@@ -47,6 +47,7 @@ def _snapshot(path):
         "catalog_sha256": runs.fingerprint(draft["existing_samples"]),
         "policy": draft.get("condition_policy"),
         "grouping_version": draft.get("grouping_version", "full"),
+        "intervention_version": draft.get("intervention_version"),
         "vocabulary_sha256": draft.get("vocabulary_sha256"),
         "status": status,
         "studies": len(studies),

@@ -190,6 +190,46 @@ def test_separate_network_and_model_limits():
     assert peak == execution.MODEL_LIMIT
 
 
+def test_warmup_is_local_and_reuses_only_the_session_client(monkeypatch):
+    import openai
+
+    ready = Event()
+    sdk = Mock()
+
+    def construct(**kwargs):
+        ready.set()
+        return sdk
+
+    factory = Mock(side_effect=construct)
+    monkeypatch.setattr(openai, "OpenAI", factory)
+    monkeypatch.setattr(
+        ui.relevance.OpenAICRCRelevanceClassifier, "credentials", lambda: ("offline", "model")
+    )
+    with execution.session_storage({}):
+        ui.warm_screening_client({"assay": "other"})
+        factory.assert_not_called()
+        ui.warm_screening_client({"assay": "Expression profiling by high throughput sequencing"})
+        assert ready.wait(5)
+        first = ui.relevance.OpenAICRCRelevanceClassifier.from_env()
+        second = ui.relevance.OpenAICRCRelevanceClassifier.from_env()
+        first.client._initialize()
+        assert first.client is second.client
+        assert first.provenance is not second.provenance
+        assert OpenAIClient.for_session("rotated") is not first.client
+        factory.assert_called_once()
+        sdk.responses.create.assert_not_called()
+        sdk.with_options.assert_not_called()
+    with execution.session_storage({}):
+        assert OpenAIClient.for_session("offline") is not first.client
+
+
+def test_optional_client_setup_does_not_require_readable_credentials(monkeypatch):
+    monkeypatch.setattr(ui.relevance.OpenAICRCRelevanceClassifier, "credentials", Mock(side_effect=OSError))
+    with patch.object(OpenAIClient, "warm_up") as warm_up:
+        ui.warm_screening_client({"assay": "Expression profiling by high throughput sequencing"})
+        warm_up.assert_not_called()
+
+
 def test_openai_retry_measurements_are_per_request_and_per_study():
     import httpx
     from siftgeo import clients
@@ -697,6 +737,33 @@ def test_overlap_tracks_each_screening_batch_and_manual_changes_without_fetching
         assert restored["read_overlap"]["candidate_verified"] == 2
 
 
+def test_deferred_overlap_tracks_only_inclusions_and_invalidates_on_change():
+    state = {"rows": {"GSE1": {"decision": "include"}, "GSE2": {"decision": "exclude"}}}
+    with (
+        patch.object(geo, "search_accessions", return_value=iter(["GSE1", "GSE2"])),
+        patch.object(ui, "discovery_geo_records", side_effect=records),
+        patch.object(sra, "lookup_runinfo", side_effect=runinfo) as lookup,
+        patch.object(catalog, "read_overlap_catalog", return_value={}),
+    ):
+        search = ui.discover_candidates("q", limit=2, defer_overlap=True)
+        assert not workflow.plan_overlap(search, state)
+        assert runs.overlap_pending(search)
+        assert search["overlap_candidates"] == ["GSE1"]
+        lookup.assert_not_called()
+        finish(search, state)
+        assert not runs.overlap_pending(search)
+        assert [set(c.args[0]) for c in lookup.call_args_list] == [{"SRX1"}]
+        state["rows"]["GSE2"]["decision"] = "include"
+        assert not workflow.plan_overlap(search, state)
+        assert runs.overlap_pending(search) and "read_overlap" not in search
+        finish(search, state)
+        assert [set(c.args[0]) for c in lookup.call_args_list] == [{"SRX1"}, {"SRX2"}]
+        state["rows"]["GSE1"]["decision"] = state["rows"]["GSE2"]["decision"] = "exclude"
+        assert not workflow.plan_overlap(search, state)
+        assert search["overlap_status"] == "not_required"
+        assert not runs.overlap_pending(search)
+
+
 def test_cache_identity_includes_model_and_retained_input_but_ignores_sra():
     class Reviewer:
         model = "v1"
@@ -800,6 +867,7 @@ def test_screen_wait_includes_overlap_and_chart_and_freezes_on_rerun(background,
     monkeypatch.setattr(ui.st, "download_button", downloads)
     monkeypatch.setattr(runs, "download_bytes", archive)
     test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=15).run()
+    test.checkbox(key="search_defer_overlap").uncheck()
     test.button(key="run_search").click().run()
     test.checkbox(key=ui.CHECK_COUNTS_KEY).uncheck().run()
     test.checkbox(key="search_background").set_value(background).run()
@@ -817,6 +885,9 @@ def test_screen_wait_includes_overlap_and_chart_and_freezes_on_rerun(background,
     assert timing["elapsed"] == pytest.approx(40.9)
     assert timing["outcomes_elapsed"] == pytest.approx(41.5)
     assert timing["stages"]["model_calls"] == 1
+    assert not any("API (s)" in df.value.columns for df in test.dataframe)
+    test.session_state["screen_time_details"] = True
+    test.run()
     assert any("Waiting for a slot 0.75 s" in c.value and "512 input tokens" in c.value for c in test.caption)
     usage = next(df.value for df in test.dataframe if "API (s)" in df.value.columns)
     assert usage.loc["GSE1", "API (s)"] == 32.15
@@ -847,8 +918,15 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
     classifier = Mock(model="fixture", provenance=[])
     classifier.classify_relevance.return_value = {"decision": "include", "reason": "CRC"}
     annotation = Mock(provenance=[])
+    from tests import mock_interventions
+
     annotation.classify_with_samples.return_value = (
-        {"condition_status": "resolved", "n_of_conditions": 1, "conditions": '["Tumor"]'},
+        {
+            "interventions_by_gsm": mock_interventions("GSM1"),
+            "condition_status": "resolved",
+            "n_of_conditions": 1,
+            "conditions": '["Tumor"]',
+        },
         {"GSM1": "Tumor"},
     )
     data = ({"gse": "GSE1", "sample_count": 1, "contain_cell_lines": False}, [{"gsm": "GSM1"}])
@@ -866,7 +944,7 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
         patch.object(catalog, "read_overlap_catalog", return_value={}),
     ):
         test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=15).run()
-        test.checkbox(key="search_defer_overlap").check()
+        assert test.checkbox(key="search_defer_overlap").value
         test.button(key="run_search").click().run()
         test.checkbox(key=ui.CHECK_COUNTS_KEY).set_value(check_counts).run()
         test.checkbox(key="search_background").check().run()
@@ -887,6 +965,10 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
             assert state["rows"]["GSE1"]["decision"] == "include"
             if key == "prepare_catalog_preview":
                 assert status == "partial"
+                assert search["overlap_scope"] == "eligible"
+                assert search["overlap_candidates"] == ["GSE1"]
+                assert search["overlap_status"] == "pending"
+                assert "read_overlap" not in search
                 assert len(state["review_attempts"]) == 1
                 assert state["review_attempts"][0]["status"] == "Complete"
                 assert len(state["catalog_preview"]["studies"]) == 1

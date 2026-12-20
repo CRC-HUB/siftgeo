@@ -4,7 +4,6 @@ import csv
 import io
 
 from siftgeo import review_timing, runs
-from app.review import seconds
 
 
 def sample_attempt():
@@ -65,11 +64,14 @@ def test_previous_checkpoint_without_timestamp_migrates_once_and_missing_data_st
     assert review_timing.history_for({}) == []
 
 
-def test_stage_display_keeps_subsecond_times_and_missing_measurements_distinct():
-    assert seconds(None) == "—"
-    assert seconds(0.004) == "<0.01 s"
-    assert seconds(0.844) == "0.84 s"
-    assert seconds(63.6) == "1 min 04 s"
+def test_attempt_source_and_completion_are_distinct_in_private_history():
+    fresh = {"requests": 1, "cached": False}
+    cached = {"requests": 0, "cached": True}
+    studies = ["GSE1", "GSE2"]
+    first = review_timing.summary({"studies": [fresh]}, studies, {}, "example", "Failed")
+    second = review_timing.summary({"studies": [fresh, cached]}, studies, {}, "example", "Complete")
+    assert (first["source"], first["status"]) == ("Partial", "Failed")
+    assert (second["source"], second["status"]) == ("Mixed", "Complete")
 
 
 def test_private_log_keeps_multiple_preparations_and_a_single_header(tmp_path, monkeypatch):

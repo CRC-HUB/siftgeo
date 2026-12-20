@@ -102,7 +102,7 @@ def _materials(result, samples, geo):
 
 
 GENETIC = re.compile(
-    r"\b(?:crispr|cas9|sirna|shrna|knockdown|knockout|gene editing|genomic editing|"
+    r"\b(?:crispr|cas9|sirna|shrna|knock[- ]?down|knock[- ]?out|ko|kd|oe|over[- ]?expression|gene editing|genomic editing|"
     r"transfected with (?:si|sh)[-]?[a-z0-9-]+)\b",
     re.I,
 )
@@ -243,8 +243,14 @@ def _replication(result, samples, groups, design):
             )
         ):
             result.defer([name], "Study design needs interpretation of replicate evidence")
+        elif negated and re.search(
+            rf"\b(?:no|without|zero|0)\s+{marker}(?!\s+(?:(?:were|are)\s+)?(?:reported|described|specified|mentioned))",
+            design,
+            re.I,
+        ):
+            result.record(name, "F", "The study design explicitly excludes this replicate type")
         else:
-            result.record(name, "F", "Replication of this type is not established by the supplied metadata")
+            result.record(name, "", "Replication of this type is not established by the supplied metadata")
 
 
 def _categories(result, study, samples, design):

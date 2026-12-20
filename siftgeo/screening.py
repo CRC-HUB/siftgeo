@@ -6,7 +6,7 @@ from http.client import HTTPException
 from threading import Event
 from time import perf_counter
 
-from . import conditions, grouping, review_timing, runs, workflow
+from . import conditions, interventions, replicates, review_timing, runs, workflow
 from .progress import Journal
 from .execution import MODEL_LIMIT, track_model_calls
 from .policy import CountEvidence, classify_candidate
@@ -346,12 +346,8 @@ def prepare_catalog_preview(
     timings = {"started": runs.utc()}
     calls = getattr(classifier, "provenance", None)
     offset = len(calls) if isinstance(calls, list) else 0
-    if not isinstance(classifier, grouping.SampleFirst):
-        supplied = classifier
-        classifier = grouping.SampleFirst(
-            lambda: supplied if supplied is not None else geo.make_condition_classifier("llm"), geo=geo
-        )
-    classifier.decisions.clear()
+    if classifier is None:
+        classifier = geo.make_condition_classifier("review")
     status = "Failed"
     elapsed, errors = {}, {}
     try:
@@ -374,9 +370,9 @@ def prepare_catalog_preview(
         return preview
     finally:
         timings["elapsed"] = perf_counter() - started
-        calls = classifier.provenance
+        calls = getattr(classifier, "provenance", None)
         timings["studies"] = review_timing.study_times(
-            included, calls[offset:] if isinstance(calls, list) else [], elapsed, errors, classifier.decisions
+            included, calls[offset:] if isinstance(calls, list) else [], elapsed, errors
         )
         if history is not None:
             item = review_timing.summary(
@@ -430,18 +426,24 @@ def _build_catalog_preview(
             }
             for gsm, record in records_by_study[gse].items()
         ]
-        study["contain_cell_lines"] = study["contain_cell_lines"] or any(
-            map(geo.sample_has_cell_line, sample_metadata)
-        )
         # A failed annotation must never produce an empty or guessed sample assignment.
         # Keep catalog, merge and cancellation errors outside this per-study boundary.
         try:
             annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
+            assignments = annotation.get("interventions_by_gsm")
+            if not isinstance(assignments, dict) or assignments.keys() != records_by_study[gse].keys():
+                raise ValueError("The model did not assign interventions to the complete sample roster.")
         except (ValueError, OSError) as exc:
             error = str(exc).removeprefix(f"{gse}: ") or type(exc).__name__
             return None, error, perf_counter() - start
         study.update(annotation)
         row = {field: study.get(field, "") for field in study_fields}
+        # A model uncertainty is encoded as "". A missing assessment has no such evidence.
+        row["contain_treatment"] = annotation.get("contain_treatment")
+        sample_types = annotation.get("sample_types")
+        row["contain_cell_lines"] = "cell_line" in sample_types.split("; ") if sample_types else ""
+        row["interventions_by_gsm"] = assignments
+        row["possible_pairs"] = replicates.possible_pairs(sample_metadata)
         return {**row, "conditions_by_gsm": by_gsm}, None, perf_counter() - start
 
     by_gse = {}
@@ -467,13 +469,18 @@ def _build_catalog_preview(
                 "annotation": previous["annotations"][gse],
                 "source": previous.get("fingerprints", {}).get(gse),
             }
+    pairs = {g: row.pop("possible_pairs") for g, row in by_gse.items()}
     preview = {
+        "replicate_version": replicates.VERSION,
+        "possible_pairs": {g: pairs[g] for g in included if pairs.get(g)},
+        "replicate_sources": {g: replicates.SOURCES[g] for g in by_gse if g in replicates.SOURCES},
         "fingerprints": fingerprints,
         "archived_reviews": archive,
         "accessions": included,
         "annotations": by_gse,
-        "grouping_version": grouping.VERSION if classifier.enabled else "full",
-        "grouping": {g: classifier.decisions[g] for g in included if g in classifier.decisions},
+        "intervention_version": interventions.MODEL_VERSION,
+        "grouping_version": "full",
+        "grouping": {g: {"source": "full"} for g in by_gse},
         "condition_policy": conditions.POLICY["version"],
         "vocabulary_sha256": runs.fingerprint(conditions.POLICY),
         "annotation_errors": {gse: errors[gse] for gse in included if gse in errors},

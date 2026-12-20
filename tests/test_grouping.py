@@ -31,7 +31,7 @@ def test_grouping_is_blind_to_study_prose_and_independent_of_sample_order():
     assert json.loads(result[0]["conditions"]) == ["Untreated", "Drug"]
     assert result[0]["n_of_conditions"] == 2 and not result[0]["same_condition"]
     assert result[1] == {"GSM1": "Untreated", "GSM2": "Drug", "GSM3": "Drug"}
-    assert "study_category" not in result[0] and result[0]["biological_replicates"] == "F"
+    assert "study_category" not in result[0] and result[0]["biological_replicates"] == ""
     assert not classifier.provenance
     fallback.assert_not_called()
 

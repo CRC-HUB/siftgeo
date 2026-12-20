@@ -14,12 +14,13 @@ DISCOVER = """
 <section class="walkthrough-scene" aria-labelledby="discover-title">
   <div class="walkthrough-copy">
     <h2 id="discover-title">Find a study to review.</h2>
-    <p>Search GEO by term, organism, and experiment type. SiftGeo checks the matches against CRC Atlas
-      and returns the studies missing from the catalog.</p>
+    <p>Search GEO by keyword or add a study directly with its GSE ID or NCBI GEO link.
+      SiftGeo checks the organism, experiment type and selected library filters, then shows
+      studies missing from CRC Atlas.</p>
     <p>Watch the live tracker as SiftGeo finds studies, checks selected sample libraries and retrieves
       metadata. In Execution options, choose Run in background to monitor or cancel long searches.</p>
-    <p>For RNA-seq screening, SiftGeo checks read overlap for included studies after each batch.
-      Choose Check all candidates now to compare the entire candidate list before screening.</p>
+    <p>Read overlap can wait until you have reviewed the included studies. Check it before final export.
+      You can also compare all candidates before screening or enable automatic checks in Execution options.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example search results</figcaption>
@@ -64,8 +65,13 @@ REVIEW = """
     <h2 id="review-title">See which samples belong together.</h2>
     <p>SiftGeo first checks the sample labels for each eligible study. The study row shows the
       groups and the sample rows show which specimens belong to each group.</p>
-    <p>SiftGeo checks assay, material, treatment, study categories and replication locally.
-      The model helps with ambiguous groups or study details. Unresolved conditions go to manual review.</p>
+    <p>The review tables show genetic changes, cell sorting, reporter assays, cell differentiation,
+      co-culture and environmental exposures. “No intervention” means the comparison has no
+      experimental manipulation. “Unknown” means the evidence is insufficient. Treatment status is recorded separately.
+      Missing treatment information is shown as “Not reported”.</p>
+    <p>The model reads GEO study and sample records to assign groups, interventions, treatments,
+      assay, material, study categories and replication. SiftGeo checks the quoted evidence
+      and sample coverage. Unresolved conditions go to manual review.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example review tables</figcaption>

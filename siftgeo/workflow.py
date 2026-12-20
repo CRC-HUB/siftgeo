@@ -6,9 +6,12 @@ from contextvars import copy_context
 from itertools import islice
 from threading import Event
 import json
+import re
 from http.client import HTTPException
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
 from .execution import process_study
+from . import interventions
 from .policy import library_match, library_value
 
 
@@ -16,6 +19,23 @@ def read_geo_records(geo, gse, pace):
     """Retain only the agreed Series and Sample fields for both clients."""
     series, records = geo.fetch_series_and_samples(gse, pace)
     return geo.retain_series_metadata(series), records
+
+
+def study_accession(value):
+    """Accept a single accession or extract it from an NCBI Series link. Never fetch user URLs."""
+    value = value.strip()
+    if value.lower().startswith(("https://", "http://")):
+        link = urlsplit(value)
+        if (
+            link.netloc.lower() in ("www.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov")
+            and link.path == "/geo/query/acc.cgi"
+        ):
+            ids = parse_qs(link.query, keep_blank_values=True).get("acc", [])
+            if len(ids) == 1:
+                value = ids[0]
+    if not re.fullmatch(r"GSE[1-9][0-9]{0,11}", value, re.ASCII | re.I):
+        raise ValueError("Enter one GEO Series ID such as GSE138202 or its NCBI GEO link.")
+    return value.upper()
 
 
 def discover(
@@ -37,6 +57,8 @@ def discover(
     on_candidates=None,
     run_options=None,
     reuse=None,
+    manual_accessions=(),
+    manual_only=False,
 ):
     """Collect unique, unsaved GEO studies that satisfy the active sample filters."""
     started = datetime.now(timezone.utc).isoformat()
@@ -81,6 +103,9 @@ def discover(
         "pending_stage": "selection",
         "defer_overlap": defer_overlap,
     }
+    if manual_accessions:
+        result["manual_accessions"] = list(dict.fromkeys(study_accession(g) for g in manual_accessions))
+        result["manual_only"] = manual_only
     if run_options is not None:
         runs.begin(result, **run_options)
     journal = Journal(result, {})
@@ -96,6 +121,8 @@ def discover(
         previous = {**reuse.get("rejected_metadata", {}), **reuse.get("metadata", {})}
 
     def unsaved_accessions():
+        if manual_only:
+            return
         for accession in geo.search_accessions(query):
             if cancel.is_set():
                 break
@@ -184,8 +211,38 @@ def discover(
                 if cancel.is_set():
                     break
 
+    keyword_total = geo.SEARCH_TOTAL.get()
+    for gse in result.get("manual_accessions", ()):
+        if cancel.is_set():
+            break
+        if gse in seen:
+            continue
+        seen.add(gse)
+        retained = None
+        if gse in saved:
+            excluded.append(gse)
+            status = "saved"
+        else:
+            # Match the exact Series under the selected organism and assay, independent of keywords.
+            config = result["run"]["config"]
+            exact = geo.build_search_query({**config, "search_terms": [gse]})
+            if gse not in geo.search_accessions(exact):
+                status = "not_found"
+            else:
+                status, retained = check(gse)
+                checked += 1
+                if status == "matched":
+                    status = "candidate"
+                    candidates.append(gse)
+                    metadata[gse] = retained
+                else:
+                    skipped[status] += 1
+                    rejected[gse] = retained
+        visited[gse] = status
+        journal.append("visit", len(seen), gse, status, retained)
+
     selection = dict(
-        total=geo.SEARCH_TOTAL.get(),
+        total=keyword_total,
         visited=list(visited.items()),
         stop_reason="cancelled" if cancel.is_set() else "limit" if len(candidates) == limit else "exhausted",
         pending_stage="selection" if cancel.is_set() else "metadata",
@@ -207,11 +264,59 @@ def discover(
     return result
 
 
+def append_study(current, addition, geo):
+    """Extend discovery without mutating the original run or any screening decisions."""
+    (gse,) = addition["candidates"]
+    if gse in current["candidates"]:
+        raise ValueError(f"{gse} is already in this run.")
+    if current.get("pending_stage") or current.get("frozen"):
+        raise ValueError("Add studies to a completed, live discovery run.")
+    manual = [*current.get("manual_accessions", []), gse]
+    visited = [(g, status) for g, status in current["visited"] if g != gse]
+    updated = {
+        **current,
+        "manual_accessions": manual,
+        "candidates": [*current["candidates"], gse],
+        "visited": [*visited, (gse, "candidate")],
+        "metadata": {**current["metadata"], gse: addition["metadata"][gse]},
+        "rejected_metadata": {k: v for k, v in current.get("rejected_metadata", {}).items() if k != gse},
+        "library_skipped": Counter(status for _, status in visited if status in ("mismatch", "unverified")),
+    }
+    if current.get("manual_only"):
+        run = dict(current["run"])
+        for key in ("original", "config"):
+            run[key] = {**run[key], "search_terms": manual, "limit": len(manual)}
+        updated.update(run=run, limit=len(manual), query=geo.build_search_query(run["config"]))
+    if not current["candidates"]:
+        # An empty keyword search never initialized overlap tracking.
+        for key in ("overlap_status", "overlap_scope", "sra_lookup", "read_overlap", "atlas_index_sha256"):
+            if key in addition:
+                updated[key] = addition[key]
+    elif current.get("overlap_scope") != "eligible" and "read_overlap" in current:
+        # An existing all-candidate comparison no longer covers the entire list.
+        updated.pop("read_overlap", None)
+        updated.pop("atlas_index_sha256", None)
+        updated["overlap_status"] = "pending"
+    elif current.get("overlap_status") == "not_required":
+        updated["overlap_status"] = "awaiting_screening"
+    return updated
+
+
 def plan_overlap(search, state):
-    """Invalidate an old comparison whenever the effective inclusion set changes."""
-    if not search or search.get("overlap_scope") != "eligible":
+    """Keep the comparison roster current and return whether to start the lookup now."""
+    if not search:
         return False
     rows = state.get("rows", {})
+    if (
+        rows
+        and search.get("defer_overlap")
+        and "overlap_scope" not in search
+        and search.get("overlap_status") == "pending"
+        and "read_overlap" not in search
+    ):
+        search["overlap_scope"] = "eligible"
+    if search.get("overlap_scope") != "eligible":
+        return False
     included = [
         g
         for g in search["candidates"]
@@ -226,7 +331,7 @@ def plan_overlap(search, state):
         search["overlap_status"] = (
             "awaiting_screening" if len(rows) < len(search["candidates"]) else "not_required"
         )
-    return search["overlap_status"] == "pending"
+    return search["overlap_status"] == "pending" and not search.get("defer_overlap")
 
 
 def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=None, on_progress=None):
@@ -250,6 +355,8 @@ def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=N
             on_progress=on_progress,
             excluded_ids=search["saved"],
             reuse=search,
+            manual_accessions=search.get("manual_accessions", ()),
+            manual_only=search.get("manual_only", False),
             defer_overlap=search.get("defer_overlap", False),
             run_options=dict(
                 config=old["config"], original=old["original"], widgets=old["widgets"], parent=old["run_id"]
@@ -266,7 +373,9 @@ def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=N
             journal=Journal(search, state),
         )
     else:
-        if search.get("overlap_status") == "awaiting_screening":
+        if search.get("overlap_status") == "awaiting_screening" or (
+            search.get("defer_overlap") and "overlap_scope" not in search
+        ):
             # Explicit discovery-time comparison retains the original all-candidate workflow.
             search["overlap_scope"] = "all"
             search.pop("overlap_candidates", None)
@@ -388,7 +497,27 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
         for row in merged_samples
         if row["gsm"] in accepted_samples
     ]
-    study_rows = [{k: v for k, v in row.items() if k != "conditions_by_gsm"} for row in accepted]
+    study_rows = [
+        {k: v for k, v in row.items() if k not in ("conditions_by_gsm", "interventions_by_gsm")}
+        for row in accepted
+    ]
+    # Keep old checkpoints byte-for-byte reproducible until the user prepares a new draft.
+    if "intervention_version" in preview:
+        if preview["intervention_version"] not in (
+            *interventions.PREVIOUS_VERSIONS,
+            interventions.VERSION,
+            *interventions.MODEL_VERSIONS,
+        ):
+            raise ValueError("This draft uses an unsupported intervention policy.")
+        interventions.enrich(
+            study_rows,
+            samples,
+            accepted,
+            accepted_records,
+            preview["existing_samples"],
+            geo,
+            version=preview["intervention_version"],
+        )
     return {
         "studies": study_rows,
         "samples": samples,

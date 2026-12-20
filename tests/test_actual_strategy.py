@@ -149,6 +149,42 @@ class ActualStrategyValidationTests(unittest.TestCase):
         result['strategy_check'] = {'status': 'mismatch', 'gsm': ''}
         self.assertEqual(relevance.apply_strategy_check(relevance.validate_result(result, payload))['decision'], 'exclude')
 
+    def test_compact_method_inference_preserves_full_checks_and_reuses_validated_result(self):
+        compact = copy.deepcopy(self.result)
+        del compact['strategy_check'], compact['actual_strategy_check']['status']
+        transport = Mock(return_value=self.model_response(compact))
+        with TemporaryDirectory() as folder:
+            classifier = relevance.OpenAICRCRelevanceClassifier('', 'gpt-6-luna', folder, transport=transport)
+            for _ in range(2):
+                result = classifier.classify_relevance(self.study, self.samples, library_strategies=['RNA-Seq'])
+                self.assertEqual(result, self.result)
+            transport.assert_called_once()
+            request = transport.call_args.args[0]
+            self.assertEqual(request['reasoning'], {'effort': 'low'})
+            properties = request['text']['format']['schema']['properties']
+            self.assertNotIn('strategy_check', properties)
+            self.assertNotIn('status', properties['actual_strategy_check']['properties'])
+            self.assertIn('evidence', properties['actual_strategy_check']['required'])
+            self.assertEqual(relevance.screening_options('another-model'), {})
+
+    def test_compact_method_requires_real_evidence_and_checks_all_samples(self):
+        compact = copy.deepcopy(self.result)
+        del compact['strategy_check'], compact['actual_strategy_check']['status']
+        schema = relevance.response_schema(relevance.STRATEGY_RESULT_SCHEMA)
+        for invalid in (None, [], {}, {'actual_strategy_check': None}):
+            with self.assertRaisesRegex(relevance.LLMClassificationError, 'schema'):
+                relevance.expand_strategy_result(invalid, self.payload, schema)
+        for value, status in [('ChIP-Seq', 'mismatch'), ('', 'uncertain')]:
+            payload = copy.deepcopy(self.payload)
+            payload['samples'][-1]['library_strategy'] = value
+            full = relevance.expand_strategy_result(copy.deepcopy(compact), payload, schema)
+            self.assertEqual(full['strategy_check'], {'status': status, 'gsm': ''})
+            self.assertEqual(relevance.apply_strategy_check(relevance.validate_result(full, payload))['decision'],
+                             'exclude' if status == 'mismatch' else 'uncertain')
+        compact['actual_strategy_check']['evidence'][0]['quote'] = 'Fabricated'
+        with self.assertRaisesRegex(relevance.LLMClassificationError, 'independent GEO'):
+            relevance.validate_result(relevance.expand_strategy_result(compact, self.payload, schema), self.payload)
+
     def test_one_request_includes_method_fields_and_cached_result(self):
         response = {'status': 'completed', 'output': [{'type': 'message', 'content': [
             {'type': 'output_text', 'text': json.dumps(self.result)}]}]}

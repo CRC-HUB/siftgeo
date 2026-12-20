@@ -90,7 +90,7 @@ class Manifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     schema_version: Literal[1] = 1
     policy_version: Literal[1] = 1
-    catalog_version: Literal[2] = catalog.SCHEMA_VERSION
+    catalog_version: Literal[2, 3] = catalog.SCHEMA_VERSION
     run_id: uuid.UUID
     parent_id: uuid.UUID | None
     started: datetime
@@ -283,6 +283,9 @@ def snapshot(discovery, state):
     status, tables = results(search, retained)
     files.update(tables)
     manifest = Manifest(
+        catalog_version=catalog.SCHEMA_VERSION
+        if (retained.get("catalog_preview") or {}).get("intervention_version")
+        else 2,
         run_id=run["run_id"],
         parent_id=run["parent_id"],
         started=run["started"],

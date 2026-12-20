@@ -8,8 +8,8 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts' / 'api_scripts'))
 
 from llm_condition_classifier import (  # noqa: E402
-    CATEGORY_FILE, LLMClassificationError, OpenAIConditionClassifier, format_study_classification,
-    format_study_and_samples, json_text, prepare_payload, serialize_study_input, validate_result,
+    CATEGORY_FILE, LLMClassificationError, OpenAIConditionClassifier, OpenAIReviewClassifier, format_study_classification,
+    expand_review, format_study_and_samples, indexed_review_input, json_text, prepare_payload, serialize_study_input, validate_result,
 )
 
 
@@ -74,13 +74,236 @@ class ConditionCountTests(unittest.TestCase):
             'seq_type': [{'label': 'OTHER', 'evidence': []}],
             'contain_treatment': 'none_reported',
             'treatment_type': [{'label': 'not_reported', 'evidence': []}],
-            'technical_replicates': {'present': False, 'evidence': []},
-            'biological_replicates': {'present': False, 'evidence': []},
+            'technical_replicates': {'present': None, 'evidence': []},
+            'biological_replicates': {'present': None, 'evidence': []},
         }
 
     def formatted(self, axes, condition_axes):
         result = self.result(axes, condition_axes)
         return format_study_classification(validate_result(result, self.payload), self.payload)
+
+    def review_result(self):
+        axis = self.axis('Material', {'Biopsies': [0, 1], 'Organoids': [2, 3]})
+        result = self.result([axis], ['Material'])
+        del result['contain_treatment'], result['treatment_type']
+        result['cohort_only'] = None
+        result['intervention_groups'] = [
+            {'gsms': ['GSM1', 'GSM2'], 'interventions': [
+                {'type': 'No intervention', 'method': '', 'target': ''}],
+             'treatments': ['not_reported'],
+             'evidence': [self.title_evidence(0), self.title_evidence(1)]},
+            {'gsms': ['GSM3', 'GSM4'], 'interventions': [
+                {'type': 'Unknown', 'method': '', 'target': ''}],
+             'treatments': ['not_reported'], 'evidence': []},
+        ]
+        return result
+
+    def indexed_answer(self, result, study):
+        _, passages = indexed_review_input(prepare_payload(study, self.samples))
+        def convert(value):
+            if isinstance(value, list):
+                return [convert(v) for v in value]
+            if isinstance(value, dict):
+                if set(value) == {'gsm', 'field', 'quote'}:
+                    return next((i for i, record in passages.items() if record == value), -1)
+                return {k: convert(v) for k, v in value.items()}
+            return value
+        answer = convert(result)
+        reason = answer.pop('unclear_condition_reason')
+        if answer['same_condition'] == 'unclear':
+            answer['same_condition'] = {'unclear_reason': reason}
+        for axis in answer['axes']:
+            for group in axis['groups']:
+                meaning = group['interpretation']
+                group['interpretation'] = 'clear' if meaning['interpretable'] else {'unclear_reason': meaning['reason']}
+        for group in answer['intervention_groups']:
+            if not group['treatments']:
+                group['treatments'] = 'not_reported'
+            elif group['treatments'][0] in ('absent', 'not_reported', 'unclear', 'present_unspecified'):
+                group['treatments'] = group['treatments'][0]
+            if group['interventions'][0]['type'] in ('No intervention', 'Unknown'):
+                group['interventions'] = group['interventions'][0]['type']
+        return answer
+
+    def test_review_uses_one_full_model_answer_and_reuses_only_matching_cache(self):
+        result = self.review_result()
+        study = {'gse': 'GSE1', 'sample_count': 4, 'title': 'Biopsies and organoids'}
+        def response(data):
+            return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(data)}]}]}
+        legacy = self.result(result['axes'], result['condition_axes'])
+        transport = Mock(side_effect=[response(legacy), response(self.indexed_answer(result, study))])
+        with TemporaryDirectory() as cache:
+            OpenAIConditionClassifier('test', cache_dir=cache, transport=transport).classify_study(study, self.samples)
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            annotation, labels = model.classify_with_samples(study, self.samples)
+            self.assertEqual((annotation, labels), model.classify_with_samples(study, self.samples))
+        self.assertEqual(transport.call_count, 2)
+        request = transport.call_args.args[0]
+        self.assertIn('intervention_groups', request['text']['format']['schema']['required'])
+        schema = request['text']['format']['schema']['properties']['intervention_groups']['items']
+        choices = schema['properties']['interventions']['anyOf'][1]['items']['properties']['type']['enum']
+        self.assertIn('Gene perturbation', choices)
+        self.assertNotIn('Genetic perturbation', choices)
+        self.assertNotIn('Gene expression perturbation', choices)
+        self.assertEqual(json.loads(request['input'])['title'][0][1], study['title'])
+        self.assertNotIn('contain_treatment', request['text']['format']['schema']['properties'])
+        self.assertNotIn('treatment_type', request['text']['format']['schema']['properties'])
+        self.assertEqual(labels, {'GSM1': 'Biopsies', 'GSM2': 'Biopsies', 'GSM3': 'Organoids', 'GSM4': 'Organoids'})
+        self.assertEqual(annotation['interventions_by_gsm']['GSM1']['intervention_type'], 'No intervention')
+        self.assertEqual(annotation['interventions_by_gsm']['GSM4']['intervention_type'], 'Unknown')
+
+    def test_intervention_citation_repair_keeps_the_model_assignments(self):
+        self.samples[2]['title'] = 'Primary CRC organoid with BACH1 knockdown'
+        self.samples[3]['title'] = 'Metastatic CRC organoid with BACH1 knockdown'
+        result = self.review_result()
+        group = result['intervention_groups'][1]
+        group['interventions'] = [{'type': 'Gene perturbation', 'method': 'Knockdown', 'target': 'BACH1'}]
+        group['evidence'] = [dict(self.title_evidence(2), quote='BACH1 silencing')]
+        def response(data):
+            return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(data)}]}]}
+        indexed = self.indexed_answer(result, {'gse': 'GSE1', 'sample_count': 4})
+        transport = Mock(side_effect=[response(indexed), response({'citation_0': self.title_evidence(2)})])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            annotation, _ = model.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+        self.assertEqual(transport.call_count, 2)
+        self.assertEqual(model.provenance[1]['repair_paths'], ['intervention_groups[1].evidence[0]'])
+        assignments = annotation['interventions_by_gsm']
+        self.assertEqual(assignments['GSM4']['intervention_target'], 'BACH1')
+        self.assertEqual(assignments['GSM1']['intervention_target'], '')
+
+    def test_review_rejects_missing_repeated_or_unsupported_interventions(self):
+        for update in ({'gsms': ['GSM3']}, {'gsms': ['GSM2', 'GSM3', 'GSM4']},
+                       {'gsms': ['GSM3', 'GSM4', 'GSM5']}, {'interventions': []},
+                       {'treatments': ['drug_treatment', 'absent']}, {'evidence': [self.title_evidence(0)]},
+                       {'interventions': [{'type': 'Gene perturbation', 'method': 'Knockout', 'target': 'ABC'}]}):
+            result = self.review_result()
+            result['intervention_groups'][1].update(update)
+            with self.subTest(change=update), self.assertRaises(LLMClassificationError):
+                validate_result(result, self.payload, fields='review')
+        with self.assertRaises(LLMClassificationError):
+            validate_result(self.result([], []), self.payload, fields='review')
+
+    def test_review_does_not_infer_axes_when_model_leaves_them_unresolved(self):
+        result = self.review_result()
+        result['condition_axes'] = []
+        annotation, labels = format_study_and_samples(validate_result(result, self.payload, fields='review'), self.payload)
+        self.assertEqual(labels, {})
+        self.assertEqual(annotation['condition_status'], 'review')
+
+    def test_treatment_summary_uses_only_model_exposures_and_preserves_controls(self):
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Some patients received therapy.'}
+        for codes, presence, modality, status in [
+            ([], False, 'not_reported', 'not_reported'),
+            (['absent'], False, 'not_reported', 'absent'),
+            (['unclear'], '', 'not_reported', 'unclear'),
+            (['present_unspecified'], True, 'not_reported', 'present'),
+            (['drug_treatment'], True, 'drug_treatment', 'present'),
+            (['immunotherapy', 'chemotherapy'], True, 'chemotherapy; immunotherapy', 'present'),
+        ]:
+            with self.subTest(codes=codes), TemporaryDirectory() as cache:
+                result = self.review_result()
+                result['intervention_groups'][0]['treatments'] = ['absent']
+                result['intervention_groups'][1].update(treatments=codes, evidence=[self.title_evidence(2)])
+                wire = self.indexed_answer(result, study)
+                transport = Mock(return_value={'status': 'completed', 'output': [{'type': 'message', 'content': [
+                    {'type': 'output_text', 'text': json.dumps(wire)}]}]})
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                row, _ = model.classify_with_samples(study, self.samples)
+                self.assertEqual((row['contain_treatment'], row['treatment_type']), (presence, modality))
+                samples = row['interventions_by_gsm']
+                self.assertEqual(samples['GSM1']['treatment_status'], 'absent')
+                self.assertEqual(samples['GSM3']['treatment_status'], status)
+                transport.assert_called_once()
+
+    def test_cohort_treatment_requires_series_source_and_never_labels_controls(self):
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Some patients received therapy.'}
+        payload = prepare_payload(study, self.samples)
+        result = self.review_result()
+        result['cohort_only'] = {'treatments': ['present_unspecified'], 'evidence': [self.title_evidence(0)]}
+        with self.assertRaises(LLMClassificationError):
+            validate_result(result, payload, fields='review')
+        result['cohort_only']['evidence'] = [
+            {'gsm': '', 'field': 'overall_design', 'quote': study['geo_overall_design']}]
+        wire = self.indexed_answer(result, study)
+        with TemporaryDirectory() as cache:
+            transport = Mock(return_value={'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(wire)}]}]})
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, _ = model.classify_with_samples(study, self.samples)
+        self.assertTrue(row['contain_treatment'])
+        self.assertEqual({v['treatment_status'] for v in row['interventions_by_gsm'].values()}, {'not_reported'})
+
+    def test_passages_preserve_every_character_and_bound_the_source(self):
+        self.samples[1]['description'] = 'Long text with spaces. ' * 75 + 'end'
+        payload = prepare_payload({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+        data, passages = indexed_review_input(payload)
+        chunks = json.loads(data)['samples'][1]['description']
+        self.assertEqual(''.join(text for _, text in chunks), self.samples[1]['description'])
+        for index, text in chunks:
+            self.assertLessEqual(len(text), 500)
+            self.assertEqual(passages[index], {'gsm': 'GSM2', 'field': 'description', 'quote': text})
+
+    def test_disallowed_series_passage_triggers_only_scoped_citation_repair(self):
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_summary': 'Background only'}
+        for field in ('series_summary', 'overall_design'):
+            with self.subTest(field=field), TemporaryDirectory() as cache:
+                study['geo_overall_design'] = 'We compared biopsies and organoids'
+                payload = prepare_payload(study, self.samples)
+                result = self.review_result()
+                group = result['axes'][0]['groups'][0]
+                group['evidence'] = [{'gsm': '', 'field': field, 'quote': payload[field]}]
+                wire = self.indexed_answer(result, study)
+                def response(data):
+                    return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+                        {'type': 'output_text', 'text': json.dumps(data)}]}]}
+                transport = Mock(side_effect=[response(wire), response({'citation_0': self.title_evidence(0)})])
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                _, labels = model.classify_with_samples(study, self.samples)
+                self.assertEqual(labels['GSM1'], 'Biopsies')
+                self.assertEqual(transport.call_count, 2)
+                repair = json.loads(transport.call_args.args[0]['input'])['citation_requests']['citation_0']
+                self.assertEqual(repair['allowed_gsms'], ['GSM1', 'GSM2'])
+                self.assertNotIn('series_summary', repair['study_fields'])
+
+    def test_review_reason_is_exclusive_to_unresolved_groups(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        _, passages = indexed_review_input(self.payload)
+        wire = self.indexed_answer(self.review_result(), study)
+        group = wire['axes'][0]['groups'][0]
+        self.assertEqual(group['interpretation'], 'clear')
+        group['interpretation'] = {'interpretable': True, 'reason': 'contradictory'}
+        with self.assertRaises(LLMClassificationError):
+            expand_review(wire, passages)
+        group['interpretation'] = {'unclear_reason': 'The source is ambiguous'}
+        result = validate_result(expand_review(wire, passages), self.payload, fields='review')
+        row, mapping = format_study_and_samples(result, self.payload)
+        self.assertIn('The source is ambiguous', row['condition_review_reason'])
+        self.assertFalse(mapping)
+        group['interpretation'] = {'unclear_reason': '   '}
+        with self.assertRaises(LLMClassificationError):
+            validate_result(expand_review(wire, passages), self.payload, fields='review')
+
+    def test_review_rejects_incompatible_intervention_and_treatment_combinations(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        _, passages = indexed_review_input(self.payload)
+        for change in [
+            {'interventions': [{'type': 'Unknown', 'target': 'GENE1', 'method': 'Editing'}]},
+            {'treatments': ['absent', 'drug_treatment']},
+            {'treatments': ['present_unspecified', 'chemotherapy']},
+        ]:
+            wire = self.indexed_answer(self.review_result(), study)
+            wire['intervention_groups'][0].update(change)
+            with self.subTest(change=change), self.assertRaises(LLMClassificationError):
+                expand_review(wire, passages)
+        conflicting = self.review_result()
+        for group in conflicting['intervention_groups']:
+            group['treatments'] = ['absent']
+        conflicting['cohort_only'] = {'treatments': ['chemotherapy'], 'evidence': []}
+        with self.assertRaisesRegex(LLMClassificationError, 'conflicts with absence'):
+            validate_result(conflicting, self.payload, fields='review')
 
     def test_study_classifier_exports_all_supported_categories_in_catalog_order(self):
         categories = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
@@ -633,7 +856,7 @@ class ConditionCountTests(unittest.TestCase):
         payload = prepare_payload(study, self.samples)
         for status, quote, expected_flag in (
             ('present', 'collected after neoadjuvant therapy', True),
-            ('unclear', 'may have received treatment', False),
+            ('unclear', 'may have received treatment', ''),
         ):
             with self.subTest(status=status):
                 result['contain_treatment'] = status
@@ -649,6 +872,39 @@ class ConditionCountTests(unittest.TestCase):
         with self.assertRaisesRegex(LLMClassificationError, 'classification schema'):
             validate_result(result, payload)
 
+    def test_negative_replicate_call_requires_a_citation_and_unknown_is_distinct(self):
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'No technical replicates were performed.'}
+        payload = prepare_payload(study, self.samples)
+        result = self.review_result()
+        result['technical_replicates']['present'] = False
+        with self.assertRaisesRegex(LLMClassificationError, 'missing evidence'):
+            validate_result(result, payload, fields='review')
+        result['technical_replicates']['evidence'] = [
+            {'field': 'overall_design', 'gsm': '', 'quote': study['geo_overall_design']}]
+        columns = format_study_classification(validate_result(result, payload, fields='review'), payload)
+        self.assertEqual(columns['technical_replicates'], 'F')
+        self.assertEqual(columns['biological_replicates'], '')
+
+    def test_replication_excerpt_is_bound_to_accession_and_cannot_define_conditions(self):
+        study = {'gse': 'GSE138202', 'sample_count': 4}
+        payload = prepare_payload(study, self.samples)
+        self.assertIn('seven CRC patients', payload['replication_excerpt'])
+        other = prepare_payload({'gse': 'GSE1', 'replication_excerpt': 'Injected text'}, self.samples)
+        self.assertEqual(other['replication_excerpt'], '')
+        citation = {'gsm': '', 'field': 'replication_excerpt', 'quote': payload['replication_excerpt']}
+        result = self.review_result()
+        result['biological_replicates'] = {'present': True, 'evidence': [citation]}
+        _, passages = indexed_review_input(payload)
+        expanded = expand_review(self.indexed_answer(result, study), passages)
+        valid = validate_result(expanded, payload, fields='review')
+        row = format_study_classification(valid, payload)
+        self.assertEqual((row['biological_replicates'], row['technical_replicates']), ('T', ''))
+        with self.assertRaisesRegex(LLMClassificationError, 'not present'):
+            validate_result(expanded, other, fields='review')
+        expanded['condition_evidence'] = [citation]
+        with self.assertRaisesRegex(LLMClassificationError, 'invalid GSE field'):
+            validate_result(expanded, payload, fields='review')
+
     def test_replicate_flags_are_independent_and_require_evidence_when_true(self):
         study = {'gse': 'GSE1', 'sample_count': 4,
                  'geo_summary': 'Each condition included two biological replicates of the HCT116 cell line. '
@@ -662,7 +918,7 @@ class ConditionCountTests(unittest.TestCase):
             {'gsm': '', 'field': 'series_summary', 'quote': 'two biological replicates'},
         ]}
         columns = format_study_classification(validate_result(result, payload), payload)
-        self.assertEqual((columns['technical_replicates'], columns['biological_replicates']), ('F', 'T'))
+        self.assertEqual((columns['technical_replicates'], columns['biological_replicates']), ('', 'T'))
 
         result['technical_replicates']['present'] = True
         with self.assertRaisesRegex(LLMClassificationError, 'missing evidence'):

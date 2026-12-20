@@ -3213,15 +3213,15 @@ def make_condition_classifier(mode):
     if mode == 'sample-first':
         from siftgeo.grouping import SampleFirst
         return SampleFirst(lambda: make_condition_classifier('llm'), geo=sys.modules[__name__])
-    if mode != 'llm':
-        raise ValueError('Select sample-first grouping or full LLM annotation.')
+    if mode not in ('llm', 'review'):
+        raise ValueError('Select review, llm or sample-first annotation.')
     # Lazy import keeps unrelated metadata audits and app helpers independent
     # of API credentials/dependencies.
     try:
-        from llm_condition_classifier import OpenAIConditionClassifier
+        from llm_condition_classifier import OpenAIConditionClassifier, OpenAIReviewClassifier
     except ImportError as exc:
         raise ValueError('Install the GEO script requirements before using the OpenAI classifier.') from exc
-    return OpenAIConditionClassifier.from_env()
+    return (OpenAIReviewClassifier if mode == 'review' else OpenAIConditionClassifier).from_env()
 
 
 def backfill_conditions(source, output, *, sample_csv, classifier, limit=5, only_unresolved=False):
@@ -4223,7 +4223,7 @@ def main():
     search_parser.add_argument('--limit', type=int, help='Target eligible new studies (default: 10) or condition review studies (default: 5)')
     search_parser.add_argument('--mode', choices=('discovery', 'screening'),
                                help='Record candidates only or run the paired catalog pipeline')
-    search_parser.add_argument('--condition-classifier', choices=('sample-first', 'llm'), default='sample-first',
+    search_parser.add_argument('--condition-classifier', choices=('sample-first', 'llm'), default='llm',
                                help='Group and annotate locally with LLM fallback, or request full LLM annotation')
     search_parser.add_argument('--crc-relevance', choices=('rules', 'llm'), default='rules',
                                help='CRC eligibility gate; opt in to the new LLM gate after reviewing the pilot')

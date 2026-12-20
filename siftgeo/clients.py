@@ -6,7 +6,7 @@ from functools import lru_cache
 from http.client import HTTPException
 from io import BytesIO
 import os
-from threading import Lock
+from threading import Lock, Thread
 from time import perf_counter
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -15,7 +15,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 import httpx
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
-from .execution import add_metric, check_cancelled, model_slots, ncbi_pace, network_slots
+from .execution import add_metric, check_cancelled, model_slots, ncbi_pace, network_slots, session_cache
 
 
 def transient(exc):
@@ -122,20 +122,47 @@ def _count_rate_limit(response):
 
 
 class OpenAIClient:
-    """One SDK client per classifier, shared by workers. SDK owns transport retries."""
+    """Pool connections within one Streamlit session. CLI clients remain independent."""
 
     def __init__(self, key):
         self._key = key
         self._client = None
         self._lock = Lock()
+        self._warming = False
 
-    def request(self, body, max_attempts=3):
-        setup = perf_counter()
-        from openai import APIError, APIStatusError, OpenAI
+    @classmethod
+    def for_session(cls, key):
+        memory = session_cache.get()
+        if memory is None or not key:
+            return cls(key)
+        client = memory.get("_openai_client")
+        if not isinstance(client, cls) or client._key != key:
+            client = memory["_openai_client"] = cls(key)
+        return client
+
+    def warm_up(self):
+        """Overlap SDK initialization with discovery. Never send a request here."""
+        if self._client is not None or self._warming:
+            return
+
+        def prepare():
+            try:
+                self._initialize()
+            except Exception:
+                # Discovery works without OpenAI. Retry synchronously on first actual use.
+                pass
+            finally:
+                self._warming = False
+
+        self._warming = True
+        Thread(target=prepare, name="siftgeo-sdk-init", daemon=True).start()
+
+    def _initialize(self):
+        from openai import OpenAI
 
         with self._lock:
             if self._client is None:
-                self._client = OpenAI(
+                client = OpenAI(
                     api_key=self._key,
                     base_url="https://api.openai.com/v1",
                     http_client=httpx.Client(
@@ -143,9 +170,18 @@ class OpenAIClient:
                         timeout=180,
                         event_hooks={"request": [_count_attempt], "response": [_count_rate_limit]},
                     ),
-                    max_retries=max_attempts - 1,
+                    max_retries=2,
                     timeout=180,
                 )
+                # The SDK lazily loads the Responses resource on first access.
+                _ = client.responses
+                self._client = client
+
+    def request(self, body, max_attempts=3):
+        setup = perf_counter()
+        from openai import APIError, APIStatusError
+
+        self._initialize()
         try:
             queued = perf_counter()
             add_metric("model_setup", queued - setup)
