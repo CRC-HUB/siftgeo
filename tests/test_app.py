@@ -29,6 +29,10 @@ class SearchBuilderTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch('siftgeo.clients.OpenAIClient.request',
                                 side_effect=AssertionError('App tests must use an offline model transport')))
+        # Screening-only fixtures have no annotation response. Keep the automatic second step offline.
+        self.enterContext(patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {})))
+        self.annotation = Mock(provenance=[], **{"classify_with_samples.side_effect": ValueError("No annotation fixture")})
+        self.enterContext(patch.object(geo, "make_condition_classifier", return_value=self.annotation))
         cache = TemporaryDirectory()
         self.addCleanup(cache.cleanup)
         self.enterContext(patch.object(app.runs, "RUNS", Path(cache.name) / "runs"))
@@ -75,8 +79,8 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertEqual(test.text_input(key="search_species").value, "Homo sapiens")
         self.assertEqual(len(test.selectbox(key="search_experiment_type").options), 27)
         self.assertEqual(len(test.multiselect(key="search_library_source").options), 9)
-        self.assertEqual(len(test.multiselect(key="search_strategy_categories").options), 9)
-        self.assertEqual(len(test.multiselect(key="search_strategy_subcategories").options), 19)
+        self.assertEqual({item.key for item in test.multiselect},
+                         {"search_terms", "search_library_source", app.STRATEGY_KEY})
         self.assertEqual(len(test.multiselect(key="search_strategy_native").options), 48)
         self.assertFalse(test.button(key="run_search").disabled)
         exported = yaml.safe_load(test.get("code")[1].value)
@@ -95,14 +99,11 @@ class SearchBuilderTests(unittest.TestCase):
             test.multiselect(key="search_library_source").set_value([
                 "TRANSCRIPTOMIC", "TRANSCRIPTOMIC SINGLE CELL"
             ]).run()
-            test.multiselect(key="search_strategy_subcategories").set_value([
-                "Conventional RNA-seq", "Single-cell and single-nucleus"
-            ]).run()
             test.multiselect(key="search_strategy_native").set_value(["RNA-Seq", "Spatial Transcriptomics"]).run()
             test.number_input(key="search_limit").set_value(25).run()
             self.assertFalse(test.exception)
             self.assertEqual({metric.label: metric.value for metric in test.metric}, {
-                "Phrases": "2", "Sources": "2", "Strategies": "4",
+                "Phrases": "2", "Sources": "2", "Strategies": "2",
             })
             query, export = [block.value for block in test.get("code")]
             self.assertIn('"colorectal cancer" OR "tumor transcriptome"', query)
@@ -110,9 +111,8 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertNotIn("[Library Source]", query)
             draft = yaml.safe_load(export)
             self.assertEqual(query, geo.build_search_query(geo.validate_search_config(draft)))
-            self.assertEqual(draft["library_strategy"], ["Single-cell and single-nucleus",
-                                                        "RNA-Seq", "Spatial Transcriptomics"])
-            self.assertEqual(len(geo.validate_search_config(draft)["library_strategy"]), 4)
+            self.assertEqual(draft["library_strategy"], ["RNA-Seq", "Spatial Transcriptomics"])
+            self.assertEqual(len(geo.validate_search_config(draft)["library_strategy"]), 2)
             self.assertIn("# GEOsift maximum new studies: 25", export)
             self.assertFalse(test.button(key="run_search").disabled)
             test.button(key="reset_search").click().run()
@@ -141,6 +141,21 @@ class SearchBuilderTests(unittest.TestCase):
             test.selectbox(key="search_experiment_type").set_value(app.GEO_SERIES_TYPES[1]).run()
             self.assertTrue(any("parameters have changed" in i.value for i in test.info))
             search.assert_not_called()
+
+    def test_resume_grouped_search_uses_exact_effective_filter(self):
+        config = geo.load_search_config(geo.DEFAULT_SEARCH_CONFIG)
+        config.update(assay=app.GEO_SERIES_TYPES[0], library_strategy=["RNA-Seq", "ssRNA-Seq"], limit=10)
+        discovery = dict(query=geo.build_search_query(config), candidates=["GSE1"], excluded=[],
+                         library_sources=(), library_strategies=("RNA-Seq", "ssRNA-Seq"), limit=10)
+        widgets = {**app.widget_defaults(), "search_strategy_categories": ["Transcriptomics"],
+                   "search_strategy_subcategories": ["Conventional RNA-seq"], "search_strategy_native": []}
+        app.runs.begin(discovery, config=config, widgets=widgets)
+        path = app.runs.save(discovery, {})
+        with patch.dict(os.environ, SIFTGEO_RESUME=str(path)):
+            test = self.make_app()
+            self.assertEqual(test.multiselect(key=app.STRATEGY_KEY).value, config["library_strategy"])
+            self.assertFalse(test.button(key="check_crc_relevance").disabled)
+            self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], config["library_strategy"])
 
     def test_empty_search_terms_do_not_produce_an_exportable_draft(self):
         test = self.make_app()
@@ -217,7 +232,9 @@ class SearchBuilderTests(unittest.TestCase):
             test.button(key='run_search').click().run()
             test.checkbox(key=app.CHECK_COUNTS_KEY).uncheck().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception or test.error)
+            test.switch_page("app.py").run()
             test.text_input(key='study_accession').set_value('GSE2')
             test.button(key='add_study').click().run()
             self.assertFalse(test.exception or test.error)
@@ -327,9 +344,7 @@ class SearchBuilderTests(unittest.TestCase):
         ):
             test = self.make_app()
             test.multiselect(key='search_library_source').set_value(['TRANSCRIPTOMIC']).run()
-            test.multiselect(key=app.STRATEGY_KEYS[0]).set_value(['Transcriptomics']).run()
-            test.multiselect(key=app.STRATEGY_KEYS[1]).set_value(['Conventional RNA-seq']).run()
-            test.multiselect(key=app.STRATEGY_KEYS[2]).set_value(['RNA-Seq']).run()
+            test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq']).run()
             test.number_input(key='search_limit').set_value(2).run()
             test.button(key='run_search').click().run()
             self.assertFalse(test.error)
@@ -448,14 +463,16 @@ class SearchBuilderTests(unittest.TestCase):
         with patch.object(geo, 'search_accessions', return_value=iter(['GSE1000', 'GSE1001'])), \
              patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata) as fetch, \
              patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier) as factory, \
-             patch.object(geo, 'make_condition_classifier', side_effect=AssertionError('Unexpected annotation classifier')):
+             patch.object(geo, 'make_condition_classifier', return_value=self.annotation) as annotate:
             test = self.make_app()
             test.button(key='run_search').click().run()
+            annotate.assert_not_called()
             factory.assert_not_called()
             fetch.assert_not_called()
             self.count_checker.assert_not_called()
             self.assertFalse(test.button(key='check_crc_relevance').disabled)
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
             result = test.session_state[app.RELEVANCE_RESULT_KEY]
             self.assertEqual({gse: row['decision'] for gse, row in result['rows'].items()},
@@ -464,10 +481,40 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(classifier.classify_relevance.call_count, 2)
             self.assertEqual(self.count_checker.call_count, 2)
             self.assertIs(fetch.call_args_list[0].args[1], fetch.call_args_list[1].args[1])
+            annotate.assert_called_once_with("review")
             test.run()
+            self.assertNotIn("run_search", [b.key for b in test.button])
+            annotate.assert_called_once_with("review")
+            test.switch_page("app.py").run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
             self.assertEqual(fetch.call_count, 2)
         self.saved_studies.assert_called_once_with()
+
+    def test_failed_review_setup_keeps_results_and_requires_explicit_retry(self):
+        classifier = Mock(provenance=[], model="offline")
+        classifier.classify_relevance.return_value = {"decision": "include", "reason": "Eligible"}
+        with (
+            patch.object(geo, "search_accessions", return_value=iter(["GSE1"])),
+            patch.object(relevance, "fetch_candidate_metadata", return_value=({"gse": "GSE1"}, [], "", {})),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=classifier),
+            patch.object(geo, "make_condition_classifier", side_effect=ValueError("Review unavailable")) as factory,
+        ):
+            test = self.make_app()
+            test.button(key="run_search").click().run()
+            test.button(key="check_crc_relevance").click().run()
+            self.assertFalse(test.exception)
+            self.assertTrue(any("Review unavailable" in error.value for error in test.error))
+            self.assertIn("Review tables", [tab.label for tab in test.tabs])
+            self.assertNotIn("run_search", [button.key for button in test.button])
+            test.switch_page("app.py").run()
+            test.switch_page("app/screening_results.py").run()
+            factory.assert_called_once_with("review")
+            test.button(key="prepare_catalog_preview").click().run()
+            self.assertEqual(factory.call_count, 2)
+            classifier.classify_relevance.assert_called_once()
+            _, state = app.runs.replay(test.session_state["checkpoint_bytes"])
+            self.assertEqual(state["rows"]["GSE1"]["decision"], "include")
+            self.assertEqual(len(state["annotation_failures"]), 2)
 
     def test_crc_classifier_failure_stops_remaining_requests(self):
         candidates = [f'GSE{1000 + i}' for i in range(app.RELEVANCE_WORKERS + 2)]
@@ -500,6 +547,7 @@ class SearchBuilderTests(unittest.TestCase):
             test = self.make_app()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
             result = test.session_state[app.RELEVANCE_RESULT_KEY]
             self.assertEqual(result['rows'][candidates[0]]['decision'], 'unverified')
@@ -507,6 +555,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(set(result['metadata']), set(candidates[1:app.RELEVANCE_WORKERS]))
             self.assertEqual(fetch.call_count, app.RELEVANCE_WORKERS)
             self.assertTrue(failure_reported.is_set())
+            self.annotation.classify_with_samples.assert_not_called()
 
     def test_optional_counts_keep_independent_screening_results_and_review_tables(self):
         series = ('^SERIES = GSE8\n!Series_title = Biopsies\n'
@@ -541,6 +590,7 @@ class SearchBuilderTests(unittest.TestCase):
             test.checkbox(key=app.CHECK_COUNTS_KEY).uncheck().run()
             transport.assert_not_called()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception or test.error)
             state = test.session_state[app.RELEVANCE_RESULT_KEY]
             self.assertFalse(state['check_raw_counts'])
@@ -548,7 +598,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(state['rows']['GSE8']['decision'], 'include')
             self.assertNotIn('counts', state['history'][0]['timing'])
             self.assertEqual(state['history'][0]['reason_code'], 'classification_include')
-            self.assertEqual(test.dataframe[1].value.iloc[0]['raw_counts'], 'Not checked')
+            self.assertEqual(test.dataframe[0].value.iloc[0]['raw_counts'], 'Not checked')
             self.count_checker.assert_not_called()
             reports.assert_not_called()
             transport.assert_called_once()
@@ -561,18 +611,20 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual((row['check_raw_counts'], row['raw_counts'], row['counts_seconds']),
                              ('False', 'Not checked', ''))
             self.assertIn('geo_crc_candidates_counts_unchecked.csv', exported)
-            test.button(key='prepare_catalog_preview').click().run()
             self.assertFalse(test.exception or test.error)
             search, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
             self.assertFalse(search['check_raw_counts'] or saved['check_raw_counts'])
             self.assertEqual(saved['catalog_preview']['studies'][0]['count_status'], 'not_checked')
+            test.switch_page("app.py").run()
             test.checkbox(key=app.CHECK_COUNTS_KEY).check().run()
             self.assertFalse(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'])
             self.count_checker.assert_not_called()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception or test.error)
             self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE8']['decision'], 'exclude')
             self.count_checker.assert_called_once()
+            test.switch_page("app.py").run()
             test.checkbox(key=app.CHECK_COUNTS_KEY).uncheck().run()
             self.assertFalse(test.exception or test.error)
             _, restored = app.runs.replay(test.session_state['checkpoint_bytes'])
@@ -607,6 +659,7 @@ class SearchBuilderTests(unittest.TestCase):
                 factory.assert_not_called()
                 transport.assert_not_called()
                 test.button(key='check_crc_relevance').click().run()
+                test.switch_page("app/screening_results.py")
                 self.assertFalse(test.exception)
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual(state['prompt_version'], relevance.PROMPT_VERSION + relevance.RAW_COUNT_PROMPT_SUFFIX)
@@ -616,9 +669,11 @@ class SearchBuilderTests(unittest.TestCase):
                 # A previous policy's browser state cannot bypass the new policy.
                 state['prompt_version'] = 'previous-policy'
                 test.session_state[app.RELEVANCE_RESULT_KEY] = state
+                test.switch_page("app.py").run()
                 test.run()
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], {})
                 test.button(key='check_crc_relevance').click().run()
+                test.switch_page("app/screening_results.py")
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 transport.assert_called_once()
                 self.assertEqual(list(Path(folder).iterdir()), [])
@@ -751,6 +806,7 @@ class SearchBuilderTests(unittest.TestCase):
                 transport.assert_not_called()
                 self.count_checker.assert_not_called()
                 test.button(key='check_crc_relevance').click().run()
+                test.switch_page("app/screening_results.py")
                 self.assertFalse(test.exception)
                 transport.assert_called()
                 self.assertEqual(fetch_family.call_count, len(candidates))
@@ -759,7 +815,7 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertCountEqual([call.args[0] for call in self.count_checker.call_args_list], candidates)
                 test.toggle(key='show_crc_screening_rationale').set_value(True).run()
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
-                table = test.dataframe[1].value.set_index('gse')
+                table = test.dataframe[0].value.set_index('gse')
                 self.assertEqual(table['decision'].to_dict(), {
                     'GSE2000': 'exclude', 'GSE2001': 'include', 'GSE2002': 'include',
                     'GSE2003': 'exclude', 'GSE2004': 'unverified', 'GSE2005': 'include',
@@ -786,6 +842,7 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(state['metadata']['GSE2002']['study']['count_terms'], 'RSEM')
 
                 self.assertEqual(state['rows']['GSE2004']['count_status'], 'lookup_failed')
+                test.switch_page("app.py").run()
                 test.run()
                 self.assertTrue(test.button(key='check_crc_relevance').disabled)
 
@@ -818,8 +875,9 @@ class SearchBuilderTests(unittest.TestCase):
             test.number_input(key='search_limit').set_value(len(candidates)).run()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
-            table = test.dataframe[1]
+            table = test.dataframe[0]
             self.assertNotIn('reason', table.value.columns)
             self.assertEqual(table.value['verification_issue'].tolist()[:4],
                              ['', '', 'Screened GSE2102', 'Screened GSE2103'])
@@ -828,18 +886,18 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertFalse(test.exception)
             prefixes = {'include': 'Reason for inclusion', 'exclude': 'Reason for exclusion',
                         'uncertain': 'Reason for review', 'unverified': 'Reason unverified'}
-            self.assertEqual(test.dataframe[1].value['reason'].tolist(),
+            self.assertEqual(test.dataframe[0].value['reason'].tolist(),
                              [f'{prefixes[outcomes[gse]]}: Screened {gse}' for gse in candidates])
             test.selectbox(key='crc_rationale_study').set_value(candidates[-1]).run()
             self.assertFalse(test.exception)
             self.assertIn(f'Reason for inclusion: Screened {candidates[-1]}', [block.value for block in test.text])
-            self.assertEqual(test.dataframe[2].value.iloc[0].to_dict(), {
+            self.assertEqual(test.dataframe[1].value.iloc[0].to_dict(), {
                 'Accession': candidates[-1], 'GEO field': 'overall design',
                 'Excerpt': f'Design for {candidates[-1]}',
             })
             test.toggle(key='show_crc_screening_rationale').set_value(False).run()
             self.assertFalse(test.exception)
-            self.assertNotIn('reason', test.dataframe[1].value.columns)
+            self.assertNotIn('reason', test.dataframe[0].value.columns)
             self.assertFalse(any(widget.key == 'crc_rationale_study' for widget in test.selectbox))
             for outcome, expected in (
                 ('Accepted', [gse for gse in candidates if outcomes[gse] == 'include']),
@@ -850,11 +908,11 @@ class SearchBuilderTests(unittest.TestCase):
                 with self.subTest(outcome=outcome), patch.object(app.st, 'altair_chart', return_value=event):
                     test.run()
                     self.assertFalse(test.exception)
-                    self.assertEqual(test.dataframe[1].value['gse'].tolist(), expected)
+                    self.assertEqual(test.dataframe[0].value['gse'].tolist(), expected)
                     self.assertEqual(test.button(key='clear_screening_outcome').label, 'Show all studies')
             test.run()
             self.assertFalse(test.exception)
-            self.assertEqual(test.dataframe[1].value['gse'].tolist(), candidates)
+            self.assertEqual(test.dataframe[0].value['gse'].tolist(), candidates)
             self.assertEqual(classifier.classify_relevance.call_count, len(candidates))
             self.assertEqual(self.count_checker.call_count, len(candidates))
 
@@ -909,6 +967,7 @@ class SearchBuilderTests(unittest.TestCase):
             test = self.make_app()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
             self.assertEqual(test.selectbox(key='crc_manual_review_study').options, ['GSE2100', 'GSE2101'])
             test.selectbox(key='crc_manual_review_study').set_value('GSE2100').run()
@@ -918,7 +977,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(state['rows']['GSE2100']['decision'], 'uncertain')
             self.assertEqual(state['rows']['GSE2100']['reason'], 'Conflicting cancer annotations.')
             self.assertEqual(state['manual_decisions'], {'GSE2100': 'include'})
-            self.assertEqual(test.dataframe[1].value.set_index('gse').loc['GSE2100', 'decision'], 'include')
+            self.assertEqual(test.dataframe[0].value.set_index('gse').loc['GSE2100', 'decision'], 'include')
             from app.screening_results import outcome_counts
             self.assertEqual(outcome_counts([app.effective_screening_row(state, gse) for gse in candidates]), [
                 {'outcome': 'Accepted', 'studies': 1}, {'outcome': 'Excluded', 'studies': 1},
@@ -937,14 +996,14 @@ class SearchBuilderTests(unittest.TestCase):
             state = test.session_state[app.RELEVANCE_RESULT_KEY]
             self.assertEqual(state['manual_decisions'], {'GSE2100': 'include', 'GSE2101': 'exclude'})
             self.assertNotIn('catalog_preview', state)
-            self.assertEqual(test.dataframe[1].value['decision'].tolist(), ['include', 'exclude', 'exclude'])
+            self.assertEqual(test.dataframe[0].value['decision'].tolist(), ['include', 'exclude', 'exclude'])
             audit = next(call.kwargs['data'] for call in reversed(downloads.call_args_list)
                          if call.kwargs['file_name'] == 'geo_crc_relevance_review.csv')
             self.assertIn('manual,uncertain,Conflicting cancer annotations.', audit)
             test.selectbox(key='crc_manual_review_study').set_value('GSE2100').run()
             test.button(key='crc_manual_reset').click().run()
             self.assertFalse(test.exception)
-            self.assertEqual(test.dataframe[1].value['decision'].tolist(), ['uncertain', 'exclude', 'exclude'])
+            self.assertEqual(test.dataframe[0].value['decision'].tolist(), ['uncertain', 'exclude', 'exclude'])
             self.assertCountEqual([call.args[0]['gse'] for call in classifier.classify_relevance.call_args_list],
                                   ['GSE2100', 'GSE2101'])
 
@@ -1183,9 +1242,10 @@ class SearchBuilderTests(unittest.TestCase):
             patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=model),
         ):
             test = self.make_app()
-            test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+            test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
             state = test.session_state[app.RELEVANCE_RESULT_KEY]
             self.assertEqual(state['rows']['GSE21']['decision'], 'include')
@@ -1206,19 +1266,20 @@ class SearchBuilderTests(unittest.TestCase):
             patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
         ):
             test = self.make_app()
-            test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+            test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             test.toggle(key='show_crc_screening_rationale').set_value(True).run()
             self.assertFalse(test.exception)
             self.count_checker.assert_not_called()
             classifier.classify_relevance.assert_not_called()
-            row = test.dataframe[1].value.iloc[0]
+            row = test.dataframe[0].value.iloc[0]
             self.assertEqual(row['decision'], 'exclude')
             for key in ('raw_counts', 'library_strategy_match', 'actual_strategy_match'):
                 self.assertEqual(row[key], 'Not checked')
             self.assertIn('GSM9', row['reason'])
-            self.assertEqual(test.dataframe[2].value.iloc[0]['Excerpt'], 'diagnosis: gastric cancer')
+            self.assertEqual(test.dataframe[1].value.iloc[0]['Excerpt'], 'diagnosis: gastric cancer')
 
     def test_crc_screening_requires_the_selected_library_strategy(self):
         strategies = {
@@ -1319,13 +1380,14 @@ class SearchBuilderTests(unittest.TestCase):
                 patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
             ):
                 test = self.make_app()
-                test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+                test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
                 test.button(key='run_search').click().run()
                 transport.assert_not_called()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'],
                                  ['GSE1000', 'GSE1003', 'GSE1004', 'GSE1005', 'GSE1006', 'GSE1007', 'GSE1008', 'GSE1009'])
                 self.assertEqual(fetch.call_count, 10)
                 test.button(key='check_crc_relevance').click().run()
+                test.switch_page("app/screening_results.py")
                 self.assertFalse(test.exception)
                 state = test.session_state[app.RELEVANCE_RESULT_KEY]
                 self.assertEqual({gse: row['decision'] for gse, row in state['rows'].items()}, {
@@ -1336,7 +1398,7 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(set(state['metadata']), {'GSE1000', 'GSE1008'})
                 self.assertEqual(fetch.call_count, 10)
                 self.assertEqual(state['rows']['GSE1004']['reason'], 'A different disease was profiled.')
-                table = test.dataframe[1].value.set_index('gse')
+                table = test.dataframe[0].value.set_index('gse')
                 self.assertEqual(table.loc['GSE1000', 'matching_gsm'], 'GSM1')
                 self.assertEqual(table.loc['GSE1004', 'library_strategy_match'], 'matched')
                 self.assertEqual(table.loc['GSE1005', 'library_strategy_match'], 'matched')
@@ -1348,16 +1410,18 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(table.loc['GSE1009', 'actual_strategies'], 'RNA-Seq; miRNA-Seq')
                 self.assertEqual(transport.call_count, 9)
 
-                test.multiselect(key='search_strategy_subcategories').set_value(['DNA methylation']).run()
+                test.switch_page("app.py").run()
+                test.multiselect(key=app.STRATEGY_KEY).set_value(['Bisulfite-Seq']).run()
                 self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
                 self.assertFalse(test.dataframe)
                 test.button(key='run_search').click().run()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], [])
                 self.assertEqual(transport.call_count, 9)
 
-                test.multiselect(key='search_strategy_subcategories').set_value(['Conventional RNA-seq']).run()
+                test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
                 test.button(key='run_search').click().run()
                 test.button(key='check_crc_relevance').click().run()
+                test.switch_page("app/screening_results.py")
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 # The invalid response and its one retry for GSE1003 were never cached.
                 self.assertEqual(transport.call_count, 11)
@@ -1383,15 +1447,16 @@ class SearchBuilderTests(unittest.TestCase):
             test = self.make_app()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
             rows = test.session_state[app.RELEVANCE_RESULT_KEY]['rows']
             self.assertEqual(rows['GSE1000']['decision'], 'unverified')
             self.assertEqual(rows['GSE1001']['decision'], 'include')
-            table = test.dataframe[1].value.set_index('gse')
+            table = test.dataframe[0].value.set_index('gse')
             self.assertEqual(table.loc['GSE1000', 'raw_counts'], 'Available')
             self.assertEqual(table.loc['GSE1000', 'verification_issue'], 'Invalid study response')
             test.run()
-            self.assertTrue(test.button(key='check_crc_relevance').disabled)
+            self.assertNotIn("check_crc_relevance", [button.key for button in test.button])
             self.assertNotIn('Retry previously unverified studies', [checkbox.label for checkbox in test.checkbox])
             self.assertEqual(classifier.classify_relevance.call_count, 2)
             test.button(key='retry_unverified').click().run()
@@ -1475,7 +1540,7 @@ class SearchBuilderTests(unittest.TestCase):
             test = self.make_app()
             test.button(key='run_search').click().run()
             test.button(key='check_crc_relevance').click().run()
-            test.button(key='prepare_catalog_preview').click().run()
+            test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception or test.error)
             self.assertTrue(any('Some annotations failed' in w.value for w in test.warning))
             errors = next(frame.value for frame in test.dataframe if 'Annotation error' in frame.value.columns)
@@ -1516,10 +1581,11 @@ class SearchBuilderTests(unittest.TestCase):
         ):
             test = self.make_app()
             test.button(key='run_search').click().run()
-            test.button(key='check_crc_relevance').click().run()
-            self.assertFalse(any(t.key == 'review_full_annotation' for t in test.toggle))
             create.assert_not_called()
-            test.button(key='prepare_catalog_preview').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
+            self.assertFalse(any(t.key == 'review_full_annotation' for t in test.toggle))
+            self.assertNotIn('prepare_catalog_preview', [button.key for button in test.button])
             self.assertFalse(test.exception or test.error)
             create.assert_called_once_with('review')
             classifier.classify_with_samples.assert_called_once()
@@ -1539,12 +1605,14 @@ class SearchBuilderTests(unittest.TestCase):
             with (patch.object(geo, 'search_accessions', return_value=iter(['GSE12'])),
                   patch.object(app, 'discovery_geo_records', return_value=(
                       '^SERIES = GSE12', {'GSM3': {'title': ['Control']}}))):
+                test.switch_page("app.py").run()
                 test.text_input(key='study_accession').set_value('GSE12')
                 test.button(key='add_study').click().run()
             self.assertFalse(test.exception or test.error)
             search, extended = app.runs.replay(test.session_state['checkpoint_bytes'])
             self.assertEqual(search['candidates'], ['GSE11', 'GSE12'])
             self.assertEqual(extended['catalog_preview'], saved['catalog_preview'])
+            test.switch_page("app/screening_results.py").run()
             self.assertEqual(test.dataframe[-1].value['condition'].tolist(), ['Control', 'Drug'])
             screen.classify_relevance.assert_called_once()
             classifier.classify_with_samples.assert_called_once()
@@ -1594,11 +1662,11 @@ class SearchBuilderTests(unittest.TestCase):
         ):
             test = self.make_app()
             test.button(key='run_search').click().run()
-            test.button(key='check_crc_relevance').click().run()
             create_classifier.assert_not_called()
             inputs.assert_not_called()
+            test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
             count_checks = self.count_checker.call_count
-            test.button(key='prepare_catalog_preview').click().run()
             self.assertFalse(test.exception)
             self.assertFalse(test.error)
             self.assertTrue(any('**Screening time**' in element.value for element in test.markdown))
@@ -1654,6 +1722,7 @@ class SearchBuilderTests(unittest.TestCase):
             downloaded.write_bytes(test.session_state["checkpoint_bytes"])
             with patch.dict(os.environ, SIFTGEO_RESUME=str(downloaded)):
                 reopened = self.make_app()
+                reopened.switch_page("app/screening_results.py").run()
                 self.assertFalse(app.runs.RUNS.exists())
                 self.assertFalse(reopened.error)
                 restored = reopened.session_state[app.RELEVANCE_RESULT_KEY]
@@ -1665,6 +1734,7 @@ class SearchBuilderTests(unittest.TestCase):
                 inputs.assert_called_once()
             self.assertEqual([row['gse'] for row in draft['studies']], ['GSE10', 'GSE11'])
             test.button(key='reset_condition_GSE13').click().run()
+            self.assertFalse(test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']['condition_decisions'])
             test.toggle(key='clarify_conditions_GSE13').set_value(True).run()
             submit = 'FormSubmitter:condition_form_GSE13_review-Apply clarification'
             test.button(key=submit).click().run()
@@ -1692,6 +1762,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(samples['GSM20'], ['GSE10', 'GSE11', 'GSE9'])
             self.assertNotIn('GSM23', samples)
             self.assertEqual(annotation.classify_with_samples.call_count, 3)
+            test.switch_page("app.py").run()
             test.button(key='run_search').click().run()
             self.assertFalse(any(button.key == 'prepare_catalog_preview' for button in test.button))
 
@@ -1708,48 +1779,42 @@ class SearchBuilderTests(unittest.TestCase):
         self.assertIsNone(app.recommended_strategies([], recommendations))
         self.assertIsNone(app.recommended_strategies(["TRANSCRIPTOMIC", "OTHER"], recommendations))
 
-    def test_source_selection_narrows_all_three_menus_and_show_all_restores_them(self):
+    def test_source_selection_narrows_exact_strategies_and_show_all_restores_them(self):
         test = self.make_app()
         test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC SINGLE CELL"]).run()
         self.assertFalse(test.exception)
-        self.assertIn("Transcriptomics", test.multiselect(key=app.STRATEGY_KEYS[0]).options)
-        self.assertNotIn("Epigenomics & chromatin", test.multiselect(key=app.STRATEGY_KEYS[0]).options)
-        self.assertIn("Single-cell and single-nucleus", test.multiselect(key=app.STRATEGY_KEYS[1]).options)
-        self.assertNotIn("DNA methylation", test.multiselect(key=app.STRATEGY_KEYS[1]).options)
-        self.assertEqual(set(test.multiselect(key=app.STRATEGY_KEYS[2]).options),
+        self.assertEqual(set(test.multiselect(key=app.STRATEGY_KEY).options),
                          app.load_strategy_recommendations()["TRANSCRIPTOMIC SINGLE CELL"])
         # Recommendations do not automatically add a library-strategy filter.
         self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], [])
         test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).check().run()
-        self.assertEqual([len(test.multiselect(key=key).options) for key in app.STRATEGY_KEYS], [9, 19, 48])
+        self.assertEqual(len(test.multiselect(key=app.STRATEGY_KEY).options), 48)
         self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], [])
         test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).uncheck().run()
         test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC", "GENOMIC"]).run()
-        self.assertEqual(set(test.multiselect(key=app.STRATEGY_KEYS[2]).options),
+        self.assertEqual(set(test.multiselect(key=app.STRATEGY_KEY).options),
                          app.recommended_strategies(["TRANSCRIPTOMIC", "GENOMIC"], app.load_strategy_recommendations()))
         test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC", "OTHER"]).run()
-        self.assertEqual(len(test.multiselect(key=app.STRATEGY_KEYS[2]).options), 48)
+        self.assertEqual(len(test.multiselect(key=app.STRATEGY_KEY).options), 48)
         test.button(key="reset_search").click().run()
         self.assertFalse(test.exception)
-        self.assertFalse(test.checkbox(key=app.SHOW_ALL_STRATEGIES_KEY).value)
+        self.assertNotIn(app.SHOW_ALL_STRATEGIES_KEY, [box.key for box in test.checkbox])
         self.assertEqual(test.multiselect(key="search_library_source").value, app.widget_defaults()["search_library_source"])
 
-    def test_exact_strategy_narrows_its_parent_and_is_retained_across_source_changes(self):
+    def test_exact_strategy_is_retained_across_source_changes(self):
         test = self.make_app()
         test.multiselect(key="search_library_source").set_value(["TRANSCRIPTOMIC SINGLE CELL"]).run()
-        test.multiselect(key=app.STRATEGY_KEYS[0]).set_value(["Transcriptomics"]).run()
-        test.multiselect(key=app.STRATEGY_KEYS[2]).set_value(["scRNA-seq"]).run()
+        test.multiselect(key=app.STRATEGY_KEY).set_value(["scRNA-seq"]).run()
         initial = yaml.safe_load(test.get("code")[1].value)
         self.assertEqual(initial["library_strategy"], ["scRNA-seq"])
         test.multiselect(key="search_library_source").set_value(["GENOMIC"]).run()
         self.assertFalse(test.exception)
-        self.assertEqual(test.multiselect(key=app.STRATEGY_KEYS[2]).value, ["scRNA-seq"])
-        self.assertEqual(test.multiselect(key=app.STRATEGY_KEYS[0]).value, ["Transcriptomics"])
-        self.assertIn("scRNA-seq", test.multiselect(key=app.STRATEGY_KEYS[2]).options)
+        self.assertEqual(test.multiselect(key=app.STRATEGY_KEY).value, ["scRNA-seq"])
+        self.assertIn("scRNA-seq", test.multiselect(key=app.STRATEGY_KEY).options)
         self.assertTrue(any("Existing selections outside the recommendations" in warning.value for warning in test.warning))
         self.assertEqual(yaml.safe_load(test.get("code")[1].value)["library_strategy"], initial["library_strategy"])
-        test.multiselect(key=app.STRATEGY_KEYS[2]).set_value([]).run()
-        self.assertNotIn("scRNA-seq", test.multiselect(key=app.STRATEGY_KEYS[2]).options)
+        test.multiselect(key=app.STRATEGY_KEY).set_value([]).run()
+        self.assertNotIn("scRNA-seq", test.multiselect(key=app.STRATEGY_KEY).options)
 
 
 if __name__ == "__main__":

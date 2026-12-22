@@ -37,9 +37,7 @@ from .screening_results import (  # noqa: E402
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
     GEO_LIBRARY_SOURCES,
-    GEO_LIBRARY_STRATEGY_GROUPS,
     build_search_query,
-    normalize_seq_text,
     resolve_library_filter,
     validate_search_config,
 )
@@ -76,23 +74,10 @@ GEO_SERIES_TYPES = (
     "Third-party reanalysis",
     "Other",
 )
-MAJOR_CATEGORIES = tuple(GEO_LIBRARY_STRATEGY_GROUPS)
-SUBCATEGORY_PARENTS = {
-    group: category
-    for category, groups in GEO_LIBRARY_STRATEGY_GROUPS.items()
-    for group in groups
-}
 NATIVE_STRATEGIES = geo.GEO_REPORTED_STRATEGIES
-STRATEGY_KEYS = (
-    "search_strategy_categories",
-    "search_strategy_subcategories",
-    "search_strategy_native",
-)
+STRATEGY_KEY = "search_strategy_native"
 STRATEGY_RECOMMENDATIONS = Path(__file__).resolve().with_name("library_strategy_recommendations.yaml")
 SHOW_ALL_STRATEGIES_KEY = "search_show_all_strategies"
-ALL_STRATEGY_SELECTORS = dict(zip(STRATEGY_KEYS, (
-    MAJOR_CATEGORIES, tuple(SUBCATEGORY_PARENTS), NATIVE_STRATEGIES,
-)))
 DEFAULT_LIMIT = 10
 DISCOVERY_RESULT_KEY = "discovery_result"
 DISCOVERY_ERROR_KEY = "discovery_error"
@@ -145,7 +130,7 @@ def retrieval_controls(discovery):
         label = "Check all candidates now"
     elif status == "pending":
         if discovery.get("overlap_scope") == "eligible":
-            st.info("You can prepare review tables now. Check read overlap for included studies to enable final exports.")
+            st.caption("Check read overlap to enable final exports.")
         else:
             st.info("Screen first to check only included studies, or check all candidates now.")
         label = "Check read overlap"
@@ -199,8 +184,7 @@ def render_read_overlap(discovery):
 
 
 def render_discovery_results(result):
-    with st.container(key="discovery_results_panel"):
-        section_header("Discovery results")
+    with st.expander(f"Matching studies · {len(result['candidates']):,} new", key="discovery_results_panel"):
         found, skipped = st.columns(2)
         found.metric("New studies found", f"{len(result['candidates']):,}")
         skipped.metric("Saved studies skipped", f"{len(result['excluded']):,}")
@@ -249,9 +233,12 @@ def checkpoint(state):
             st.warning(f"Checkpoint download could not be prepared. Keep this session open. {error}")
 
 
-def start_screen_timer():
-    # A Streamlit callback runs before the script redraw and classifier setup.
-    st.session_state["_screen_click"] = perf_counter()
+def start_screen_timer(selected=None):
+    # Capture the exact batch at click time, before switching pages or setting up the model.
+    if selected is None:
+        st.session_state["_retry_click"] = perf_counter()
+    else:
+        st.session_state["_launch_screen"] = (perf_counter(), selected)
 
 
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=(), library_sources=(),
@@ -268,6 +255,8 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
                          refresh=metadata_cache.refresh_overlap, cancel=cancel, on_overlap=on_overlap)
         if requested_at is not None:
             state["_outcomes_requested_at"] = requested_at
+            if cancel is not None and cancel.is_set():
+                state["batches"][-1]["interrupted"] = True
         return discovery, state
 
     if discovery and st.session_state.get("search_background") is True:
@@ -442,13 +431,13 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         st.info("Discovery is available for this assay. The current count verifier supports expression profiling by high throughput sequencing only.")
         return
     with st.container(key="crc_relevance_panel"):
-        section_header("Study eligibility screening")
-        limit = st.number_input("Studies to screen in this run", min_value=1, max_value=len(candidates),
-                                value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
+        batch, counts = st.columns([1, 2], vertical_alignment="bottom")
+        limit = batch.number_input("Studies to screen", min_value=1, max_value=len(candidates),
+                                   value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
         if CHECK_COUNTS_KEY not in st.session_state:
             active = st.session_state.get(RELEVANCE_RESULT_KEY, {})
             st.session_state[CHECK_COUNTS_KEY] = active.get("check_raw_counts", discovery.get("check_raw_counts", True))
-        check_counts = st.checkbox("Verify raw count availability", key=CHECK_COUNTS_KEY,
+        check_counts = counts.checkbox("Verify raw count availability", key=CHECK_COUNTS_KEY,
                                    help="Require verified integer or RSEM expected counts. Turn off to skip file "
                                         "previews and count-related model questions. Switching modes keeps separate "
                                         "results in this session. Downloads cover the selected mode.")
@@ -456,234 +445,224 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         if state is None:
             return
         rows = state['rows']
-        show_rationale = st.toggle("Show screening rationale", key="show_crc_screening_rationale",
-                                   help="Show the short reason for each decision and supporting GEO evidence.")
         pending = [gse for gse in candidates if gse not in rows]
         manual = set(discovery.get("manual_accessions", ()))
         pending.sort(key=lambda gse: gse not in manual)
         if limit < len(pending) and manual.intersection(pending):
             st.caption("Studies added by accession are screened first.")
-        st.caption(f"{len(pending):,} candidates available; up to {min(limit, len(pending)):,} will be screened in this run.")
-        if check_counts:
-            st.caption("A clear non-CRC disease sample excludes the study before count checks or model calls. "
-                       "Remaining studies must have verified counts.")
-        else:
-            st.caption("Screen for colorectal relevance" +
-                       (" and the selected sequencing methods" if library_strategies else "") +
-                       ". Skipping file checks can save time. More studies may need a billable eligibility assessment.")
+        if pending:
+            st.caption(f"{len(pending):,} remaining · Screening and review can incur OpenAI charges.")
+        elif rows:
+            st.caption("Screening complete. Open Results to view the studies and samples.")
         if OTHER_SCREEN_KEY in st.session_state and st.session_state[OTHER_SCREEN_KEY][0].get("rows"):
             st.caption("Switch the checkbox back to see the other screening results from this search.")
-        if st.button("Screen study eligibility (LLM)", key="check_crc_relevance", type="primary", disabled=not pending,
-                     icon=":material/fact_check:", on_click=start_screen_timer):
-            requested_at = st.session_state.pop("_screen_click", None)
-            try:
-                classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
-            except (OSError, ValueError) as error:
-                st.error(f"Study screening could not start: {error}")
-            else:
-                with st.spinner("Screening studies", show_time=True):
-                    screen_relevance_candidates(pending[:limit], classifier, state, library_strategies=library_strategies,
-                                                library_sources=discovery.get('library_sources', ()), discovery=discovery,
-                                                requested_at=requested_at)
-        retry = [gse for gse in candidates if rows.get(gse, {}).get("decision") == "unverified"]
-        if retry and st.button("Retry unverified studies", key="retry_unverified",
-                               on_click=start_screen_timer,
-                               help="Recheck failed lookups. Uncached model requests can incur charges."):
-            requested_at = st.session_state.pop("_screen_click", None)
-            try:
-                classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
-                screen_relevance_candidates(retry[:limit], classifier, state, library_strategies=library_strategies,
-                                            library_sources=discovery.get("library_sources", ()), discovery=discovery,
-                                            requested_at=requested_at)
-            except (OSError, ValueError) as error:
-                st.error(f"Retry could not start: {error}")
-        if not rows:
-            if finish_screen_timer(state):  # Cancelled before the first result.
-                checkpoint(state)
-        else:
-            timing_area = st.container()
-            decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
-            st.markdown("**Screening outcomes**")
-            st.caption(f"{len(decisions):,} of {len(candidates):,} candidates assessed. Select a bar to view its studies.")
-            event = st.altair_chart(outcome_chart(decisions), width="stretch",
-                                    key=f"screening_outcomes_{check_counts}_{state.get('chart_generation', 0)}",
-                                    on_select="rerun", selection_mode=SELECTION_NAME)
-            save_batch = finish_screen_timer(state)
-            times = {attempt["gse"]: attempt.get("timing", {}) for attempt in state.get("history", [])
-                     if attempt["stage"] == "screening"}
-            if timing := state.get('screen_timing'):
-                stages = timing['stages']
-                batches = state.get("batches", [])
-                wait = timing.get("outcomes_elapsed")
-                if wait is not None:
-                    label = f"**Screening time** · {wait:.1f} s to prepare outcomes"
-                    if len(batches) > 1:
-                        label += " in the latest batch"
-                        if all("outcomes_elapsed" in batch.get("timing", {}) for batch in batches):
-                            total = sum(batch["timing"]["outcomes_elapsed"] for batch in batches)
-                            label += f" · {total:.1f} s across {len(batches)} batches"
-                    timing_area.markdown(label)
-                elif "eligibility_elapsed" in timing:
-                    timing_area.markdown(f"**Processing time** · {timing['elapsed']:.1f} s · Display time unavailable")
-                else:
-                    timing_area.markdown(f"**Eligibility checks only** · {timing['elapsed']:.1f} s · "
-                                         "This batch did not record the full wait.")
-                details = timing_area.expander("Screening time breakdown", key="screen_time_details",
-                                               on_change="rerun")
-                if details.open:
-                    with details:
-                        render_screening_details(timing, wait, stages, check_counts, times)
-            # Queue the chart and its timing before building the in-memory download.
-            if save_batch:
-                checkpoint(state)
-            outcome = selected_outcome(event)
-            if outcome and st.button("Show all studies", key="clear_screening_outcome", type="tertiary"):
-                state['chart_generation'] = state.get('chart_generation', 0) + 1
-                st.session_state[RELEVANCE_RESULT_KEY] = state
-                st.rerun()
-            st.caption("Uncertain means the evidence is unclear or conflicting. Unverified means a check failed. " +
-                       ("Only accepted studies with verified counts advance." if check_counts else
-                        "Accepted studies can advance to review with count availability unchecked."))
-            fields = ['gse', 'decision']
-            if library_strategies:
-                fields.extend(('library_strategy_match', 'matching_gsm', 'actual_strategy_match', 'actual_strategies'))
-            fields.extend(('raw_counts', 'count_evidence', 'feature_level', 'screen_seconds'))
-            if any(row["decision"] in ("uncertain", "unverified") for row in decisions):
-                fields.insert(2, "verification_issue")
-            review_fields = [*fields, 'reason']
-            if library_strategies:
-                review_fields.append('actual_strategy_reason')
-            table = []
-            for row in decisions:
-                values = {key: row[key] for key in ('gse', 'decision')}
-                values['reason'] = screening_rationale(row)
-                proof = row.get('count_verification', {})
-                values["feature_level"] = proof.get("feature_level", "unknown") if proof.get("status") == "present" else ""
-                values["screen_seconds"] = times.get(row["gse"], {}).get("elapsed")
-                if "verification_issue" in fields:
-                    values["verification_issue"] = ""
-                    if row["decision"] in ("uncertain", "unverified"):
-                        issue = row["reason"]
-                        if row.get("count_status") in ("lookup_failed", "unverified"):
-                            issue = proof.get("verification_issue") or proof.get("detail") or issue
-                        values["verification_issue"] = " ".join(issue.split())
-                if library_strategies:
-                    check = row.get('strategy_check', {})
-                    default_status = ('Not checked' if row.get('raw_counts') == 'Not available'
-                                      or row.get('screening_method') == 'sample_exclusion_v1' else 'unverified')
-                    actual = row.get('actual_strategy_check', {})
-                    values.update(library_strategy_match=check.get('status', default_status),
-                                  matching_gsm=check.get('gsm', ''),
-                                  actual_strategy_match=actual.get('status', default_status),
-                                  actual_strategies='; '.join(actual.get('strategies', [])),
-                                  actual_strategy_reason=actual.get('reason', ''),
-                                  actual_strategy_evidence=json.dumps(actual.get('evidence', []), ensure_ascii=False))
-                values.update(raw_counts=row.get('raw_counts', 'Not checked'),
-                              count_evidence=row.get('count_evidence', ''))
-                table.append(values)
-            visible_rows = filter_outcome(table, outcome)
-            heading = outcome or "All screened studies"
-            st.markdown(f"**{heading} ({len(visible_rows):,})**")
-            for visible in visible_rows:
-                proof = rows[visible['gse']].get('count_verification', {})
-                expected, observed = proof.get('expected_samples'), proof.get('observed_samples')
-                if visible['decision'] == 'include' and None not in (expected, observed) and expected != observed:
-                    st.warning(f"{visible['gse']} passed screening, but the count preview has {observed} columns "
-                               f"for {expected} GEO samples. Check the column-to-sample mapping before analysis.")
-            row_styles = {
-                'include': 'background-color: #e1f2e7; color: #216547',
-                'exclude': 'background-color: #fbe8e9; color: #8b2835',
-                'uncertain': 'background-color: #fff3cd; color: #745800',
-                'unverified': 'background-color: #fff3cd; color: #745800',
-            }
-            visible_fields = review_fields if show_rationale else fields
-            styled_table = pd.DataFrame(visible_rows, columns=visible_fields).style.apply(
-                lambda row: [row_styles.get(row['decision'], '')] * len(row), axis=1,
-            )
-            st.dataframe(styled_table, hide_index=True, width="stretch", height=min(440, 38 + 35 * max(1, len(visible_rows))), column_config={
-                'library_strategy_match': 'Reported strategy match', 'matching_gsm': 'Matching reported GSM',
-                'actual_strategy_match': 'Actual strategy match', 'actual_strategies': 'Inferred strategies',
-                'actual_strategy_reason': 'Actual strategy rationale',
-                'raw_counts': st.column_config.TextColumn(
-                    'Counts', help='Available includes verified raw integer counts and RSEM expected counts. '
-                                   'Not checked means count verification was turned off or skipped after an early exclusion.',
-                ),
-                'count_evidence': 'Count evidence', 'reason': 'Screening rationale',
-                'feature_level': st.column_config.TextColumn(
-                    'Feature level', help='Check transcript or mixed counts separately before gene-level analysis.'),
-                'screen_seconds': st.column_config.NumberColumn('Time (s)', format='%.2f'),
-                'verification_issue': st.column_config.TextColumn('Why review is needed', width='large'),
-            })
-            if show_rationale and visible_rows:
-                with st.expander("Study rationale and GEO evidence"):
-                    gse = st.selectbox("Study", [row['gse'] for row in visible_rows], key="crc_rationale_study")
-                    row = rows[gse]
-                    effective = effective_screening_row(state, gse)
-                    st.text(screening_rationale(effective))
-                    if row.get('screening_method') == 'sample_exclusion_v1':
-                        st.caption(f"Stopped at sample {row['samples_checked']} in the disease check. "
-                                   "Skipped count verification and model assessment.")
-                    elif row.get('screening_method') == 'sample_design_v1':
-                        st.caption("The sample characteristics and overall design agree. SiftGeo verified the "
-                                   "cell line identities locally and did not use the study summary for eligibility.")
-                    if effective['decision'] != row['decision']:
-                        st.caption(f'Original screening: {screening_rationale(row)}')
-                    if proof := row.get("count_verification"):
-                        st.caption(f"Count type and verification level · {proof['unit']} · {proof['level']}")
-                        if proof["missing_samples"]:
-                            st.warning("Missing matrix columns for " + ", ".join(proof["missing_samples"]))
-                        if proof["unresolved_columns"]:
-                            st.caption("Author column labels require manual mapping to GSM accessions.")
-                        st.text(proof["detail"])
-                    evidence = row.get('evidence', [])
-                    if evidence:
-                        st.dataframe([
-                            {'Accession': item['gsm'] or gse, 'GEO field': item['field'].replace('_', ' '),
-                             'Excerpt': item['quote']} for item in evidence
-                        ], hide_index=True, width="stretch", column_config={
-                            'Excerpt': st.column_config.TextColumn(width='large'),
-                        })
-                    else:
-                        st.caption("No GEO evidence was recorded for this decision.")
-                    if actual := row.get('actual_strategy_check'):
-                        st.markdown("**Actual sequencing strategy evidence**")
-                        st.caption(f"{actual['status'].capitalize()}: {actual['reason']}")
-                        if actual['evidence']:
-                            st.dataframe([
-                                {'Strategy': item['strategy'], 'Accession': item['gsm'] or gse,
-                                 'GEO field': item['field'].replace('_', ' '), 'Excerpt': item['quote']}
-                                for item in actual['evidence']
-                            ], hide_index=True, width="stretch", column_config={
-                                'Excerpt': st.column_config.TextColumn(width='large'),
-                            })
-            render_uncertain_review(candidates, state, expanded=outcome == 'Needs review')
-            accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
-            if accepted:
-                st.download_button("Download accepted accessions (CSV)", disabled=runs.overlap_pending(discovery),
-                                   data="gse\n" + "\n".join(accepted) + "\n",
-                                   file_name="geo_crc_relevant_candidates.csv" if check_counts else "geo_crc_candidates_counts_unchecked.csv",
-                                   mime="text/csv", on_click="ignore")
-            audit = StringIO(newline='')
-            stage_fields = ['metadata_seconds', 'counts_seconds', 'relevance_seconds', 'model_setup_seconds', 'model_wait_seconds',
-                            'model_response_seconds', 'model_calls', 'input_tokens', 'output_tokens',
-                            'model_corrections', 'transport_retries', 'rate_limits', 'model_cache_hits']
-            audit_fields = [*review_fields, *stage_fields, 'check_raw_counts', 'decision_source', 'automated_decision', 'automated_reason',
-                            'count_verification', 'cohort_evidence']
-            if library_strategies:
-                audit_fields.append('actual_strategy_evidence')
-            writer = csv.DictWriter(audit, fieldnames=audit_fields)
-            writer.writeheader()
-            writer.writerows({**row, 'decision_source': 'manual' if row['decision'] != rows[row['gse']]['decision'] else 'automated',
-                              **{k: times.get(row['gse'], {}).get(k.removesuffix('_seconds')) for k in stage_fields},
-                              'check_raw_counts': check_counts, 'automated_decision': rows[row['gse']]['decision'],
-                              'automated_reason': rows[row['gse']]['reason'],
-                              'count_verification': json.dumps(rows[row['gse']].get("count_verification", {})),
-                              'cohort_evidence': json.dumps(rows[row['gse']].get("evidence", []))}
-                             for row in table)
-            st.download_button("Download screening review (CSV)", data=audit.getvalue(),
-                               file_name="geo_crc_relevance_review.csv", mime="text/csv", on_click="ignore")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.button("Screen & prepare review tables", key="check_crc_relevance", type="primary", disabled=not pending,
+                      icon=":material/fact_check:", on_click=start_screen_timer, args=(pending[:limit],))
+            if rows:
+                st.page_link(results_page(), label="View results", icon=":material/arrow_forward:")
 
-    render_catalog_preview(candidates, state)
+
+def render_screen_results(discovery, state, library_strategies):
+    candidates = discovery["candidates"]
+    check_counts = state["check_raw_counts"]
+    rows = state["rows"]
+    retry = [gse for gse in candidates if rows.get(gse, {}).get("decision") == "unverified"]
+    if retry and st.button("Retry unverified studies", key="retry_unverified", on_click=start_screen_timer,
+                           help="Retry screening and prepare tables for newly accepted studies. Model requests can incur charges."):
+        requested_at = st.session_state.pop("_retry_click", None)
+        try:
+            classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
+            limit = st.session_state.get(RELEVANCE_LIMIT_KEY, 25)
+            screen_relevance_candidates(retry[:limit], classifier, state, library_strategies=library_strategies,
+                                        library_sources=discovery.get("library_sources", ()), discovery=discovery,
+                                        requested_at=requested_at)
+        except (OSError, ValueError) as error:
+            st.error(f"Retry could not start: {error}")
+    decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
+    timing_area = st.container()
+    event = st.altair_chart(outcome_chart(decisions), width="stretch",
+                            key=f"screening_outcomes_{check_counts}_{state.get('chart_generation', 0)}",
+                            on_select="rerun", selection_mode=SELECTION_NAME)
+    save_batch = finish_screen_timer(state)
+    times = {attempt["gse"]: attempt.get("timing", {}) for attempt in state.get("history", [])
+             if attempt["stage"] == "screening"}
+    if timing := state.get('screen_timing'):
+        stages = timing['stages']
+        batches = state.get("batches", [])
+        wait = timing.get("outcomes_elapsed")
+        if wait is not None:
+            label = f"**Screening time** · {wait:.1f} s"
+            if len(batches) > 1:
+                label += " in the latest batch"
+                if all("outcomes_elapsed" in batch.get("timing", {}) for batch in batches):
+                    total = sum(batch["timing"]["outcomes_elapsed"] for batch in batches)
+                    label += f" · {total:.1f} s across {len(batches)} batches"
+            timing_area.markdown(label)
+        elif "eligibility_elapsed" in timing:
+            timing_area.markdown(f"**Processing time** · {timing['elapsed']:.1f} s · Display time unavailable")
+        else:
+            timing_area.markdown(f"**Eligibility checks only** · {timing['elapsed']:.1f} s · "
+                                 "This batch did not record the full wait.")
+        details = timing_area.expander("Screening time breakdown", key="screen_time_details",
+                                       on_change="rerun")
+        if details.open:
+            with details:
+                render_screening_details(timing, wait, stages, check_counts, times)
+    # Queue the chart and its timing before building the in-memory download.
+    if save_batch:
+        checkpoint(state)
+    outcome = selected_outcome(event)
+    if outcome and st.button("Show all studies", key="clear_screening_outcome", type="tertiary"):
+        state['chart_generation'] = state.get('chart_generation', 0) + 1
+        st.session_state[RELEVANCE_RESULT_KEY] = state
+        st.rerun()
+    show_rationale = st.toggle("Show screening rationale", key="show_crc_screening_rationale",
+                               help="Show each decision and its supporting GEO evidence.")
+    fields = ['gse', 'decision']
+    if library_strategies:
+        fields.extend(('library_strategy_match', 'matching_gsm', 'actual_strategy_match', 'actual_strategies'))
+    fields.extend(('raw_counts', 'count_evidence', 'feature_level', 'screen_seconds'))
+    if any(row["decision"] in ("uncertain", "unverified") for row in decisions):
+        fields.insert(2, "verification_issue")
+    review_fields = [*fields, 'reason']
+    if library_strategies:
+        review_fields.append('actual_strategy_reason')
+    table = []
+    for row in decisions:
+        values = {key: row[key] for key in ('gse', 'decision')}
+        values['reason'] = screening_rationale(row)
+        proof = row.get('count_verification', {})
+        values["feature_level"] = proof.get("feature_level", "unknown") if proof.get("status") == "present" else ""
+        values["screen_seconds"] = times.get(row["gse"], {}).get("elapsed")
+        if "verification_issue" in fields:
+            values["verification_issue"] = ""
+            if row["decision"] in ("uncertain", "unverified"):
+                issue = row["reason"]
+                if row.get("count_status") in ("lookup_failed", "unverified"):
+                    issue = proof.get("verification_issue") or proof.get("detail") or issue
+                values["verification_issue"] = " ".join(issue.split())
+        if library_strategies:
+            check = row.get('strategy_check', {})
+            default_status = ('Not checked' if row.get('raw_counts') == 'Not available'
+                              or row.get('screening_method') == 'sample_exclusion_v1' else 'unverified')
+            actual = row.get('actual_strategy_check', {})
+            values.update(library_strategy_match=check.get('status', default_status),
+                          matching_gsm=check.get('gsm', ''),
+                          actual_strategy_match=actual.get('status', default_status),
+                          actual_strategies='; '.join(actual.get('strategies', [])),
+                          actual_strategy_reason=actual.get('reason', ''),
+                          actual_strategy_evidence=json.dumps(actual.get('evidence', []), ensure_ascii=False))
+        values.update(raw_counts=row.get('raw_counts', 'Not checked'),
+                      count_evidence=row.get('count_evidence', ''))
+        table.append(values)
+    visible_rows = filter_outcome(table, outcome)
+    heading = outcome or "All screened studies"
+    st.markdown(f"**{heading} ({len(visible_rows):,})**")
+    for visible in visible_rows:
+        proof = rows[visible['gse']].get('count_verification', {})
+        expected, observed = proof.get('expected_samples'), proof.get('observed_samples')
+        if visible['decision'] == 'include' and None not in (expected, observed) and expected != observed:
+            st.warning(f"{visible['gse']} passed screening, but the count preview has {observed} columns "
+                       f"for {expected} GEO samples. Check the column-to-sample mapping before analysis.")
+    row_styles = {
+        'include': 'background-color: #e1f2e7; color: #216547',
+        'exclude': 'background-color: #fbe8e9; color: #8b2835',
+        'uncertain': 'background-color: #fff3cd; color: #745800',
+        'unverified': 'background-color: #fff3cd; color: #745800',
+    }
+    visible_fields = review_fields if show_rationale else fields
+    styled_table = pd.DataFrame(visible_rows, columns=visible_fields).style.apply(
+        lambda row: [row_styles.get(row['decision'], '')] * len(row), axis=1,
+    )
+    st.dataframe(styled_table, hide_index=True, width="stretch", height=min(440, 38 + 35 * max(1, len(visible_rows))), column_config={
+        'library_strategy_match': 'Reported strategy match', 'matching_gsm': 'Matching reported GSM',
+        'actual_strategy_match': 'Actual strategy match', 'actual_strategies': 'Inferred strategies',
+        'actual_strategy_reason': 'Actual strategy rationale',
+        'raw_counts': st.column_config.TextColumn(
+            'Counts', help='Available includes verified raw integer counts and RSEM expected counts. '
+                           'Not checked means count verification was turned off or skipped after an early exclusion.',
+        ),
+        'count_evidence': 'Count evidence', 'reason': 'Screening rationale',
+        'feature_level': st.column_config.TextColumn(
+            'Feature level', help='Check transcript or mixed counts separately before gene-level analysis.'),
+        'screen_seconds': st.column_config.NumberColumn('Time (s)', format='%.2f'),
+        'verification_issue': st.column_config.TextColumn('Why review is needed', width='large'),
+    })
+    if show_rationale and visible_rows:
+        with st.expander("Study rationale and GEO evidence"):
+            gse = st.selectbox("Study", [row['gse'] for row in visible_rows], key="crc_rationale_study")
+            row = rows[gse]
+            effective = effective_screening_row(state, gse)
+            st.text(screening_rationale(effective))
+            if row.get('screening_method') == 'sample_exclusion_v1':
+                st.caption(f"Stopped at sample {row['samples_checked']} in the disease check. "
+                           "Skipped count verification and model assessment.")
+            elif row.get('screening_method') == 'sample_design_v1':
+                st.caption("The sample characteristics and overall design agree. SiftGeo verified the "
+                           "cell line identities locally and did not use the study summary for eligibility.")
+            if effective['decision'] != row['decision']:
+                st.caption(f'Original screening: {screening_rationale(row)}')
+            if proof := row.get("count_verification"):
+                st.caption(f"Count type and verification level · {proof['unit']} · {proof['level']}")
+                if proof["missing_samples"]:
+                    st.warning("Missing matrix columns for " + ", ".join(proof["missing_samples"]))
+                if proof["unresolved_columns"]:
+                    st.caption("Author column labels require manual mapping to GSM accessions.")
+                st.text(proof["detail"])
+            evidence = row.get('evidence', [])
+            if evidence:
+                st.dataframe([
+                    {'Accession': item['gsm'] or gse, 'GEO field': item['field'].replace('_', ' '),
+                     'Excerpt': item['quote']} for item in evidence
+                ], hide_index=True, width="stretch", column_config={
+                    'Excerpt': st.column_config.TextColumn(width='large'),
+                })
+            else:
+                st.caption("No GEO evidence was recorded for this decision.")
+            if actual := row.get('actual_strategy_check'):
+                st.markdown("**Actual sequencing strategy evidence**")
+                st.caption(f"{actual['status'].capitalize()}: {actual['reason']}")
+                if actual['evidence']:
+                    st.dataframe([
+                        {'Strategy': item['strategy'], 'Accession': item['gsm'] or gse,
+                         'GEO field': item['field'].replace('_', ' '), 'Excerpt': item['quote']}
+                        for item in actual['evidence']
+                    ], hide_index=True, width="stretch", column_config={
+                        'Excerpt': st.column_config.TextColumn(width='large'),
+                    })
+    render_uncertain_review(candidates, state, expanded=outcome == 'Needs review')
+    accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
+    if accepted:
+        st.download_button("Download accepted accessions (CSV)", disabled=runs.overlap_pending(discovery),
+                           data="gse\n" + "\n".join(accepted) + "\n",
+                           file_name="geo_crc_relevant_candidates.csv" if check_counts else "geo_crc_candidates_counts_unchecked.csv",
+                           mime="text/csv", on_click="ignore")
+    audit = StringIO(newline='')
+    stage_fields = ['metadata_seconds', 'counts_seconds', 'relevance_seconds', 'model_setup_seconds', 'model_wait_seconds',
+                    'model_response_seconds', 'model_calls', 'input_tokens', 'output_tokens',
+                    'model_corrections', 'transport_retries', 'rate_limits', 'model_cache_hits']
+    audit_fields = [*review_fields, *stage_fields, 'check_raw_counts', 'decision_source', 'automated_decision', 'automated_reason',
+                    'count_verification', 'cohort_evidence']
+    if library_strategies:
+        audit_fields.append('actual_strategy_evidence')
+    writer = csv.DictWriter(audit, fieldnames=audit_fields)
+    writer.writeheader()
+    writer.writerows({**row, 'decision_source': 'manual' if row['decision'] != rows[row['gse']]['decision'] else 'automated',
+                      **{k: times.get(row['gse'], {}).get(k.removesuffix('_seconds')) for k in stage_fields},
+                      'check_raw_counts': check_counts, 'automated_decision': rows[row['gse']]['decision'],
+                      'automated_reason': rows[row['gse']]['reason'],
+                      'count_verification': json.dumps(rows[row['gse']].get("count_verification", {})),
+                      'cohort_evidence': json.dumps(rows[row['gse']].get("evidence", []))}
+                     for row in table)
+    st.download_button("Download screening review (CSV)", data=audit.getvalue(),
+                       file_name="geo_crc_relevance_review.csv", mime="text/csv", on_click="ignore")
+
+    # Only the just-finished button press can start a billable review.
+    if save_batch and accepted:
+        batch = state["batches"][-1]
+        return not batch["interrupted"] and not set(accepted).isdisjoint(batch["selected"])
+    return False
 
 
 def prepare_catalog_preview(included, retained, classifier, *, previous=None, history=None):
@@ -749,21 +728,26 @@ def render_condition_review(preview, retained):
                 st.rerun()
 
 
-def render_catalog_preview(candidates, state):
+def render_catalog_preview(candidates, state, *, auto_prepare, updates):
     included = tuple(gse for gse in candidates if gse in state['rows']
                      and effective_screening_row(state, gse)['decision'] == 'include')
     if not included:
+        st.info("No accepted studies to annotate.")
         return
 
     with st.container(key="catalog_preview_panel"):
-        section_header("Review studies and samples", "DRAFT")
-        st.caption("The LLM uses GEO study and sample metadata to assign groups, interventions and study details. "
-                   "Curated publication excerpts can support replicate calls. "
-                   "Each uncached study uses a billable request and may need one more to repair citations. "
-                   "Validated results are reused in this session.")
         preview = state.get('catalog_preview')
         history = review_timing.history_for(state)
-        if st.button("Prepare review tables", key="prepare_catalog_preview", icon=":material/table_view:"):
+        action = st.empty()
+        def prepare_button():
+            label = "Retry annotations" if preview and preview.get("annotation_errors") else "Prepare review tables"
+            return action.button(label, key="prepare_catalog_preview", icon=":material/table_view:",
+                                 help="Reuses validated annotations. New OpenAI requests can incur charges.")
+
+        ready = (preview and preview["accessions"] == included and not state.get("changed_studies")
+                 and not preview.get("annotation_errors") and preview.get("intervention_version") == interventions.MODEL_VERSION
+                 and "annotations" in preview and all("conditions_by_gsm" in row for row in preview["annotations"].values()))
+        if auto_prepare or (not ready and prepare_button()):
             classifier = None
             try:
                 classifier = geo.make_condition_classifier('review')
@@ -788,16 +772,22 @@ def render_catalog_preview(candidates, state):
                             screening.collect_provenance(state, classifier)
                         return discovery, state
                     jobs.start(background)
-                with st.spinner("Preparing review tables", show_time=True):
+                with updates, st.spinner("Preparing review tables", show_time=True):
                     preview = prepare_catalog_preview(included, state['metadata'], classifier,
                                                       previous=preview or state.get("previous_preview"), history=history)
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
                 screening.collect_provenance(state, classifier)
                 state.setdefault("annotation_failures", []).append({"error": str(error), "time": runs.utc()})
                 checkpoint(state)
-                st.error(f"Could not prepare the review tables. {error}")
+                updates.error(f"Could not prepare the review tables. {error}")
+                if auto_prepare:
+                    prepare_button()
             else:
                 screening.collect_provenance(state, classifier)
+                if not preview.get("annotation_errors"):
+                    action.empty()
+                elif auto_prepare:
+                    prepare_button()
                 state['catalog_preview'] = preview
                 state.pop('changed_studies', None)
                 state.pop("previous_preview", None)
@@ -812,24 +802,23 @@ def render_catalog_preview(candidates, state):
             if history and history[-1]["status"] in ("Failed", "Cancelled"):
                 st.warning("The latest preparation did not finish. These tables are from the previous draft.")
             if errors := preview.get('annotation_errors'):
-                st.warning("Some annotations failed. These studies remain eligible but are missing from the draft. "
-                           "Preparing the tables again retries failed studies and reuses validated cached annotations.")
+                updates.warning("Some annotations failed. Open Review tables to retry them.")
                 st.dataframe([{"GEO accession": gse, "Annotation error": reason} for gse, reason in errors.items()],
                              hide_index=True, width="stretch")
             if notes := preview.get("interpretation_notes"):
-                with st.expander("Reported condition labels and interpretation", expanded=True):
+                with st.expander("Reported condition labels and interpretation"):
                     for accession, note in notes.items():
                         st.caption(f"{accession} · {note}")
+            condition_notice = st.empty()
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"
-                st.warning(f"{count:,} {label} held for review because GEO metadata could not establish interpretable conditions for all samples.")
+                condition_notice.warning(f"{count:,} {label} held for review. GEO did not establish conditions for all samples.")
             if preview['condition_reviews']:
                 render_condition_review(preview, state['metadata'])
             if not preview['studies']:
                 st.info("No validated study rows are ready for review.")
                 return
-            st.caption("Review the proposed study and sample rows below.")
             hidden = geo.RETIRED_STUDY_FIELDS.union({'count_status', 'count_terms'})
             review.render_tables(preview, hidden)
         elif preview:
@@ -861,24 +850,6 @@ def recommended_strategies(sources, recommendations):
     return frozenset().union(*(recommendations[source] for source in sources))
 
 
-def strategy_selector_options(recommended, current_values):
-    """Narrow menus at all levels while preserving previously chosen selectors."""
-    if recommended is None:
-        return ALL_STRATEGY_SELECTORS.copy(), []
-    visible_groups = {
-        group for groups in GEO_LIBRARY_STRATEGY_GROUPS.values()
-        for group, strategies in groups.items() if recommended.intersection(strategies)
-    }
-    visible_categories = {SUBCATEGORY_PARENTS[group] for group in visible_groups}
-    visible = dict(zip(STRATEGY_KEYS, (visible_categories, visible_groups, recommended)))
-    options, retained = {}, []
-    for key, all_values in ALL_STRATEGY_SELECTORS.items():
-        selected = set(current_values.get(key, ()))
-        options[key] = tuple(value for value in all_values if value in visible[key] or value in selected)
-        retained.extend(value for value in all_values if value in selected and value not in visible[key])
-    return options, retained
-
-
 def assay_label(assay):
     """Resolve a CLI assay spelling to its Streamlit option without changing the recorded query."""
     return next((value for value in GEO_SERIES_TYPES if value.casefold() == assay.casefold()), assay)
@@ -895,40 +866,22 @@ def widget_defaults(config_path=DEFAULT_SEARCH_CONFIG):
         "search_experiment_type": assay,
         "search_terms": resolved["search_terms"],
         "search_library_source": resolved.get("library_source", []),
-        **{key: [] for key in STRATEGY_KEYS},
+        STRATEGY_KEY: list(resolved.get("library_strategy", [])),
         SHOW_ALL_STRATEGIES_KEY: False,
         "search_limit": resolved.get("limit", DEFAULT_LIMIT),
     }
-    # Preserve the original granularity of any saved strategy selectors.
-    selector_levels = {
-        normalize_seq_text(value): (key, value)
-        for key, values in zip(STRATEGY_KEYS, (MAJOR_CATEGORIES, SUBCATEGORY_PARENTS, NATIVE_STRATEGIES))
-        for value in values
-    }
-    saved = raw.get("library_strategy") or []
-    for selector in [saved] if isinstance(saved, str) else saved:
-        key, label = selector_levels[normalize_seq_text(selector)]
-        if label not in defaults[key]:
-            defaults[key].append(label)
     return defaults
 
 
 def draft_configuration(values, *, accession=None):
     """Build a YAML-compatible draft and validate it with the discovery script."""
     terms = [accession] if accession else list(dict.fromkeys(term.strip() for term in values["search_terms"] if term.strip()))
-    categories, groups, exact = (values[key] for key in STRATEGY_KEYS)
-    selected_exact = set(exact)
-    narrowed_groups = {group for group_map in GEO_LIBRARY_STRATEGY_GROUPS.values()
-                       for group, strategies in group_map.items() if selected_exact.intersection(strategies)}
-    narrowed_categories = {SUBCATEGORY_PARENTS[group] for group in set(groups) | narrowed_groups}
-    selectors = [*(category for category in categories if category not in narrowed_categories),
-                 *(group for group in groups if group not in narrowed_groups), *exact]
     draft = {
         "species": values["search_species"].strip(),
         "assay": values["search_experiment_type"],
         "search_terms": terms,
         "library_source": list(values["search_library_source"]),
-        "library_strategy": selectors,
+        "library_strategy": list(values[STRATEGY_KEY]),
     }
     return draft, validate_search_config(draft)
 
@@ -957,6 +910,10 @@ def section_header(title, scope=None):
     )
 
 
+def results_page():
+    return st.Page(render_results, title="Results", url_path="screening_results")
+
+
 def render():
     st.set_page_config(
         page_title="SiftGeo | CRC Study Atlas",
@@ -968,18 +925,31 @@ def render():
 
     search_page = st.Page(render_workspace, title="Search", default=True)
     guide_page = st.Page(lambda: how_it_works.render(search_page), title="How it works", url_path="how-it-works")
-    page = st.navigation([search_page, guide_page], position="hidden")
+    results = results_page()
+    page = st.navigation([search_page, results, guide_page], position="hidden")
     with st.container(key="sift_discovery"):
         with st.container(horizontal=True, vertical_alignment="center",
                           horizontal_alignment="distribute", key="sift_header"):
             st.html(landing.WORDMARK, width="content")
             with st.container(horizontal=True, width="content", vertical_alignment="center", key="sift_links"):
                 st.page_link(search_page)
+                st.page_link(results)
                 st.page_link(guide_page)
                 st.html(landing.ATLAS_LINK, width="content")
         if page.url_path == guide_page.url_path:
-            st.session_state["visited_workflow_guide"] = True
+            page.run()
+            return
+        if jobs.active(DISCOVERY_RESULT_KEY, RELEVANCE_RESULT_KEY):
+            return
+        jobs.restore_inputs()
+        load_checkpoint()
+        # A background batch can finish while the researcher is on another page.
+        finished = "_outcomes_requested_at" in st.session_state.get(RELEVANCE_RESULT_KEY, {})
+        if page.url_path != results.url_path and ("_launch_screen" in st.session_state or finished):
+            jobs.save_inputs()
+            st.switch_page(results)
         page.run()
+        jobs.save_inputs()
 
 
 def restore_workspace(path):
@@ -995,6 +965,14 @@ def restore_workspace(path):
                    "search_library_source": config["library_source"],
                    "search_strategy_native": config["library_strategy"], SHOW_ALL_STRATEGIES_KEY: True}
         result["run"]["widgets"] = widgets
+    # Older checkpoints may have selected whole strategy families. Their resolved
+    # config records the precise values used by discovery, including any narrowing.
+    if old["config"] and ("search_strategy_categories" in widgets or "search_strategy_subcategories" in widgets):
+        widgets = {**widgets, STRATEGY_KEY: list(old["config"]["library_strategy"])}
+        widgets.pop("search_strategy_categories", None)
+        widgets.pop("search_strategy_subcategories", None)
+        result["run"]["widgets"] = widgets
+    state.pop("_outcomes_requested_at", None)
     for key, value in widgets.items():
         if key.startswith("search_"):
             st.session_state[key] = value
@@ -1004,9 +982,7 @@ def restore_workspace(path):
     checkpoint(state)
 
 
-def render_workspace():
-    if jobs.active(DISCOVERY_RESULT_KEY, RELEVANCE_RESULT_KEY):
-        return
+def load_checkpoint():
     if (path := os.getenv("SIFTGEO_RESUME")) and not st.session_state.get("resume_loaded"):
         try:
             restore_workspace(path)
@@ -1014,27 +990,72 @@ def render_workspace():
             st.error(f"Could not resume the verified run. {error}")
             st.stop()
         st.session_state["resume_loaded"] = True
-    # Streamlit removes page-specific widgets when navigating. Keep the editable
-    # settings so opening the guide mid-review preserves the researcher's work.
-    if st.session_state.pop("visited_workflow_guide", False):
-        for key, value in st.session_state.get("saved_workspace_inputs", {}).items():
-            if key not in st.session_state:
-                st.session_state[key] = value
+
+
+def render_workspace():
     with st.container(key="sift_workspace"):
+        landing.render_intro()
         with st.container(key="sift_query"):
-            st.html(landing.SEARCH_INTRO)
             search = render_search_form()
         if search is not None:
             with st.container(key="sift_results"):
                 render_search_results(*search)
-        with st.container(key="sift_guide"):
-            landing.render_guide()
-    review_controls = {RELEVANCE_LIMIT_KEY, CHECK_COUNTS_KEY, "show_crc_screening_rationale", "crc_manual_review_study",
-                       "crc_rationale_study"}
-    st.session_state["saved_workspace_inputs"] = {
-        key: value for key, value in st.session_state.items()
-        if key.startswith("search_") or key in review_controls
-    }
+
+
+def run_record(result):
+    with st.expander("Run record and reviewer"):
+        st.text_input("Reviewer ID (optional)", key="reviewer")
+        st.caption("Private checkpoint with metadata, model responses and review evidence. Save before refreshing.")
+        if data := st.session_state.get("checkpoint_bytes"):
+            st.download_button("Download private checkpoint", data=data,
+                               file_name=f"siftgeo-{result['run']['run_id']}.zip",
+                               mime="application/zip", on_click="ignore")
+
+
+def render_results():
+    result = st.session_state.get(DISCOVERY_RESULT_KEY)
+    state = st.session_state.get(RELEVANCE_RESULT_KEY)
+    request = st.session_state.pop("_launch_screen", None)
+    if not result or not state:
+        st.info("No screening results yet. Screen studies on the Search page to see them here.")
+        return
+    strategies = result.get("library_strategies", ())
+    state = screening_workspace(result, strategies, state.get("check_raw_counts", True))
+    if not state:
+        return
+    if request:
+        requested_at, selected = request
+        try:
+            classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
+        except (OSError, ValueError) as error:
+            st.error(f"Study screening could not start: {error}")
+            return
+        with st.spinner("Screening studies", show_time=True):
+            screen_relevance_candidates(selected, classifier, state, library_strategies=strategies,
+                                        library_sources=result.get("library_sources", ()), discovery=result,
+                                        requested_at=requested_at)
+    if not state["rows"]:
+        if finish_screen_timer(state):
+            checkpoint(state)
+        st.info("No screening results yet. Screen studies on the Search page to see them here.")
+        return
+    with st.container(key="sift_workspace"):
+        landing.results_intro(len(state["rows"]), len(result["candidates"]), state["check_raw_counts"])
+        updates = st.container()
+        outcomes, tables, details = st.tabs(["Screening", "Review tables", "Run details"])
+        with outcomes:
+            auto = render_screen_results(result, state, strategies)
+        with tables:
+            render_catalog_preview(result["candidates"], state, auto_prepare=auto, updates=updates)
+        with details:
+            run_record(result)
+        if runs.overlap_pending(result):
+            retrieval_controls(result)
+        else:
+            with details:
+                retrieval_controls(result)
+        with details:
+            render_read_overlap(result)
 
 
 def matches_search(result, query, limit, sources, strategies):
@@ -1111,6 +1132,7 @@ def render_search_form():
         st.stop()
 
     def reset_defaults():
+        st.session_state.pop("saved_workspace_inputs", None)
         st.session_state.pop("study_accession", None)
         st.session_state["search_background"] = False
         st.session_state["search_defer_overlap"] = True
@@ -1125,13 +1147,17 @@ def render_search_form():
         if key not in st.session_state:
             st.session_state[key] = list(value) if isinstance(value, list) else value
 
-    direct = st.container()
     with st.container(key="gse_panel"):
-        st.multiselect(
-            "Search terms", options=defaults["search_terms"], key="search_terms",
-            accept_new_options=True, placeholder="Add a search term and press Enter",
-            help="Search terms are joined with OR. Organism and experiment type are applied as AND filters.",
-        )
+        terms = st.session_state["search_terms"]
+        summary = "Colorectal cancer" if terms and terms[0].lower() == "colorectal cancer" else "Search terms"
+        suffix = "keyword" if len(terms) == 1 else "keywords"
+        with st.expander(f"{summary} · {len(terms)} {suffix}", expanded=not terms, icon=":material/manage_search:",
+                         key="keyword_panel"):
+            st.multiselect(
+                "Search terms", options=defaults["search_terms"], key="search_terms",
+                accept_new_options=True, placeholder="Add a term and press Enter",
+                help="GEO matches any of these terms, subject to the filters below.",
+            )
         organism, assay, maximum = st.columns([1.15, 2.25, 1], gap="medium")
         with organism:
             st.text_input("Species / organism", key="search_species", placeholder="Homo sapiens")
@@ -1140,64 +1166,31 @@ def render_search_form():
             st.selectbox("Experiment type", choices, key="search_experiment_type")
         with maximum:
             limit = st.number_input(
-                "Maximum new studies", min_value=1, max_value=10000, step=1, key="search_limit",
-                help="Maximum number of new GEO accessions returned after skipping studies already in CRC Atlas.",
+                "Study limit", min_value=1, max_value=10000, step=1, key="search_limit",
+                help="Maximum number of new studies after skipping those already in CRC Atlas.",
             )
-
-    with st.expander("Library filters", expanded=False, key="gsm_panel"):
-        st.caption("Run GEO search checks the reported library source and strategy for every sample. "
-                   "Only studies matching all selected fields appear in discovery results.")
-        sources = st.multiselect(
+        source, strategy = st.columns(2, gap="medium")
+        sources = source.multiselect(
             "Library source", GEO_LIBRARY_SOURCES, key="search_library_source",
-            format_func=source_label, placeholder="Any library source",
-            help="Select one or more reported GSM library sources. Leave blank for no source filter.",
+            format_func=source_label, placeholder="Any source",
+            help="Every sample must match one of the selected sources.",
         )
-        st.markdown("**Library strategy**")
-        show_all = st.checkbox("Show all strategies", key=SHOW_ALL_STRATEGIES_KEY,
-                               help="Display the entire GEO vocabulary, including values outside the curated recommendations.")
         recommended = recommended_strategies(sources, recommendations)
-        narrowed = recommended is not None and not show_all
-        menu_values = recommended if narrowed else None
-        options, retained = strategy_selector_options(menu_values, st.session_state)
-        if narrowed:
-            st.caption(f"**{len(recommended)} of {len(NATIVE_STRATEGIES)} strategies recommended** for your selected sources. "
-                       "Knowledge-based guidance, not an NCBI compatibility rule.")
-        elif show_all:
-            st.caption(f"All {len(NATIVE_STRATEGIES)} strategies are available; recommendations are overridden.")
-        elif sources:
-            st.caption(f"A selected source has no curated recommendation. All {len(NATIVE_STRATEGIES)} strategies remain available.")
-        else:
-            st.caption(f"Choose a library source to narrow recommendations. All {len(NATIVE_STRATEGIES)} strategies are available.")
-        if retained:
-            st.warning("Existing selections outside the recommendations have been retained: " + ", ".join(retained) + ".")
-        st.caption("An exact strategy narrows its subcategory, and a subcategory narrows its major category. "
-                   "Selections in separate branches are alternatives.")
-        categories, groups = st.columns(2)
-        with categories:
-            st.multiselect("Major category", options[STRATEGY_KEYS[0]], key=STRATEGY_KEYS[0],
-                           placeholder="Choose a major category")
-        with groups:
-            st.multiselect("Subcategory", options[STRATEGY_KEYS[1]], key=STRATEGY_KEYS[1],
-                           placeholder="Choose a subcategory",
-                           help="Choose a biological subcategory, such as Conventional RNA-seq.")
-        st.multiselect("Exact GEO library strategy", options[STRATEGY_KEYS[2]], key=STRATEGY_KEYS[2],
-                       placeholder="Choose individual strategies, e.g. RNA-Seq or scRNA-seq")
-        browse_values = recommended if narrowed else set(NATIVE_STRATEGIES)
-        browse_rows = [
-            {"Category": category, "Subcategory": group,
-             "Reported strategy": ", ".join(value for value in strategies if value in browse_values)}
-            for category, group_map in GEO_LIBRARY_STRATEGY_GROUPS.items()
-            for group, strategies in group_map.items()
-            if browse_values.intersection(strategies)
-        ]
-        with st.expander(f"Browse {len(browse_values)} recommended strategies" if narrowed
-                         else f"Browse all {len(NATIVE_STRATEGIES)} strategies"):
-            st.caption(f"{len({row['Category'] for row in browse_rows})} major categories · {len(browse_rows)} subcategories")
-            st.table(browse_rows)
+        with strategy:
+            field = st.container()
+            show_all = recommended is None or st.checkbox("Show all strategies", key=SHOW_ALL_STRATEGIES_KEY)
+            selected = st.session_state[STRATEGY_KEY]
+            options = [s for s in NATIVE_STRATEGIES if show_all or s in recommended or s in selected]
+            field.multiselect("Exact GEO library strategy", options, key=STRATEGY_KEY,
+                              placeholder="Any strategy",
+                              help="Every sample must match a selected strategy. Leave empty for any strategy.")
+            if not show_all and (extra := [s for s in selected if s not in recommended]):
+                st.warning("Existing selections outside the recommendations: " + ", ".join(extra))
 
+    direct, settings, preview = st.columns(3, gap="small")
     query = None
     search_error = None
-    with st.expander("Search preview", expanded=False, key="review_panel"):
+    with preview.popover("Search preview", icon=":material/code:", width="stretch"):
         try:
             draft, resolved = draft_configuration(st.session_state)
         except ValueError as error:
@@ -1234,20 +1227,19 @@ def render_search_form():
 
     if search_error is not None:
         st.warning(search_error)
-    with st.expander("Execution options"):
+    with settings.popover("Execution options", icon=":material/tune:", width="stretch"):
+        st.caption("Results stay in this session. Download a checkpoint before refreshing.")
         st.checkbox("Run in background", key="search_background",
                     help="Monitor or cancel discovery, read checks, screening and annotation while they run.")
-        st.checkbox("Defer read overlap until export", key="search_defer_overlap", value=True,
+        st.session_state.setdefault("search_defer_overlap", True)
+        st.checkbox("Defer read overlap until export", key="search_defer_overlap",
                     help="Screen and prepare review tables first. Use Check read overlap before exporting. "
                          "Clear this option before searching to run the check automatically after screening.")
-    with direct.expander("Add a study by GEO accession", icon=":material/add:"):
-        st.caption("Add one public study to this run without a keyword search. Organism, experiment type "
-                   "and library filters still apply. Screening is a separate step.")
+    with direct.popover("Add a study", icon=":material/add:", width="stretch"):
+        st.caption("The current organism, experiment type and library filters apply.")
         with st.form("add_study_form", border=False):
-            entry, submit = st.columns([3, 1], vertical_alignment="bottom")
-            value = entry.text_input("GEO Series ID or link", key="study_accession",
-                                     placeholder="GSE138202 or an NCBI GEO link", max_chars=512)
-            add = submit.form_submit_button("Add study", key="add_study", width="stretch")
+            value = st.text_input("GEO Series ID or link", key="study_accession", placeholder="GSE138202", max_chars=512)
+            add = st.form_submit_button("Add study", key="add_study", width="stretch")
         if add:
             try:
                 with st.spinner("Checking GEO and CRC Atlas…"):
@@ -1262,8 +1254,7 @@ def render_search_form():
         run_search = st.button("Run GEO search", key="run_search", type="primary",
                                icon=":material/search:", disabled=query is None)
         st.button("Reset defaults", key="reset_search", type="tertiary", on_click=reset_defaults)
-    st.caption("Results and cached checks stay in this session. Download a checkpoint before refreshing "
-               "if you want to keep your work. A new session may repeat billable requests.")
+
     if query is None:
         current = st.session_state.get(DISCOVERY_RESULT_KEY)
         if not current or not current.get("manual_only"):
@@ -1323,20 +1314,12 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
     if result:
         if matches_search(result, *search_parameters):
             render_discovery_results(result)
-            with st.expander("Run record and reviewer"):
-                st.text_input("Reviewer ID (optional)", key="reviewer")
-                st.caption("Keep the checkpoint private. It includes retained metadata, model responses and curator evidence.")
-                download = st.empty()
-            overlap_panel = st.container()
             if not result.get("pending_stage"):
                 render_relevance_screen(result, library_strategies=library_strategies)
-            with overlap_panel:
+            with st.expander("Read overlap", expanded=bool(result.get("pending_stage"))):
                 retrieval_controls(result)
                 render_read_overlap(result)
-            if data := st.session_state.get("checkpoint_bytes"):
-                download.download_button("Download private checkpoint", data=data,
-                                         file_name=f"siftgeo-{result['run']['run_id']}.zip",
-                                         mime="application/zip", on_click="ignore")
+            run_record(result)
         else:
             st.info("Your search parameters have changed. Run GEO search again to refresh the results.")
 

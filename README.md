@@ -8,7 +8,7 @@ SiftGeo helps colorectal cancer researchers find studies in the [Gene Expression
 
 In a pilot search for human colorectal cancer studies, SiftGeo found ten candidates that weren’t yet in CRC Atlas. Every sample listed **RNA-Seq** as its library strategy. How many studies would pass screening for bulk RNA-seq?
 
-The search below shows **Transcriptomic** as the library source and **RNA-Seq** as the exact strategy under **Transcriptomics**.
+The pilot used **Transcriptomic** as the library source and **RNA-Seq** as the exact strategy. The screenshot shows the earlier search layout.
 
 ![SiftGeo search for ten human studies with Transcriptomic as the library source, Transcriptomics as the major category and RNA-Seq as the exact GEO library strategy.](docs/images/search.jpg)
 
@@ -24,6 +24,8 @@ All ten sample records in this series identified **acute myeloid leukemia (AML)*
 
 ![SiftGeo’s screening rationale for GSE302061. All profiled samples were from acute myeloid leukemia.](docs/images/evidence.jpg)
 
-*Searching GEO does not use OpenAI. Screening and preparing review tables can incur API charges.*
+Screening now opens **Results** and prepares study and sample tables for accepted studies automatically. The screening decisions and review tables appear in separate tabs.
+
+*Searching GEO does not use OpenAI. Screening and annotation can incur API charges.*
 
 [Technical guide](docs/technical-guide.md) · [Validation guide](docs/validation.md)

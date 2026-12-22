@@ -863,6 +863,11 @@ def test_screen_wait_includes_overlap_and_chart_and_freezes_on_rerun(background,
     monkeypatch.setattr(sra, "lookup_runinfo", overlap)
     monkeypatch.setattr(catalog, "read_overlap_catalog", lambda **kw: {})
     monkeypatch.setattr(ui.st, "altair_chart", enqueue)
+    annotation = Mock(
+        provenance=[], **{"classify_with_samples.side_effect": ValueError("No annotation fixture")}
+    )
+    monkeypatch.setattr(geo, "make_condition_classifier", lambda mode: annotation)
+    monkeypatch.setattr(catalog, "preview_inputs", lambda *args: (set(), {}))
     downloads = Mock(wraps=ui.st.download_button)
     monkeypatch.setattr(ui.st, "download_button", downloads)
     monkeypatch.setattr(runs, "download_bytes", archive)
@@ -872,7 +877,8 @@ def test_screen_wait_includes_overlap_and_chart_and_freezes_on_rerun(background,
     test.checkbox(key=ui.CHECK_COUNTS_KEY).uncheck().run()
     test.checkbox(key="search_background").set_value(background).run()
     test.button(key="check_crc_relevance").click().run()
-    if ui.jobs.JOB in test.session_state:
+    test.switch_page("app/screening_results.py")
+    while ui.jobs.JOB in test.session_state:
         test.session_state[ui.jobs.JOB].future.result(timeout=6)
         test.run()
     assert not test.exception and not test.error
@@ -909,7 +915,8 @@ def test_screen_wait_includes_overlap_and_chart_and_freezes_on_rerun(background,
         test.toggle(key="show_crc_screening_rationale").set_value(True).run()
         assert test.button(key="clear_screening_outcome").label == "Show all studies"
     assert any("**Screening time** · 41.5 s" in m.value for m in test.markdown)
-    assert sequence.count("checkpoint") == 1
+    assert sequence.count("checkpoint") == 2  # Screening and annotation, once each.
+    annotation.classify_with_samples.assert_called_once()
     classifier.classify_relevance.assert_called_once()
 
 
@@ -948,10 +955,11 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
         test.button(key="run_search").click().run()
         test.checkbox(key=ui.CHECK_COUNTS_KEY).set_value(check_counts).run()
         test.checkbox(key="search_background").check().run()
-        for key in ("check_crc_relevance", "prepare_catalog_preview", "finish_retrieval"):
+        for key in ("check_crc_relevance", "finish_retrieval"):
             test.button(key=key).click().run()
             assert not test.exception
-            if ui.jobs.JOB in test.session_state:
+            test.switch_page("app/screening_results.py")
+            while ui.jobs.JOB in test.session_state:
                 test.session_state[ui.jobs.JOB].future.result(timeout=6)
                 test.run()
             assert not test.exception and not test.error
@@ -960,10 +968,10 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
             assert state["check_raw_counts"] is check_counts
             assert "overlap_elapsed" not in state["screen_timing"]
             assert state["screen_timing"]["outcomes_elapsed"] >= state["screen_timing"]["elapsed"]
-            assert test.checkbox(key=ui.CHECK_COUNTS_KEY).value is check_counts
+            assert test.session_state["saved_workspace_inputs"][ui.CHECK_COUNTS_KEY] is check_counts
             status, files = runs.results(search, state)
             assert state["rows"]["GSE1"]["decision"] == "include"
-            if key == "prepare_catalog_preview":
+            if key == "check_crc_relevance":
                 assert status == "partial"
                 assert search["overlap_scope"] == "eligible"
                 assert search["overlap_candidates"] == ["GSE1"]
@@ -978,6 +986,46 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
         assert len(state["review_attempts"]) == 1
         classifier.classify_relevance.assert_called_once()
         annotation.classify_with_samples.assert_called_once()
+
+
+def test_cancelled_screen_does_not_start_review_even_if_last_request_completes():
+    waiting, release = Event(), Event()
+
+    def classify(*args, **kwargs):
+        waiting.set()
+        assert release.wait(10)
+        return {"decision": "include", "reason": "CRC"}
+
+    model = Mock(model="offline", provenance=[])
+    model.classify_relevance.side_effect = classify
+    with (
+        patch.object(geo, "search_accessions", return_value=iter(["GSE1"])),
+        patch.object(ui, "discovery_geo_records", side_effect=records),
+        patch.object(ui.relevance, "candidate_study_and_samples", return_value=({"gse": "GSE1"}, [])),
+        patch.object(ui.relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=model),
+        patch.object(geo, "make_condition_classifier") as review,
+    ):
+        test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=15).run()
+        test.button(key="run_search").click().run()
+        test.checkbox(key=ui.CHECK_COUNTS_KEY).uncheck().run()
+        test.checkbox(key="search_background").check().run()
+        try:
+            test.button(key="check_crc_relevance").click().run()
+            job = test.session_state[ui.jobs.JOB]
+            assert waiting.wait(5)
+            test.switch_page("app/screening_results.py")
+            test.button(key="cancel_job").click().run()
+            assert job.cancel.is_set()
+        finally:
+            release.set()
+        job.future.result(timeout=5)
+        test.run()
+        assert not test.exception
+        review.assert_not_called()
+        _, saved = runs.replay(test.session_state["checkpoint_bytes"])
+        assert saved["rows"]["GSE1"]["decision"] == "include"
+        assert saved["batches"][-1]["interrupted"]
+        assert not test.button(key="prepare_catalog_preview").disabled
 
 
 def test_streamlit_background_discovery_cancel_and_continue(monkeypatch):

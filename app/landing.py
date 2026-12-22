@@ -17,29 +17,17 @@ ATLAS_LINK = """
   </a>
 """
 
-SEARCH_INTRO = """
-<div class="sift-intro">
-  <h1>Find studies in <em>GEO.</em></h1>
-  <p>Find public datasets for colorectal cancer research. SiftGeo skips studies already in CRC Atlas.</p>
-</div>
-"""
-
-REVIEW_GUIDE = """
-<section class="sift-guide" aria-labelledby="sift-guide-title">
-  <h2 id="sift-guide-title">After the search</h2>
-  <dl>
-    <dt>Review matching studies</dt>
-    <dd>Download the new GEO accessions or select studies for eligibility screening.</dd>
-    <dt>Screen study eligibility</dt>
-    <dd>Check disease relevance, sequencing method and count availability. Select an outcome to review its studies.</dd>
-    <dt>Prepare study and sample tables</dt>
-    <dd>See group assignments, study details and the evidence for each annotation.</dd>
-  </dl>
-  <a href="https://www.ncbi.nlm.nih.gov/geo/info/geo_paccess.html" target="_blank" rel="noopener noreferrer">
-    GEO search documentation <span aria-hidden="true">↗</span>
-  </a>
+# The wave is decorative. Catalog totals always come from the connected Atlas.
+BANNER = """
+<section class="sift-banner">
+  <h1>{title}</h1>
+  <div class="sift-totals">{details}</div>
 </section>
 """
+
+
+def banner(title, details):
+    st.html(BANNER.format(title=title, details=details))
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -47,20 +35,20 @@ def hosted_counts():
     return supabase_catalog.counts()
 
 
-def render_guide():
+def render_intro():
     try:
         counts = hosted_counts()
     except OSError as error:
-        st.html('<h2 class="sift-catalog-title">CRC Atlas catalog</h2>')
+        banner("Find studies in <em>GEO</em>", "")
         st.error(str(error))
     else:
-        st.html(f"""
-            <section class="sift-catalog" aria-labelledby="sift-catalog-title">
-              <h2 id="sift-catalog-title" class="sift-catalog-title">CRC Atlas catalog</h2>
-              <dl class="sift-totals">
-                <div><dt>Saved studies</dt><dd>{counts['studies']:,}</dd></div>
-                <div><dt>Saved samples</dt><dd>{counts['samples']:,}</dd></div>
-              </dl>
-            </section>
+        banner("Find studies in <em>GEO</em>", f"""
+          <span>CRC Atlas catalog</span>
+          <strong>{counts['studies']:,} studies · {counts['samples']:,} samples</strong>
         """)
-    st.html(REVIEW_GUIDE)
+
+
+def results_intro(screened, total, check_counts):
+    mode = "Raw count verification on" if check_counts else "Raw counts unchecked"
+    banner("Screening <em>results</em>",
+           f"<span>{mode}</span><strong>{screened:,} of {total:,} studies screened</strong>")

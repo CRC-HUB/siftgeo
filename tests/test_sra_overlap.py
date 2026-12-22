@@ -260,6 +260,9 @@ class MetadataCacheTests(unittest.TestCase):
               patch.object(app.landing, 'hosted_counts', return_value={'studies': 2, 'samples': 2}),
               patch.object(app.supabase_catalog, 'saved_studies', return_value={'GSE9', 'GSE10'}),
               patch.object(app.supabase_catalog, 'read_overlap_catalog', return_value=cohort),
+              patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
+              patch.object(geo, 'make_condition_classifier', return_value=Mock(
+                  provenance=[], **{'classify_with_samples.side_effect': ValueError('No annotation fixture')})),
               patch.object(geo, 'search_accessions', return_value=iter(['GSE1', 'GSE2'])),
               patch.object(geo, 'fetch_series_and_samples', side_effect=lambda gse, pace: geo_metadata(gse)) as fetch,
               patch.object(sra, 'lookup_runinfo', side_effect=lookup) as run_lookup,

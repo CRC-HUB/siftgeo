@@ -63,8 +63,8 @@ REVIEW = """
 <section class="walkthrough-scene" aria-labelledby="review-title">
   <div class="walkthrough-copy">
     <h2 id="review-title">See which samples belong together.</h2>
-    <p>SiftGeo first checks the sample labels for each eligible study. The study row shows the
-      groups and the sample rows show which specimens belong to each group.</p>
+    <p>Screening opens Results and prepares review tables for accepted studies.
+      The Studies tab lists groups and the Samples tab shows which specimens belong to each group.</p>
     <p>The review tables show genetic changes, cell sorting, reporter assays, cell differentiation,
       co-culture and environmental exposures. “No intervention” means the comparison has no
       experimental manipulation. “Unknown” means the evidence is insufficient. Treatment status is recorded separately.

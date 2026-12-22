@@ -1,6 +1,6 @@
-/* One working surface. The query, results, and catalog notes share its edges. */
+/* Shared frame */
 [data-testid="stMainBlockContainer"] {
-  max-width: none;
+  max-width: 1380px;
   padding: 0 clamp(1rem, 3.4vw, 4.5rem) 2rem;
 }
 
@@ -29,7 +29,7 @@
   justify-content: space-between;
   gap: 1rem;
   min-height: 4.1rem;
-  border-bottom: 1px solid var(--ink);
+  border-bottom: 1px solid var(--rule);
 }
 
 .sift-brand { gap: .65rem; color: var(--ink); }
@@ -62,7 +62,7 @@
 }
 .sift-mark::after { transform: rotate(-42deg); }
 
-.sift-atlas-link, .sift-guide a {
+.sift-atlas-link {
   color: var(--green);
   font-size: .88rem;
   font-weight: 600;
@@ -71,23 +71,61 @@
   text-underline-offset: .22em;
 }
 .sift-atlas-link { display: inline-flex; align-items: center; gap: .3rem; min-height: 44px; }
-.sift-atlas-link:hover, .sift-guide a:hover { color: var(--ink); text-decoration-color: currentColor; }
+.sift-atlas-link:hover { color: var(--ink); text-decoration-color: currentColor; }
 
 .st-key-sift_workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 2.3fr) minmax(16rem, 1fr);
-  grid-template-areas: "query guide" "results results";
-  align-items: start;
-  column-gap: clamp(2rem, 5.5vw, 6.5rem);
-  row-gap: 1rem;
-  padding-block-start: clamp(1.5rem, 2.8vw, 3rem);
+  gap: 1.05rem;
+  padding-top: 1.25rem;
 }
-/* Streamlit may wrap each keyed block. Place the actual grid child in its area. */
-.st-key-sift_workspace > :is(.st-key-sift_query, :has(> .st-key-sift_query)) { grid-area: query; min-width: 0; }
-.st-key-sift_workspace > :is(.st-key-sift_guide, :has(> .st-key-sift_guide)) { grid-area: guide; min-width: 0; }
-.st-key-sift_workspace > :is(.st-key-sift_results, :has(> .st-key-sift_results)) { grid-area: results; min-width: 0; }
-.st-key-sift_query { gap: .75rem; }
-.st-key-sift_guide { gap: 1.5rem; }
+
+.sift-banner {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: clamp(1.3rem, 3vw, 2.3rem);
+  border-radius: 1.15rem;
+  background: linear-gradient(107deg,#103e34 12%,#155849 63%,#103f35);
+  color: white;
+}
+.sift-banner::before {
+  content: "";
+  position: absolute;
+  inset: 0 16% 0 auto;
+  height: 100%;
+  width: 52%;
+  z-index: -1;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 160' preserveAspectRatio='none'%3E%3Cg stroke='%23beef9f' fill='none' stroke-width='3' stroke-linecap='round' stroke-dasharray='.1 10'%3E%3Cpath d='M0 144 Q110 -70 235 72 T480 0 M0 139 Q110 -51 235 74 T480 14 M0 134 Q110 -32 235 76 T480 28 M0 129 Q110 -13 235 78 T480 42 M0 124 Q110 6 235 80 T480 56 M0 119 Q110 25 235 82 T480 70 M0 114 Q110 44 235 84 T480 84 M0 109 Q110 63 235 86 T480 98 M0 104 Q110 82 235 88 T480 112 M0 99 Q110 101 235 90 T480 126 M0 94 Q110 120 235 92 T480 140 M0 89 Q110 139 235 94 T480 154 M0 84 Q110 158 235 96 T480 168 M0 79 Q110 177 235 98 T480 182'/%3E%3C/g%3E%3C/svg%3E") center / 100% 100%;
+  opacity: .48;
+  mask-image: linear-gradient(90deg, transparent, black 54%, transparent);
+}
+.st-key-sift_discovery .sift-banner h1 {
+  font: 400 clamp(2rem, 3.8vw, 3.45rem)/1.06 var(--display);
+  letter-spacing: -.046em;
+  padding: 0;
+  margin: 0;
+  color: white;
+}
+.sift-banner em { color: #d7f6ac; }
+.sift-totals { display: grid; gap: .12rem; text-align: right; }
+.sift-totals span { color: #cbe2d8; font-size: .86rem; }
+.sift-totals strong { font-weight: 570; font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.st-key-sift_query, .st-key-crc_relevance_panel {
+  gap: 1rem;
+  padding: clamp(1rem, 2vw, 1.7rem);
+  border-radius: 1.1rem;
+  background: white;
+  border: 1px solid #dae3da;
+  box-shadow: 0 4px 16px #15352306;
+}
+.st-key-sift_query [data-baseweb="input"],
+.st-key-sift_query [data-baseweb="select"] > div { background: #fafcf9; }
+.st-key-sift_query [data-testid="stWidgetLabel"] p { font-weight: 560; }
+.st-key-sift_query [data-testid="stPopover"] button { justify-content: center; }
 
 .sift-intro { margin-bottom: .75rem; }
 .sift-intro h1 {
@@ -106,8 +144,6 @@
   font-size: 1.05rem;
 }
 
-.st-key-sift_discovery .sift-catalog-title,
-.st-key-sift_discovery .sift-guide h2,
 .st-key-sift_discovery .section-heading h2 {
   margin: 0;
   padding: 0;
@@ -119,32 +155,6 @@
   color: var(--ink);
 }
 
-.sift-totals {
-  padding: 0;
-  display: flex;
-  gap: clamp(1.6rem, 3vw, 4rem);
-  margin: .85rem 0 0;
-}
-.sift-totals div { display: flex; flex-direction: column-reverse; }
-.sift-totals dt { font-size: .85rem; font-weight: 500; color: var(--muted); }
-.sift-totals dd {
-  margin: 0 0 .14rem;
-  color: var(--green);
-  font: 400 clamp(2rem, 3vw, 3.3rem)/1.06 var(--display);
-  letter-spacing: -.045em;
-  font-variant-numeric: lining-nums tabular-nums;
-}
-.sift-guide { border-top: 1px solid var(--rule); padding-top: 1.25rem; }
-.sift-guide dl { margin: 1rem 0; padding: 0; }
-.sift-guide dt { color: var(--ink); font-size: .96rem; font-weight: 650; }
-.sift-guide dd {
-  margin: .18rem 0 .9rem;
-  max-width: 46ch;
-  color: var(--muted);
-  font-size: .92rem;
-  line-height: 1.5;
-}
-
 .st-key-gse_panel { gap: .7rem; }
 .section-heading { display: flex; align-items: baseline; gap: .6rem; }
 .scope-tag { color: var(--muted); font-size: .75rem; font-weight: 600; }
@@ -152,49 +162,21 @@
   background: #e0ede1;
   color: var(--ink);
 }
-.st-key-sift_discovery :is(.st-key-gsm_panel, .st-key-review_panel) details {
-  border: 0;
-  border-top: 1px solid var(--rule);
-  border-radius: 0;
-  background: transparent;
-}
-.st-key-sift_discovery :is(.st-key-gsm_panel, .st-key-review_panel) summary {
-  min-height: 2.8rem;
-  padding-inline: .2rem;
-  color: var(--ink);
-  border-radius: 0;
-}
-.st-key-sift_discovery :is(.st-key-gsm_panel, .st-key-review_panel) summary p { font-weight: 620; }
-.st-key-sift_discovery :is(.st-key-gsm_panel, .st-key-review_panel) summary:hover { background: #eaf0e8; }
 .st-key-sift_search_actions { gap: .75rem; }
-.st-key-run_search button {
+.st-key-check_crc_relevance button, .st-key-run_search button {
   min-height: 2.85rem;
   padding-inline: 1.25rem;
   border-radius: .45rem;
   font-weight: 650;
 }
 .st-key-sift_discovery :is(button, a, summary):focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
-.st-key-discovery_results_panel, .st-key-crc_relevance_panel, .st-key-catalog_preview_panel {
-  border-top: 1px solid var(--rule);
-  padding-top: 1.1rem;
-}
-.st-key-discovery_results_panel [data-testid="stMetricValue"] { color: var(--green); font-family: var(--display); }
-
-@media (max-width: 900px) {
-  .st-key-sift_workspace {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "query" "results" "guide";
-    row-gap: 1rem;
-  }
-  .st-key-sift_guide { border-top: 1px solid var(--rule); padding-top: 1.25rem; }
-}
-
-@media (max-width: 520px) {
+@media (max-width: 760px) {
+  .sift-totals { text-align: left; }
+  .sift-banner::before { inset-inline-end: -8%; opacity: .27; }
   .st-key-sift_header { min-height: 3.6rem; }
   .sift-brand { gap: .45rem; }
   .sift-affiliation { display: none; }
-  .st-key-sift_workspace { padding-block-start: 1.25rem; }
-  .sift-intro { margin-bottom: .3rem; }
+  .st-key-sift_workspace { padding-top: .8rem; }
   .st-key-gse_panel [data-testid="stHorizontalBlock"] { gap: .75rem; }
 }
 

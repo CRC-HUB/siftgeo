@@ -10,16 +10,26 @@ from siftgeo.execution import Job
 JOB = "_active_workflow_job"
 
 
-def start(operation, *, defer_checkpoint=False):
-    if JOB in st.session_state:
-        return
+def save_inputs():
+    """Keep the editable controls when Streamlit discards another page's widgets."""
     st.session_state["saved_workspace_inputs"] = {
         k: v
         for k, v in st.session_state.items()
         if k.startswith("search_")
         or k in ("crc_relevance_limit", "crc_check_raw_counts", "reviewer", "show_crc_screening_rationale")
     }
-    st.session_state["visited_workflow_guide"] = True
+
+
+def restore_inputs():
+    for key, value in st.session_state.get("saved_workspace_inputs", {}).items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def start(operation, *, defer_checkpoint=False):
+    if JOB in st.session_state:
+        return
+    save_inputs()
 
     def execute(job):
         discovery, state = operation(job)
