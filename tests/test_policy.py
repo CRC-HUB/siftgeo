@@ -437,6 +437,7 @@ class ScientificPolicy(unittest.TestCase):
             evidence=[dict(gsm="GSM1", field="title", quote="colorectal cancer sample", role="crc_cohort")],
         )
         claim[llm.POLYP_FIELD] = "absent"
+        claim[llm.LYNCH_FIELD] = "absent"
         with self.assertRaisesRegex(ValueError, "evidence|quote"):
             llm.validate_result(claim, payload)
 

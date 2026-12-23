@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 
 
 from siftgeo.catalog import MEMBERSHIP_FIELDS, SAMPLE_FIELDS, STUDY_FIELDS  # noqa: F401
-from siftgeo import interventions
+from siftgeo import interventions, specimens
 
 
 @contextmanager
@@ -135,8 +135,8 @@ def preview_inputs(accessions, sample_ids):
         # Optional review fields may be missing on older hosted catalogs.
         sample_columns = sql.SQL(", ").join(
             sql.SQL("COALESCE(to_jsonb(s)->>{}, '') AS {}").format(sql.Literal(field), sql.Identifier(field))
-            if field == 'condition' or field in interventions.SAMPLE_FIELDS
-            else sql.Identifier(field) for field in (*SAMPLE_FIELDS, *interventions.SAMPLE_FIELDS))
+            if field == 'condition' or field in interventions.SAMPLE_FIELDS or field in specimens.SAMPLE_FIELDS
+            else sql.Identifier(field) for field in (*SAMPLE_FIELDS, *interventions.SAMPLE_FIELDS, *specimens.SAMPLE_FIELDS))
         samples = connection.execute(
             sql.SQL("SELECT {} FROM crc_catalog.samples AS s WHERE gsm = ANY(%s)").format(sample_columns),
             (sorted(sample_ids),),

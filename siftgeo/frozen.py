@@ -195,7 +195,7 @@ class Providers:
         role, gsm, quote = case["response"]
         methods = case.get("methods", {"RNA-Seq": "Bulk RNA sequencing"})
         status = "uncertain" if not methods else "mismatch" if set(methods) - set(STRATEGIES) else "matched"
-        positive = ("crc_cohort", "healthy_colorectal_cohort", "colorectal_polyp_or_fap_cohort")
+        positive = self.relevance.ELIGIBLE_ROLES
         result = {
             "decision": "include"
             if role in positive
@@ -223,6 +223,7 @@ class Providers:
                 "crc_samples_present",
                 "healthy_colorectal_samples_present",
                 self.relevance.POLYP_FIELD,
+                self.relevance.LYNCH_FIELD,
                 "other_disease_cohorts_present",
                 "other_cancer_cohorts_present",
             ),

@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from siftgeo import annotations, cli, execution, grouping, review_timing, workflow
+from siftgeo import annotations, cli, execution, grouping, replicates, review_timing, workflow
 
 geo = cli.adapters()[0]
 from llm_condition_classifier import LLMClassificationError, OpenAIConditionClassifier  # noqa: E402
@@ -68,8 +68,6 @@ def test_all_catalog_fields_are_local_and_grouping_is_unchanged():
         "contain_treatment": True,
         "treatment_type": "drug_treatment",
         "study_category": "Cell Biology; Treatments",
-        "biological_replicates": "T",
-        "technical_replicates": "",
     }
     evidence = classifier.decisions["GSE90"]["annotations"]
     assert set(evidence) == set(annotations.FIELDS) and "screening" in evidence["seq_type"]
@@ -84,34 +82,67 @@ def test_genetic_perturbation_and_mock_do_not_establish_treatment(exposure):
 
 
 @pytest.mark.parametrize(
-    "label,expected",
+    "label", ["biol rep", "technical replicate", "rep", "batch", "clone", "lane", "patient id:"]
+)
+def test_sample_identifiers_never_trigger_retired_annotations(label):
+    rows = [sample(i, "condition: untreated", title=f"{label} {i}") for i in (1, 2)]
+    assessed = annotations.assess(study(), rows)
+    assert {"technical_replicates", "biological_replicates"}.isdisjoint(assessed.values | assessed.pending)
+
+
+@pytest.mark.parametrize(
+    "text",
     [
-        ("biol rep", ("T", "")),
-        ("technical replicate", ("", "T")),
-        ("rep", ("", "")),
-        ("batch", ("", "")),
-        ("clone", ("", "")),
-        ("lane", ("", "")),
-        ("patient id:", ("T", "")),
+        "RNA was pooled before library preparation.",
+        "RNA from three biological replicates per condition was pooled prior to library preparation.",
+        "A pool of five tissue samples was used for each extraction.",
+        "Total RNA was isolated from pooled cells for RNA-seq.",
+        "We combined equal amounts of total RNA from different donors.",
+        "Three biological replicates were mixed in equal proportions before extraction.",
+        "RNA from each sample was combined into one library.",
+        "RNA samples were merged before library preparation.",
+        "Individual RNA samples were not pooled.",
     ],
 )
-def test_replicate_type_requires_explicit_evidence_in_the_same_group(label, expected):
+def test_pooling_filter_keeps_original_biological_evidence_including_negation(text):
+    rows = [sample(i, "", extract_protocol=text) for i in range(1, 4)]
+    assert replicates.protocol_evidence(rows) == "extract_protocol (all GSMs): " + text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Transfection was performed using a mix containing Lipofectamine and plasmid.",
+        "A master mix was added to RNA samples.",
+        "Samples were mixed with lysis buffer before RNA extraction.",
+        "RNA was mixed with reverse transcriptase.",
+        "Each sample was combined with a reagent.",
+        "Cells received a pool of siRNAs targeting one gene.",
+        "The pooled libraries were sequenced after RNA extraction.",
+        "RNA-seq libraries from different samples were pooled for sequencing.",
+        "Pooled RNA-seq libraries were sequenced together.",
+        "Reads were merged across lanes for each sample.",
+        "Cells were grown in a mixture of media.",
+        "Samples were mixed thoroughly and centrifuged.",
+        "The treatment combined two inhibitors.",
+        "The samples received a mix of chemicals.",
+    ],
+)
+def test_pooling_filter_drops_unrelated_protocol_sentences(text):
+    assert not replicates.protocol_evidence([sample(1, "", treatment_protocol=text)])
+
+
+def test_pooling_filter_preserves_protocol_source_and_deduplicates_only_matching_gsms():
+    text = "RNA from independent cultures was pooled."
     rows = [
-        sample(
-            i,
-            f"condition: untreated\n{label} {i}" if label.endswith(":") else "condition: untreated",
-            title=f"{label} {i}",
-        )
-        for i in (1, 2)
+        sample(3, "", growth_protocol=text),
+        sample(2, "", growth_protocol="We used a mix of reagents."),
+        sample(1, "", growth_protocol=f"Cells were cultured separately. {text} {text}"),
     ]
-    for mapping, flags in [({"GSM1": "a", "GSM2": "a"}, expected), ({"GSM1": "a", "GSM2": "b"}, ("", ""))]:
-        assessed = annotations.assess(study(), rows, mapping)
-        assert (assessed.values["biological_replicates"], assessed.values["technical_replicates"]) == flags
+    assert replicates.protocol_evidence(rows) == f"growth_protocol (GSM1, GSM3): {text}"
 
 
 def test_possible_pairs_need_consistent_tissues_and_complete_matching_labels():
-    from siftgeo import replicates
-
     rows = [
         sample(i, "tissue: " + ("Normal" if title.endswith("A") else "Tumor"), title=title)
         for i, title in enumerate(("S2A", "S3A", "S2B", "S3B"), 1)
@@ -119,9 +150,6 @@ def test_possible_pairs_need_consistent_tissues_and_complete_matching_labels():
     pairs = replicates.possible_pairs(rows)
     assert pairs == {"S2": {"normal": "S2A", "tumor": "S2B"}, "S3": {"normal": "S3A", "tumor": "S3B"}}
     assert replicates.possible_pairs(rows[::-1]) == pairs
-    labels = {"GSM1": "Normal", "GSM2": "Normal", "GSM3": "Tumor", "GSM4": "Tumor"}
-    values = annotations.assess(study(), rows, labels).values
-    assert values["biological_replicates"] == values["technical_replicates"] == ""
     assert not replicates.possible_pairs(rows[:-1])
     assert not replicates.possible_pairs([*rows, rows[0]])
     assert not replicates.possible_pairs([*rows[:3], dict(rows[3], characteristics="tissue: Normal")])
@@ -135,30 +163,10 @@ def test_possible_pairs_need_consistent_tissues_and_complete_matching_labels():
 
 
 def test_legacy_flags_and_silent_metadata_never_imply_absence():
-    from siftgeo import replicates
-
     assert replicates.display("F", None) == "Unknown"
     assert replicates.display("", replicates.VERSION) == "Unknown"
     assert replicates.display("T", None) == "Yes"
     assert replicates.display("F", replicates.VERSION) == "No"
-    info = annotations.assess(
-        study(geo_overall_design="No technical replicates were reported."),
-        [sample(1, "tissue: Tumor")],
-        {"GSM1": "Tumor"},
-    )
-    assert info.values["technical_replicates"] == ""
-
-
-def test_design_negation_and_conflicting_replication_do_not_create_a_positive_flag():
-    rows = [sample(i, "condition: tumor", title=f"biological replicate {i}") for i in (1, 2)]
-    info = annotations.assess(
-        study(geo_overall_design="No biological replicates and no technical replicates."),
-        rows,
-        {"GSM1": "a", "GSM2": "a"},
-    )
-    assert set(info.pending) == {"biological_replicates"}
-    assert info.values["technical_replicates"] == "F"
-    assert "biological_replicates" not in info.values
 
 
 def test_ambiguous_assay_and_treatment_request_only_unsettled_fields_once():
@@ -248,6 +256,8 @@ def test_partial_model_schema_repair_cache_and_limits(tmp_path):
     }
     transport.side_effect = [response(invalid)]
     with pytest.raises(LLMClassificationError, match="schema"):
+        model.classify_fields(info, rows, ["seq_type"])
+    with pytest.raises(LLMClassificationError, match="selection"):
         model.classify_fields(info, rows, ["technical_replicates"])
     assert len(list(tmp_path.glob("*.json"))) == 1
     with pytest.raises(LLMClassificationError, match="selection"):

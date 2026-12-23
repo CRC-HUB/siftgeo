@@ -17,7 +17,7 @@ from streamlit.testing.v1 import AppTest
 import yaml
 
 from app import main as app
-from tests import mock_interventions
+from tests import mock_assignments
 import fetch_geo_data as geo
 import llm_crc_relevance as relevance
 
@@ -391,7 +391,7 @@ class SearchBuilderTests(unittest.TestCase):
         classifier = Mock()
         classifier.classify_with_samples.return_value = ({
             "same_condition": True, "conditions": '["Baseline"]', "n_of_conditions": 1,
-            "treatment_type": "not_reported", "interventions_by_gsm": mock_interventions("GSM20"),
+            "treatment_type": "not_reported", **mock_assignments("GSM20"),
         }, {"GSM20": "Baseline"})
         with (
             patch.object(app.supabase_catalog, "preview_inputs", return_value=(set(), {"GSM20": existing_sample})) as inputs,
@@ -564,6 +564,7 @@ class SearchBuilderTests(unittest.TestCase):
                    for i, name in enumerate(['Control', 'Drug'], 1)}
         response = {'decision': 'include', 'crc_samples_present': 'present',
                     'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'absent',
+                    relevance.LYNCH_FIELD: 'absent',
                     'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
                     'reason': 'CRC cohort', 'evidence': [
                         {'gsm': 'GSM1', 'field': 'title', 'quote': 'Control', 'role': 'crc_cohort'}]}
@@ -577,7 +578,7 @@ class SearchBuilderTests(unittest.TestCase):
             patch.object(geo, 'make_condition_classifier', return_value=Mock(**{
                 'classify_with_samples.return_value': (
                     {'condition_status': 'resolved', 'conditions': '["Control", "Drug"]', 'n_of_conditions': 2,
-                     'interventions_by_gsm': mock_interventions('GSM1', 'GSM2')},
+                     **mock_assignments('GSM1', 'GSM2')},
                     {'GSM1': 'Control', 'GSM2': 'Drug'})})),
             patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
             patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=model),
@@ -642,6 +643,7 @@ class SearchBuilderTests(unittest.TestCase):
                     'source_name': 'colon'}]
         result = {'decision': 'include', 'crc_samples_present': 'absent',
                   'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'present',
+                  relevance.LYNCH_FIELD: 'absent',
                   'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
                   'raw_count_file': '', 'reason': 'Colorectal FAP adenomas qualify', 'evidence': [
                       {'gsm': 'GSM1', 'field': 'characteristics', 'quote': samples[0]['characteristics'],
@@ -762,6 +764,7 @@ class SearchBuilderTests(unittest.TestCase):
             selected_file = {'GSE2000': filename, 'GSE2001': 'invented_counts.tsv'}.get(gse, '')
             result = {'decision': 'include', 'crc_samples_present': 'present',
                       'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'absent',
+                      relevance.LYNCH_FIELD: 'absent',
                       'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
                       'reason': 'CRC samples profiled.', 'evidence': [
                           {'gsm': payload['samples'][0]['gsm'], 'field': 'title',
@@ -950,7 +953,7 @@ class SearchBuilderTests(unittest.TestCase):
         self.count_checker.side_effect = checker
         annotation = Mock()
         annotation.classify_with_samples.return_value = ({
-            'interventions_by_gsm': mock_interventions('GSM1'),
+            **mock_assignments('GSM1'),
             'same_condition': True, 'conditions': '["Baseline"]', 'n_of_conditions': 1,
             'condition_status': 'resolved', 'condition_review_reason': '', 'sample_types': 'biospecimen',
             'seq_type': 'RNA-Seq', 'contain_treatment': False, 'treatment_type': 'not_reported',
@@ -1255,6 +1258,51 @@ class SearchBuilderTests(unittest.TestCase):
             transport.assert_not_called()
             self.assertTrue(any('GSE21' in w.value and 'column-to-sample' in w.value for w in test.warning))
 
+    def test_screen_only_attempts_survive_rerender_csv_and_checkpoint(self):
+        series = '^SERIES = GSE9\n!Series_sample_id = GSM9'
+        records = {'GSM9': {'title': ['Biopsy'], 'characteristics_ch1': ['tissue: skeletal muscle']}}
+
+        def answer(reason, quote):
+            claim = {'decision': 'exclude', 'reason': reason, 'crc_samples_present': 'absent',
+                     'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'absent',
+                     relevance.LYNCH_FIELD: 'absent', 'other_disease_cohorts_present': 'absent',
+                     'other_cancer_cohorts_present': 'absent', 'evidence': [
+                         {'gsm': 'GSM9', 'field': 'characteristics', 'quote': quote,
+                          'role': 'exclude_no_eligible_specimens'}]}
+            return {'status': 'completed', 'output': [
+                {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(claim)}]}]}
+
+        transport = Mock(side_effect=[answer('Original claim', 'invented'), answer('Corrected', 'skeletal muscle'),
+                                      answer('Confirmed', 'tissue: skeletal muscle')])
+        classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', transport=transport)
+        with (
+            patch.object(geo, 'fetch_series_and_samples', return_value=(series, records)),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=classifier),
+            patch.object(app.st, 'download_button', wraps=app.st.download_button) as downloads,
+        ):
+            test = self.make_app()
+            test.radio(key='study_source').set_value('list').run()
+            test.text_area(key='audit_gse_input').set_value('GSE9').run()
+            test.button(key='load_audit').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            test.switch_page('app/screening_results.py').run()
+            test.toggle(key='show_crc_screening_rationale').set_value(True).run()
+            self.assertFalse(test.exception or test.error)
+            self.assertEqual(transport.call_count, 3)
+            self.count_checker.assert_not_called()
+            self.annotation.classify_with_samples.assert_not_called()
+            exported = {c.kwargs['file_name']: c.kwargs['data'] for c in downloads.call_args_list}
+            row = next(csv.DictReader(exported['geo_crc_relevance_review.csv'].splitlines()))
+            self.assertEqual((row['decision'], row['exclusion_rechecks'], row['model_corrections']), ('exclude', '1', '1'))
+            attempts = json.loads(row['screening_attempts'])
+            self.assertEqual([a['stage'] for a in attempts], ['screen', 'repair', 'recheck'])
+            self.assertIn('must quote', attempts[0]['validation_error'])
+            displayed = ' '.join(t.value for t in test.text)
+            for message in ('Original claim', 'must quote', 'Corrected', 'Confirmed'):
+                self.assertIn(message, displayed)
+            _, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
+            self.assertEqual(saved['rows']['GSE9']['screening_attempts'], attempts)
+
     def test_disease_exclusion_shows_skipped_checks_and_cited_sample(self):
         series = '^SERIES = GSE9\n!Series_sample_id = GSM9'
         records = {'GSM9': {'title': ['Specimen 1'], 'characteristics_ch1': ['diagnosis: gastric cancer'],
@@ -1351,6 +1399,7 @@ class SearchBuilderTests(unittest.TestCase):
                 'crc_samples_present': 'present',
                 'healthy_colorectal_samples_present': 'absent',
                 relevance.POLYP_FIELD: 'absent',
+                relevance.LYNCH_FIELD: 'absent',
                 'other_disease_cohorts_present': 'present' if other_disease else 'absent',
                 'other_cancer_cohorts_present': 'present' if other_cancer else 'absent',
                 'reason': 'A different disease was profiled.' if other_cancer or other_disease else 'CRC was profiled.',
@@ -1408,7 +1457,8 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(table.loc['GSE1007', 'actual_strategies'], 'scRNA-seq')
                 self.assertEqual(table.loc['GSE1008', 'actual_strategy_match'], 'uncertain')
                 self.assertEqual(table.loc['GSE1009', 'actual_strategies'], 'RNA-Seq; miRNA-Seq')
-                self.assertEqual(transport.call_count, 9)
+                # Two cohort exclusions get independent reassessments. Method mismatches do not.
+                self.assertEqual(transport.call_count, 11)
 
                 test.switch_page("app.py").run()
                 test.multiselect(key=app.STRATEGY_KEY).set_value(['Bisulfite-Seq']).run()
@@ -1416,7 +1466,7 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertFalse(test.dataframe)
                 test.button(key='run_search').click().run()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], [])
-                self.assertEqual(transport.call_count, 9)
+                self.assertEqual(transport.call_count, 11)
 
                 test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
                 test.button(key='run_search').click().run()
@@ -1424,7 +1474,7 @@ class SearchBuilderTests(unittest.TestCase):
                 test.switch_page("app/screening_results.py")
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
                 # The invalid response and its one retry for GSE1003 were never cached.
-                self.assertEqual(transport.call_count, 11)
+                self.assertEqual(transport.call_count, 13)
                 self.assertEqual(search.call_count, 3)
                 self.assertEqual(list(Path(folder).iterdir()), [])  # Includes failed validation attempts.
 
@@ -1506,7 +1556,7 @@ class SearchBuilderTests(unittest.TestCase):
             if study['gse'] == 'GSE9':
                 third_started.set()
             return {'conditions': '["Baseline"]', 'n_of_conditions': 1,
-                    'interventions_by_gsm': mock_interventions(samples[0]['gsm'])}, {samples[0]['gsm']: 'Baseline'}
+                    **mock_assignments(samples[0]['gsm'])}, {samples[0]['gsm']: 'Baseline'}
         classifier = Mock()
         classifier.classify_with_samples.side_effect = annotate
         with patch.object(app, 'RELEVANCE_WORKERS', 2), patch.object(app.st, 'progress'), \
@@ -1524,7 +1574,7 @@ class SearchBuilderTests(unittest.TestCase):
             if study['gse'] == 'GSE12':
                 raise ValueError('GSE12: Invalid citation')
             return {'conditions': '["Control"]', 'condition_status': 'resolved',
-                    'n_of_conditions': 1, 'interventions_by_gsm': mock_interventions(samples[0]['gsm'])}, {samples[0]['gsm']: 'Control'}
+                    'n_of_conditions': 1, **mock_assignments(samples[0]['gsm'])}, {samples[0]['gsm']: 'Control'}
 
         screen = Mock()
         screen.classify_relevance.return_value = {'decision': 'include', 'reason': 'Eligible'}
@@ -1556,6 +1606,51 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertNotIn("_review_time_history", test.session_state)
             self.assertEqual(len(test.session_state[app.RELEVANCE_RESULT_KEY]["review_attempts"]), 2)
 
+    def test_review_corrections_are_scoped_to_run_details_and_survive_replay(self):
+        def metadata(gse, pace):
+            study = {'gse': gse, 'sample_count': 1, 'title': 'Example', 'contain_cell_lines': False}
+            return study, [], '', {'GSM1': {'title': ['Control']}}
+        screen = Mock()
+        screen.classify_relevance.return_value = {'decision': 'include', 'reason': 'Eligible'}
+        classifier = Mock(provenance=[])
+        def annotate(study, samples):
+            classifier.provenance.extend([
+                {'gse': 'GSE11', 'attempt': 1},
+                {'gse': 'GSE11', 'attempt': 2, 'citation_repair': {
+                    'outcome': 'Corrected', 'seconds': 1.25, 'issues': [
+                        {'path': 'axes[0].groups[0].evidence[0]', 'reason': 'Unknown passage ID', 'source_field': None},
+                        {'path': 'study_category[0].evidence[0]', 'reason': 'Missing citation', 'source_field': None}
+                    ]}}])
+            return {'conditions': '["Control"]', 'condition_status': 'resolved',
+                    'n_of_conditions': 1, **mock_assignments('GSM1')}, {'GSM1': 'Control'}
+        classifier.classify_with_samples.side_effect = annotate
+        with (
+            patch.object(geo, 'search_accessions', side_effect=lambda query: iter(['GSE11'])),
+            patch.object(relevance, 'fetch_candidate_metadata', side_effect=metadata),
+            patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', return_value=screen),
+            patch.object(geo, 'make_condition_classifier', return_value=classifier),
+        ):
+            test = self.make_app()
+            test.button(key='run_search').click().run()
+            test.button(key='check_crc_relevance').click().run()
+            test.switch_page("app/screening_results.py")
+            test.run()
+            self.assertFalse(test.exception or test.error)
+            self.assertTrue(any(e.label == "Review citation corrections (1)" for e in test.expander))
+            table, = [df.value for df in test.dataframe if 'Citation path' in df.value.columns]
+            self.assertEqual(table['Study'].tolist(), ['GSE11', 'GSE11'])
+            self.assertEqual(table['Annotation'].tolist(), ['Condition groups', 'Study category'])
+            self.assertEqual(table['Request (s)'].dropna().tolist(), [1.25])
+            self.assertEqual(table['Reason'].tolist(), ['Unknown passage ID', 'Missing citation'])
+            self.assertEqual(table['Outcome'].tolist(), ['Corrected', 'Corrected'])
+            _, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
+            attempt, = saved['review_attempts']
+            self.assertEqual((attempt['calls'], attempt['repairs']), (2, 1))
+            self.assertEqual(attempt['citation_repairs'][0]['gse'], 'GSE11')
+            self.assertFalse(app.runs.RUNS.exists())
+            self.assertNotIn('citation_repairs', saved['catalog_preview']['studies'][0])
+            classifier.classify_with_samples.assert_called_once()
+
     def test_review_always_uses_model_even_for_clear_sample_labels(self):
         records = {
             'GSM1': {'title': ['Control'], 'characteristics_ch1': ['condition: Control']},
@@ -1570,7 +1665,7 @@ class SearchBuilderTests(unittest.TestCase):
         classifier.classify_with_samples.return_value = (
             {'condition_status': 'resolved', 'conditions': '["Control", "Drug"]', 'n_of_conditions': 2,
              'study_category': 'Treatments', 'contain_treatment': True,
-             'interventions_by_gsm': mock_interventions('GSM1', 'GSM2')},
+             **mock_assignments('GSM1', 'GSM2')},
             {'GSM1': 'Control', 'GSM2': 'Drug'})
         with (
             patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
@@ -1598,7 +1693,11 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(saved['catalog_preview']['grouping'], preview['grouping'])
             self.assertEqual(saved['review_attempts'], state['review_attempts'])
             self.assertFalse(any('How groups were assigned' in e.label for e in test.expander))
+            self.assertFalse(any('Review citation corrections' in e.label for e in test.expander))
             self.assertEqual(test.dataframe[-2].value['study_category'].tolist(), ['Treatments'])
+            self.assertEqual(test.dataframe[-2].value['multiple_specimen_types'].tolist(), ['Unresolved'])
+            self.assertNotIn('sample_types', test.dataframe[-2].value.columns)
+            self.assertEqual(test.dataframe[-1].value['specimen_type'].tolist(), ['Unresolved', 'Unresolved'])
             self.assertEqual(test.dataframe[-1].value['condition'].tolist(), ['Control', 'Drug'])
 
             # Extending discovery must leave a prepared draft available without re-annotation.
@@ -1641,7 +1740,7 @@ class SearchBuilderTests(unittest.TestCase):
             'technical_replicates': 'F', 'biological_replicates': 'T', 'study_category': 'Molecular Genetics; Treatments',
         }
         def annotate(study, samples):
-            resolved = {**base, 'interventions_by_gsm': mock_interventions(*(s['gsm'] for s in samples))}
+            resolved = {**base, **mock_assignments(*(s['gsm'] for s in samples))}
             if study['gse'] == 'GSE13':
                 return {**resolved, 'conditions': '', 'n_of_conditions': None, 'condition_status': 'review',
                         'condition_review_reason': 'Study-design groups could not be matched to GSM metadata: Treatment'}, {}
@@ -1687,6 +1786,7 @@ class SearchBuilderTests(unittest.TestCase):
             study_rows = test.dataframe[-2].value
             self.assertEqual(study_rows['gse'].tolist(), ['GSE10', 'GSE11'])
             self.assertEqual(study_rows['conditions'].tolist(), ['Tumor', 'Tumor · Normal'])
+            self.assertEqual(study_rows['n_of_factors'].tolist(), [0, 1])
             draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
             self.assertEqual([json.loads(r['conditions']) for r in draft['studies']], [['Tumor'], ['Tumor', 'Normal']])
             self.assertNotIn('sample_condition', study_rows.columns)
@@ -1699,7 +1799,8 @@ class SearchBuilderTests(unittest.TestCase):
                                  'treatment_status', 'treatment_type'} <= set(frame.columns))
             self.assertNotIn('biological_condition', study_rows.columns)
             self.assertEqual(study_rows['technical_replicates'].tolist(), ['No', 'No'])
-            self.assertEqual(study_rows['biological_replicates'].tolist(), ['Yes', 'Yes'])
+            self.assertEqual(study_rows['biological_replicates'].tolist(), ['Confirmed', 'Confirmed'])
+            self.assertEqual(study_rows['samples_per_group'].tolist(), ['1', '1, 1'])
             self.assertEqual(study_rows['study_category'].tolist(), ['Molecular Genetics; Treatments'] * 2)
             self.assertEqual(study_rows['count_evidence'].tolist(), ['NCBI', 'NCBI'])
             self.assertNotIn('count_status', study_rows.columns)
@@ -1750,6 +1851,9 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(draft['condition_reviews'][0]['Status'], 'clarified')
             self.assertEqual(draft['annotations']['GSE13']['condition_status'], 'review')
             self.assertEqual(draft['studies'][-1]['n_of_conditions'], 2)
+            self.assertEqual(draft['studies'][-1]['n_of_factors'], 1)
+            self.assertEqual(json.loads(draft['studies'][-1]['samples_per_group']), [1, 1])
+            self.assertIsNone(draft['annotations']['GSE13']['n_of_factors'])
             self.assertEqual(json.loads(draft['studies'][-1]['conditions']), ['Primary tumor', 'Adjacent tissue'])
             samples = {row['gsm']: json.loads(row['gse_ids']) for row in draft['samples']}
             self.assertIn('GSE13', samples['GSM20'])

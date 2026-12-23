@@ -43,6 +43,8 @@ SCREEN = """
       biopsies support including the study. When library strategies are selected, the LLM also compares
       the actual method described by the study and samples with those selections, rather than trusting
       the reported GEO strategy alone. Ambiguous evidence goes to manual review.</p>
+    <p>The Atlas includes CRC patient blood, CRC metastases and colorectal specimens from people with
+      Lynch syndrome or FAP. SiftGeo rechecks model-proposed CRC exclusions. Disagreements go to review.</p>
     <p>With <strong>Verify raw count availability</strong> selected, SiftGeo checks author-supplied files,
       the Series Matrix and NCBI-generated counts. Verified RSEM expected counts are a fallback.
       With the box cleared, screening uses metadata and labels counts <strong>Not checked</strong>.
@@ -63,15 +65,18 @@ REVIEW = """
 <section class="walkthrough-scene" aria-labelledby="review-title">
   <div class="walkthrough-copy">
     <h2 id="review-title">See which samples belong together.</h2>
-    <p>Screening opens Results. Automatic review prepares tables for accepted studies.
+    <p>Screening opens Results. Automatic review starts annotating each accepted study while screening continues.
       With this option off, you can prepare the same tables later in the Review tables tab.
-      The Studies tab lists groups and the Samples tab shows which specimens belong to each group.</p>
+      Studies shows the groups, factors, samples per group and specimen types. Two genotypes crossed with two treatments
+      give four groups and two factors. Each GEO sample counts once within its study. Samples shows the material, collection site
+      and model for each sample.</p>
     <p>The review tables show genetic changes, cell sorting, reporter assays, cell differentiation,
       co-culture and environmental exposures. “No intervention” means the comparison has no
       experimental manipulation. “Unknown” means the evidence is insufficient. Treatment status is recorded separately.
       Missing treatment information is shown as “Not reported”.</p>
     <p>The model reads GEO study and sample records to assign groups, interventions, treatments,
-      assay, material, study categories and replication. SiftGeo checks the quoted evidence
+      assay, material, study categories and RNA pooling. It assesses biological and technical
+      replicates separately using study records and available publication excerpts. SiftGeo checks the quoted evidence
       and sample coverage. Unresolved conditions go to manual review.</p>
   </div>
   <figure class="walkthrough-figure">

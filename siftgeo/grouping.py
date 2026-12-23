@@ -277,7 +277,6 @@ class SampleFirst:
                 assessment = annotations.assess(
                     study,
                     samples,
-                    mapping,
                     geo=self.geo,
                     check=self.screened.get(gse, {}).get("actual_strategy_check"),
                 )
@@ -294,6 +293,7 @@ class SampleFirst:
                     "conditions": json.dumps(names, ensure_ascii=False),
                     "same_condition": len(names) == 1,
                     "n_of_conditions": len(names),
+                    "samples_per_group": conditions.samples_per_group(names, mapping),
                     "condition_status": "resolved",
                     "condition_review_reason": "",
                 }, mapping

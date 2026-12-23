@@ -3,7 +3,21 @@
 from copy import deepcopy
 import json
 
-from app.review import display_rows, factor_groups
+import pytest
+
+from app.review import _with_group_sizes, display_rows, factor_groups
+from siftgeo import catalog
+from siftgeo.conditions import label_factor_count
+
+
+def test_factor_counts_use_full_labels_and_ignore_constant_fields():
+    assert label_factor_count([]) is None
+    assert label_factor_count(["Untreated"]) == 0
+    assert label_factor_count(["Control", "KO", "Rescue"]) == 1
+    labels = ["Genotype: WT + Dose: Low", "Genotype: WT + Dose: High", "Genotype: KO + Dose: High"]
+    assert label_factor_count(labels[:2]) == 1
+    assert label_factor_count(labels) == 2
+    assert label_factor_count([*labels, "Unknown"]) is None
 
 
 def test_crossed_conditions_give_short_unambiguous_labels_and_keep_qualifiers():
@@ -46,3 +60,40 @@ def test_shared_sample_uses_only_the_matching_study_alias_and_exports_stay_uncha
     assert records[0]["condition"] == "Drug · Late"
     assert json.loads(records[1]["condition"]) == {"GSE1": "Vehicle · Early", "GSE2": labels[1]}
     assert (studies, samples) == before
+
+
+def test_old_draft_counts_follow_condition_order_even_for_shared_samples():
+    studies = [
+        dict(gse="GSE1", sample_count=3, conditions='["Drug", "Control"]', n_of_conditions=2),
+        dict(gse="GSE2", sample_count=1, conditions='["Tumor"]', n_of_conditions=1),
+    ]
+    samples = [
+        dict(
+            gsm="GSM1",
+            gse_ids='["GSE1", "GSE2"]',
+            queried_gse_ids='["GSE1", "GSE2"]',
+            condition='{"GSE1": "Control", "GSE2": "Tumor"}',
+        ),
+        dict(gsm="GSM2", gse_ids='["GSE1"]', queried_gse_ids='["GSE1"]', condition="Drug"),
+        dict(gsm="GSM3", gse_ids='["GSE1"]', queried_gse_ids='["GSE1"]', condition="Control"),
+    ]
+    rows = _with_group_sizes(studies, samples)
+    assert [json.loads(row["samples_per_group"]) for row in rows] == [[1, 2], [1]]
+    assert "samples_per_group" not in studies[0]
+    assert len(catalog.memberships(rows, samples)) == 4
+    for invalid in ("[2, 1]", "[true, 2]", "[1]", "[1, 3]"):
+        rows[0]["samples_per_group"] = invalid
+        with pytest.raises(ValueError, match="samples_per_group"):
+            catalog.memberships(rows, samples)
+
+
+def test_unequal_crossed_groups_display_each_observed_combination_in_count_order():
+    labels = [
+        f"Genotype: {genotype} + Treatment: {drug}"
+        for drug in ("Vehicle", "Drug")
+        for genotype in ("WT", "KO")
+    ]
+    study = dict(gse="GSE1", conditions=json.dumps(labels), samples_per_group="[3, 1, 2, 3]")
+    shown, _ = display_rows([study], [], {"GSE1": factor_groups(labels)})
+    assert shown[0]["conditions"].split("  |  ") == ["WT · Vehicle", "KO · Vehicle", "WT · Drug", "KO · Drug"]
+    assert shown[0]["samples_per_group"] == study["samples_per_group"]

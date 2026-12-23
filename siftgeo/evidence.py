@@ -7,6 +7,31 @@ def normalize_quote(text):
     return " ".join(text.split())
 
 
+def characteristic_quotes(source, quote):
+    """Recover separate labeled values from one GSM without manufacturing a joined quotation."""
+    lines = [line.strip() for line in quote.splitlines() if line.strip()]
+    originals = [line.strip() for line in source.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        # An excerpt may not straddle a boundary between independent attributes.
+        for line in originals:
+            excerpt = source_evidence_quote(line, quote)
+            if excerpt:
+                return [excerpt]
+        return []
+    values = []
+    for line in lines:
+        key, _, value = line.partition(":")
+        if not key.strip() or not value.strip():
+            return []
+        matching = [
+            item for item in originals if normalize_quote(item).casefold() == normalize_quote(line).casefold()
+        ]
+        if not matching:
+            return []
+        values.append(line if line in matching else matching[0])
+    return values
+
+
 def source_evidence_quote(source, quote, *, allow_terminal_edit=True):
     """Recover the exact source excerpt, allowing only spacing, case and terminal punctuation differences."""
     # Prioritize a literal match if similar labels differ in case.

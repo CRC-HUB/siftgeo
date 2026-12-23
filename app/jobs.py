@@ -35,7 +35,7 @@ def restore_inputs():
             st.session_state[key] = value
 
 
-def start(operation, *, defer_checkpoint=False):
+def start(operation, *, defer_checkpoint=False, cancel=None):
     if JOB in st.session_state:
         return
     save_inputs()
@@ -45,7 +45,7 @@ def start(operation, *, defer_checkpoint=False):
         # A screen saves its final timing once the app queues the outcome chart.
         return discovery, state, None if defer_checkpoint else runs.download_bytes(discovery, state)
 
-    st.session_state[JOB] = Job(execute)
+    st.session_state[JOB] = Job(execute, cancel=cancel)
     st.rerun()
 
 

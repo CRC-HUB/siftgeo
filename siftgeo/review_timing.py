@@ -1,6 +1,6 @@
 """Private timing summaries for the review step, independent of scientific exports."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
 from io import StringIO
 from statistics import median
@@ -16,17 +16,21 @@ def study_times(included, calls, elapsed, errors, decisions=None):
     """Count only this attempt's calls, including work that finished during cancellation."""
     cached = set()
     requests = Counter()
+    corrections = defaultdict(list)
     for call in calls:
         if call.get("cache"):
             cached.add(call.get("input", {}).get("gse"))
         elif call.get("gse"):
             requests[call["gse"]] += 1
+            if repair := call.get("citation_repair"):
+                corrections[call["gse"]].append(repair)
     return [
         dict(
             gse=g,
             elapsed=elapsed.get(g),
             cached=g in cached,
             requests=requests[g],
+            **({"citation_repairs": corrections[g]} if g in corrections else {}),
             failed=g in errors,
             local=(decisions or {}).get(g, {}).get("source") == "samples"
             and not (decisions or {}).get(g, {}).get("model_fields"),
@@ -41,12 +45,20 @@ def summary(timing, included, metadata, model, status):
     details = timing.get("studies")
     cached = fresh = calls = repairs = local = None
     source = "Unknown"
+    corrections = []
     if details is not None:
         cached = sum(d["cached"] for d in details)
         fresh = sum(d["requests"] > 0 for d in details)
         local = sum(d.get("local", False) for d in details)
         calls = sum(d["requests"] for d in details)
-        repairs = sum(max(0, d["requests"] - 1) for d in details)
+        # Count requests, even when one fixes several citations. Older timings have only totals.
+        repairs = sum(
+            len(d["citation_repairs"]) if "citation_repairs" in d else max(0, d["requests"] - 1)
+            for d in details
+        )
+        corrections = [
+            {"gse": d["gse"], **repair} for d in details for repair in d.get("citation_repairs", [])
+        ]
         if local == len(included) and local:
             source = "Local"
         elif (cached and fresh) or (local and (cached or fresh)):
@@ -71,6 +83,7 @@ def summary(timing, included, metadata, model, status):
         "fresh": fresh,
         "calls": calls,
         "repairs": repairs,
+        "citation_repairs": corrections,
         **{key: timing.get(key) for key in ("elapsed", "catalog", "annotation", "tables")},
     }
 

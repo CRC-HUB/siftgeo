@@ -1,18 +1,21 @@
 """Screening orchestration with injectable I/O, callbacks and worker limits."""
 
 from collections import Counter
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from contextlib import contextmanager
 from http.client import HTTPException
 from threading import Event
 from time import perf_counter
 
-from . import conditions, interventions, replicates, review_timing, runs, workflow
+from .catalog import SCHEMA_VERSION
+from . import conditions, interventions, replicates, review_timing, runs, specimens, workflow
 from .progress import Journal
-from .execution import MODEL_LIMIT, track_model_calls
+from .execution import MODEL_LIMIT, check_cancelled, process_study, track_model_calls
 from .policy import CountEvidence, classify_candidate
 
 
-SCREENING_RESULT_VERSION = 4
+SCREENING_RESULT_VERSION = 5
 RAW_COUNT_RESULT_VERSION = 10
 
 
@@ -108,6 +111,7 @@ def screen(
     discovery=None,
     cancel=None,
     on_overlap=None,
+    on_accepted=None,
 ):
     started = perf_counter()
     if not supports_screening(discovery):
@@ -232,14 +236,24 @@ def screen(
                 )
         except relevance.CRCRelevanceValidationError as error:
             return (
-                {"decision": "unverified", "reason": str(error), **counts},
+                {
+                    "decision": "unverified",
+                    "reason": str(error),
+                    "screening_attempts": error.attempts,
+                    **counts,
+                },
                 None,
                 "Invalid study response. Marked unverified.",
             )
         except (OSError, ValueError) as error:
             stop.set()
             return (
-                {"decision": "unverified", "reason": str(error), **counts},
+                {
+                    "decision": "unverified",
+                    "reason": str(error),
+                    "screening_attempts": getattr(error, "screening_attempts", []),
+                    **counts,
+                },
                 None,
                 "CRC classification failed. Stopped starting new studies.",
             )
@@ -305,6 +319,8 @@ def screen(
                 recent,
                 gse in state.get("changed_studies", ()),
             )
+            if on_accepted and decision["decision"] == "include" and not stop.is_set():
+                on_accepted(gse, metadata)
             completed += 1
             report(completed, f"{gse} - {warning}" if warning else None)
     finally:
@@ -343,6 +359,131 @@ def screen(
         state["batches"][-1].update(completed=completed, interrupted=completed < len(selected), timing=timing)
 
 
+def _annotate(gse, retained, classifier, geo, catalog):
+    catalog_fields = [
+        field
+        for field in catalog.STUDY_FIELDS
+        if field != "comparisons" and field not in geo.RETIRED_STUDY_FIELDS
+    ]
+    study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
+
+    start = perf_counter()
+    study = dict(retained["study"])
+    records = retained["records"]
+    sample_metadata = [
+        {
+            "gsm": gsm,
+            **{field: geo.field_values(record, keys) for field, keys in geo.EXPORT_FIELDS.items()},
+            **{field: geo.field_values(record, keys) for field, keys in replicates.PROTOCOLS.items()},
+        }
+        for gsm, record in records.items()
+    ]
+    # A failed annotation must never produce an empty or guessed sample assignment.
+    # Keep catalog, merge and cancellation errors outside this per-study boundary.
+    try:
+        annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
+        assignments = annotation.get("interventions_by_gsm")
+        if not isinstance(assignments, dict) or assignments.keys() != records.keys():
+            raise ValueError("The model did not assign interventions to the complete sample roster.")
+        profile = annotation.get("specimens_by_gsm")
+        if not isinstance(profile, dict) or profile.keys() != records.keys():
+            raise ValueError("The model did not assign specimens to the complete sample roster.")
+        annotation.update(specimens.summary(profile))
+    except (ValueError, OSError) as exc:
+        error = str(exc).removeprefix(f"{gse}: ") or type(exc).__name__
+        return None, error, perf_counter() - start
+    study.update(annotation)
+    row = {field: study.get(field, "") for field in study_fields}
+    # A model uncertainty is encoded as "". A missing assessment has no such evidence.
+    row["contain_treatment"] = annotation.get("contain_treatment")
+    sample_types = annotation.get("sample_types")
+    row["contain_cell_lines"] = "cell_line" in sample_types.split("; ") if sample_types else ""
+    row["interventions_by_gsm"] = assignments
+    row["specimens_by_gsm"] = profile
+    row["n_of_factors"] = annotation.get("n_of_factors")
+    if "n_of_factors" not in annotation and by_gsm:
+        row["n_of_factors"] = conditions.label_factor_count(list(by_gsm.values()))
+    # A rescreen must never inherit historical replicate flags from Atlas.
+    for field in replicates.FIELDS:
+        row[field] = annotation.get(field, "")
+    row["replicate_details"] = annotation.get("replicate_details", {})
+    row["pooling_details"] = annotation.get("pooling_details")
+    row["possible_pairs"] = replicates.possible_pairs(sample_metadata)
+    return {**row, "conditions_by_gsm": by_gsm}, None, perf_counter() - start
+
+
+class ReviewPipeline:
+    """One screening batch. Forward accepted results to the review pool as they arrive."""
+
+    def __init__(self, geo, catalog, cancel, workers, requested_at):
+        self.geo, self.catalog = geo, catalog
+        self.cancel = cancel
+        self.requested_at = requested_at
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="review")
+        self.futures = {}
+        self.classifier = None
+        self.error = None
+        self.started = None
+        self.offset = 0
+
+    def submit(self, gse, metadata):
+        if self.cancel.is_set() or self.error is not None or gse in self.futures:
+            return
+        if self.classifier is None:
+            self.started, self.utc = perf_counter(), runs.utc()
+            try:
+                self.classifier = self.geo.make_condition_classifier("review")
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                # Report setup failure in the review tab without aborting eligibility.
+                self.error = str(exc) or type(exc).__name__
+                return
+            calls = getattr(self.classifier, "provenance", None)
+            self.offset = len(calls) if isinstance(calls, list) else 0
+
+        def task(item):
+            check_cancelled()
+            return _annotate(item, metadata, self.classifier, self.geo, self.catalog)
+
+        self.futures[gse] = self.pool.submit(copy_context().run, process_study, self.cancel, task, gse)
+
+    def stop(self):
+        self.cancel.set()
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+    def completed(self):
+        pending = {future: gse for gse, future in self.futures.items()}
+        for future in as_completed(pending):
+            try:
+                yield pending[future], future.result()
+            except CancelledError:
+                if not self.cancel.is_set():
+                    raise
+
+
+@contextmanager
+def automatic_review(state, *, enabled, geo, catalog, cancel, workers, requested_at):
+    """Keep worker objects out of portable checkpoints. Finish on the Results page."""
+    if not enabled:
+        yield None
+        return
+    pipeline = ReviewPipeline(geo, catalog, cancel, workers, requested_at)
+    try:
+        yield pipeline.submit
+        if not cancel.is_set() and not state["batches"][-1]["interrupted"]:
+            # Close submissions without delaying display of the screening chart.
+            pipeline.pool.shutdown(wait=False)
+            if pipeline.started is not None:
+                state["_pending_review"] = pipeline
+            return
+    finally:
+        if state.get("_pending_review") is not pipeline:
+            if pipeline.started is not None:
+                pipeline.stop()
+                collect_provenance(state, pipeline.classifier)
+            else:
+                pipeline.pool.shutdown()
+
+
 def prepare_catalog_preview(
     included,
     retained,
@@ -356,6 +497,7 @@ def prepare_catalog_preview(
     cancel=None,
     workers=6,
     history=None,
+    pipeline=None,
 ):
     """Time one real preparation, including failed and cancelled attempts."""
     started = perf_counter()
@@ -364,6 +506,11 @@ def prepare_catalog_preview(
     offset = len(calls) if isinstance(calls, list) else 0
     if classifier is None:
         classifier = geo.make_condition_classifier("review")
+    if pipeline is not None:
+        started, offset = pipeline.started, pipeline.offset
+        timings["started"] = pipeline.utc
+        timings["early_start"] = perf_counter() - started
+        cancel = pipeline.cancel
     status = "Failed"
     elapsed, errors = {}, {}
     try:
@@ -381,11 +528,17 @@ def prepare_catalog_preview(
             previous=previous,
             cancel=cancel,
             workers=workers,
+            pipeline=pipeline,
         )
         status = "Cancelled" if preview is None else "Partial" if errors else "Complete"
         return preview
     finally:
-        timings["elapsed"] = perf_counter() - started
+        if pipeline is not None and status in ("Failed", "Cancelled"):
+            pipeline.stop()
+        ended = perf_counter()
+        timings["elapsed"] = ended - started
+        if pipeline is not None and status in ("Complete", "Partial"):
+            timings["screen_to_tables"] = ended - pipeline.requested_at
         calls = getattr(classifier, "provenance", None)
         timings["studies"] = review_timing.study_times(
             included, calls[offset:] if isinstance(calls, list) else [], elapsed, errors
@@ -413,6 +566,7 @@ def _build_catalog_preview(
     previous,
     cancel,
     workers,
+    pipeline,
 ):
     """Build the proposed study and sample rows from the retained GEO records."""
     records_by_study = {gse: retained[gse]["records"] for gse in included}
@@ -428,54 +582,29 @@ def _build_catalog_preview(
             f"These studies are already in the catalog ({', '.join(sorted(already_saved))}). Run discovery again."
         )
 
-    catalog_fields = [
-        field
-        for field in catalog.STUDY_FIELDS
-        if field != "comparisons" and field not in geo.RETIRED_STUDY_FIELDS
-    ]
-    study_fields = list(dict.fromkeys([*catalog_fields, *geo.FIELDS[:7], *geo.COUNT_FIELDS, *geo.FIELDS[7:]]))
-
     def annotate(gse):
-        start = perf_counter()
-        study = dict(retained[gse]["study"])
-        sample_metadata = [
-            {
-                "gsm": gsm,
-                **{field: geo.field_values(record, keys) for field, keys in geo.EXPORT_FIELDS.items()},
-            }
-            for gsm, record in records_by_study[gse].items()
-        ]
-        # A failed annotation must never produce an empty or guessed sample assignment.
-        # Keep catalog, merge and cancellation errors outside this per-study boundary.
-        try:
-            annotation, by_gsm = classifier.classify_with_samples(study, sample_metadata)
-            assignments = annotation.get("interventions_by_gsm")
-            if not isinstance(assignments, dict) or assignments.keys() != records_by_study[gse].keys():
-                raise ValueError("The model did not assign interventions to the complete sample roster.")
-        except (ValueError, OSError) as exc:
-            error = str(exc).removeprefix(f"{gse}: ") or type(exc).__name__
-            return None, error, perf_counter() - start
-        study.update(annotation)
-        row = {field: study.get(field, "") for field in study_fields}
-        # A model uncertainty is encoded as "". A missing assessment has no such evidence.
-        row["contain_treatment"] = annotation.get("contain_treatment")
-        sample_types = annotation.get("sample_types")
-        row["contain_cell_lines"] = "cell_line" in sample_types.split("; ") if sample_types else ""
-        row["interventions_by_gsm"] = assignments
-        row["possible_pairs"] = replicates.possible_pairs(sample_metadata)
-        return {**row, "conditions_by_gsm": by_gsm}, None, perf_counter() - start
+        return _annotate(gse, retained[gse], classifier, geo, catalog)
+
+    def results():
+        if pipeline is not None:
+            yield from pipeline.completed()
+        remaining = [gse for gse in included if pipeline is None or gse not in pipeline.futures]
+        if remaining:
+            yield from workflow.completed_studies(remaining, annotate, cancel, workers)
 
     by_gse = {}
     cancel = cancel or Event()
     with measure_stage(timings, "annotation"):
-        for gse, (study, error, duration) in workflow.completed_studies(included, annotate, cancel, workers):
+        for gse, (study, error, duration) in results():
             elapsed[gse] = duration
             if error is not None:
                 errors[gse] = error
             else:
                 by_gse[gse] = study
             report(len(by_gse) + len(errors))
-    if len(by_gse) + len(errors) != len(included):
+    if pipeline is not None:
+        timings["annotation"] = perf_counter() - pipeline.started
+    if cancel.is_set() or len(by_gse) + len(errors) != len(included):
         return None
 
     merge_started = perf_counter()
@@ -490,6 +619,7 @@ def _build_catalog_preview(
             }
     pairs = {g: row.pop("possible_pairs") for g, row in by_gse.items()}
     preview = {
+        "catalog_version": SCHEMA_VERSION,
         "replicate_version": replicates.VERSION,
         "possible_pairs": {g: pairs[g] for g in included if pairs.get(g)},
         "replicate_sources": {g: replicates.SOURCES[g] for g in by_gse if g in replicates.SOURCES},
@@ -498,6 +628,7 @@ def _build_catalog_preview(
         "accessions": included,
         "annotations": by_gse,
         "intervention_version": interventions.MODEL_VERSION,
+        "specimen_version": specimens.VERSION,
         "grouping_version": "full",
         "grouping": {g: {"source": "full"} for g in by_gse},
         "condition_policy": conditions.POLICY["version"],

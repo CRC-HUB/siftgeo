@@ -23,6 +23,7 @@ class ActualStrategyValidationTests(unittest.TestCase):
         self.result = {
             'decision': 'include', 'crc_samples_present': 'present',
             'healthy_colorectal_samples_present': 'absent', relevance.POLYP_FIELD: 'absent',
+            relevance.LYNCH_FIELD: 'absent',
             'other_disease_cohorts_present': 'absent', 'other_cancer_cohorts_present': 'absent',
             'reason': 'Colorectal tumor biopsies.',
             'evidence': [{'gsm': 'GSM1', 'field': 'title', 'quote': 'Colorectal tumor biopsy', 'role': 'crc_cohort'}],
@@ -157,6 +158,8 @@ class ActualStrategyValidationTests(unittest.TestCase):
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'gpt-6-luna', folder, transport=transport)
             for _ in range(2):
                 result = classifier.classify_relevance(self.study, self.samples, library_strategies=['RNA-Seq'])
+                attempts = result.pop('screening_attempts')
+                self.assertEqual([item['stage'] for item in attempts], ['screen'])
                 self.assertEqual(result, self.result)
             transport.assert_called_once()
             request = transport.call_args.args[0]

@@ -91,3 +91,31 @@ def test_unavailable_timing_log_does_not_interrupt_review(tmp_path, monkeypatch)
     item = sample_attempt()
     review_timing.append_local(item)
     assert item["log_unavailable"] and item["status"] == "Complete"
+
+
+def test_interleaved_corrections_and_cache_hits_stay_with_their_studies():
+    repair = {
+        "outcome": "Corrected",
+        "seconds": 0.5,
+        "issues": [
+            {"path": "study_category[0].evidence[0]", "reason": "Missing citation", "source_field": None}
+        ],
+    }
+    calls = [
+        {"gse": "GSE2"},
+        {"gse": "GSE1"},
+        {"cache": True, "input": {"gse": "GSE3"}, "record": {"citation_repair": repair}},
+        {"gse": "GSE1", "citation_repair": repair},
+        {"gse": "GSE2", "citation_repair": dict(repair, outcome="Validation failed")},
+    ]
+    ids = ["GSE1", "GSE2", "GSE3"]
+    details = review_timing.study_times(ids, calls, {}, {"GSE2": "failed"})
+    assert details[2]["cached"] and not details[2].get("citation_repairs")
+    attempt = review_timing.summary({"studies": details}, ids, {}, "test", "Partial")
+    assert attempt["calls"] == 4 and attempt["repairs"] == 2
+    assert [(r["gse"], r["outcome"]) for r in attempt["citation_repairs"]] == [
+        ("GSE1", "Corrected"),
+        ("GSE2", "Validation failed"),
+    ]
+    csv_text = review_timing.history_csv([attempt])
+    assert "GSE1" not in csv_text and "Missing citation" not in csv_text

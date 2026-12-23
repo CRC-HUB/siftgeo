@@ -8,6 +8,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import sys
+from threading import Event
 from time import perf_counter, time
 
 import pandas as pd
@@ -23,7 +24,7 @@ import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
 import supp_file_checker  # noqa: E402
 import metadata_cache  # noqa: E402
-from siftgeo import workflow, runs, screening, review_timing, interventions  # noqa: E402
+from siftgeo import workflow, runs, screening, review_timing, interventions, specimens, catalog  # noqa: E402
 from siftgeo.workflow import effective_screening_row  # noqa: E402
 from siftgeo.clients import AtlasRepository, OpenAIClient  # noqa: E402
 from siftgeo.execution import session_storage  # noqa: E402
@@ -251,11 +252,16 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
         return
     overlap_message = "Eligibility checks finished. Checking sequencing read overlap…"
     def execute(report, on_overlap, cancel=None):
-        screening.screen(selected, classifier, state, geo=geo, relevance=relevance,
-                         discovery_geo_records=discovery_geo_records, screen_raw_counts=screen_raw_counts,
-                         library_strategies=library_strategies, library_sources=library_sources,
-                         discovery=discovery, completed_studies=completed_studies, report=report,
-                         refresh=metadata_cache.refresh_overlap, cancel=cancel, on_overlap=on_overlap)
+        cancel = cancel or Event()
+        with screening.automatic_review(state, enabled=auto_review and requested_at is not None,
+                                        geo=geo, catalog=supabase_catalog, cancel=cancel,
+                                        workers=RELEVANCE_WORKERS, requested_at=requested_at) as on_accepted:
+            screening.screen(selected, classifier, state, geo=geo, relevance=relevance,
+                             discovery_geo_records=discovery_geo_records, screen_raw_counts=screen_raw_counts,
+                             library_strategies=library_strategies, library_sources=library_sources,
+                             discovery=discovery, completed_studies=completed_studies, report=report,
+                             refresh=metadata_cache.refresh_overlap, cancel=cancel, on_overlap=on_overlap,
+                             on_accepted=on_accepted)
         if requested_at is not None:
             state["batches"][-1]["auto_review"] = auto_review
             state["_outcomes_requested_at"] = requested_at
@@ -403,6 +409,7 @@ def render_screening_details(timing, wait, stages, check_counts, times):
                    f"· {stages.get('input_tokens', 0):,} input tokens "
                    f"· {stages.get('output_tokens', 0):,} output tokens")
         st.caption(f"{stages.get('model_corrections', 0)} evidence corrections "
+                   f"· {stages.get('exclusion_rechecks', 0)} exclusion rechecks "
                    f"· {stages.get('transport_retries', 0)} API retries "
                    f"· {stages.get('rate_limits', 0)} rate limit responses. "
                    "API time includes retry delays. These totals are part of the work above.")
@@ -449,7 +456,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                                         "results in this session. Downloads cover the selected mode.")
         st.session_state.setdefault(AUTO_REVIEW_KEY, discovery.get("auto_review", not audit))
         auto_review = review_option.checkbox("Automatically prepare review tables", key=AUTO_REVIEW_KEY,
-                                             help="Annotate accepted studies after screening. Leave off to prepare "
+                                             help="Start annotating each study as soon as it passes screening. Leave off to prepare "
                                                   "tables later from Results. New annotations can incur OpenAI charges.")
         discovery["auto_review"] = auto_review
         state = screening_workspace(discovery, library_strategies, check_counts)
@@ -471,7 +478,9 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         with st.container(horizontal=True, vertical_alignment="center"):
             label = "Screen & prepare review tables" if auto_review else "Screen studies"
             st.button(label, key="check_crc_relevance", type="primary", disabled=not pending,
-                      icon=":material/fact_check:", on_click=start_screen_timer, args=(pending,))
+                      icon=":material/fact_check:", on_click=start_screen_timer, args=(pending,),
+                      help="A proposed CRC exclusion gets a second assessment. Invalid evidence can trigger "
+                           "one correction per study. Both can incur additional OpenAI charges.")
             if rows:
                 st.page_link(results_page(), label="View results", icon=":material/arrow_forward:")
 
@@ -610,6 +619,14 @@ def render_screen_results(discovery, state, library_strategies):
             row = rows[gse]
             effective = effective_screening_row(state, gse)
             st.text(screening_rationale(effective))
+            attempts = row.get('screening_attempts', [])
+            if len(attempts) > 1 or any(item.get('validation_error') for item in attempts):
+                for item in attempts:
+                    label = {'screen': 'Initial assessment', 'repair': 'Evidence correction',
+                             'recheck': 'Exclusion recheck'}[item['stage']]
+                    detail = ' · '.join(str(value) for value in (label, item.get('decision'),
+                                       item.get('reason'), item.get('validation_error'), item.get('error')) if value)
+                    st.text(detail)
             if row.get('screening_method') == 'sample_exclusion_v1':
                 st.caption(f"Stopped at sample {row['samples_checked']} in the disease check. "
                            "Skipped count verification and model assessment.")
@@ -656,9 +673,9 @@ def render_screen_results(discovery, state, library_strategies):
     audit = StringIO(newline='')
     stage_fields = ['metadata_seconds', 'counts_seconds', 'relevance_seconds', 'model_setup_seconds', 'model_wait_seconds',
                     'model_response_seconds', 'model_calls', 'input_tokens', 'output_tokens',
-                    'model_corrections', 'transport_retries', 'rate_limits', 'model_cache_hits']
+                    'model_corrections', 'exclusion_rechecks', 'transport_retries', 'rate_limits', 'model_cache_hits']
     audit_fields = [*review_fields, *stage_fields, 'check_raw_counts', 'decision_source', 'automated_decision', 'automated_reason',
-                    'count_verification', 'cohort_evidence']
+                    'count_verification', 'cohort_evidence', 'screening_attempts']
     if library_strategies:
         audit_fields.append('actual_strategy_evidence')
     writer = csv.DictWriter(audit, fieldnames=audit_fields)
@@ -668,6 +685,7 @@ def render_screen_results(discovery, state, library_strategies):
                       'check_raw_counts': check_counts, 'automated_decision': rows[row['gse']]['decision'],
                       'automated_reason': rows[row['gse']]['reason'],
                       'count_verification': json.dumps(rows[row['gse']].get("count_verification", {})),
+                      'screening_attempts': json.dumps(rows[row['gse']].get("screening_attempts", [])),
                       'cohort_evidence': json.dumps(rows[row['gse']].get("evidence", []))}
                      for row in table)
     st.download_button("Download screening review (CSV)", data=audit.getvalue(),
@@ -680,14 +698,14 @@ def render_screen_results(discovery, state, library_strategies):
     return False
 
 
-def prepare_catalog_preview(included, retained, classifier, *, previous=None, history=None, audit=False):
+def prepare_catalog_preview(included, retained, classifier, *, previous=None, history=None, audit=False, pipeline=None):
     progress = st.progress(0, text="Preparing study annotations and sample rows...")
     def report(n):
         progress.progress(n / len(included), text=f"Processed {n:,} of {len(included):,} studies")
     try:
         return screening.prepare_catalog_preview(included, retained, classifier, previous=previous,
             geo=geo, catalog=supabase_catalog, atlas=None if audit else AtlasRepository(supabase_catalog), report=report,
-            workers=RELEVANCE_WORKERS, history=history)
+            workers=RELEVANCE_WORKERS, history=history, pipeline=pipeline)
     finally:
         progress.empty()
 
@@ -744,6 +762,11 @@ def render_condition_review(preview, retained):
 
 
 def render_catalog_preview(candidates, state, *, auto_prepare, updates):
+    pipeline = state.pop("_pending_review", None)
+    if pipeline is not None and not auto_prepare:
+        pipeline.stop()
+        screening.collect_provenance(state, pipeline.classifier)
+        pipeline = None
     included = tuple(gse for gse in candidates if gse in state['rows']
                      and effective_screening_row(state, gse)['decision'] == 'include')
     if not included:
@@ -763,11 +786,15 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
 
         ready = (preview and preview["accessions"] == included and not state.get("changed_studies")
                  and not preview.get("annotation_errors") and preview.get("intervention_version") == interventions.MODEL_VERSION
+                 and preview.get("specimen_version") == specimens.VERSION
+                 and preview.get("catalog_version") == catalog.SCHEMA_VERSION
                  and "annotations" in preview and all("conditions_by_gsm" in row for row in preview["annotations"].values()))
         if auto_prepare or (not ready and prepare_button()):
             classifier = None
             try:
-                classifier = geo.make_condition_classifier('review')
+                if pipeline is not None and pipeline.error:
+                    raise ValueError(pipeline.error)
+                classifier = pipeline.classifier if pipeline is not None else geo.make_condition_classifier('review')
                 if st.session_state.get("search_background") is True:
                     def background(job):
                         job.update(f"Preparing review tables for {len(included):,} studies")
@@ -776,6 +803,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                                 included, state["metadata"], classifier, geo=geo, catalog=supabase_catalog,
                                 atlas=None if audit else AtlasRepository(supabase_catalog), workers=RELEVANCE_WORKERS,
                                 previous=preview or state.get("previous_preview"), cancel=job.cancel, history=history,
+                                pipeline=pipeline,
                                 report=lambda n: job.update(f"Processed {n:,} of {len(included):,} studies"))
                             if prepared is not None:
                                 state["catalog_preview"] = prepared
@@ -787,10 +815,11 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                         finally:
                             screening.collect_provenance(state, classifier)
                         return discovery, state
-                    jobs.start(background)
+                    jobs.start(background, cancel=pipeline.cancel if pipeline is not None else None)
                 with updates, st.spinner("Preparing review tables", show_time=True):
                     preview = prepare_catalog_preview(included, state['metadata'], classifier, audit=audit,
-                                                      previous=preview or state.get("previous_preview"), history=history)
+                                                      previous=preview or state.get("previous_preview"), history=history,
+                                                      pipeline=pipeline)
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
                 screening.collect_provenance(state, classifier)
                 state.setdefault("annotation_failures", []).append({"error": str(error), "time": runs.utc()})
@@ -812,9 +841,17 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
 
         if (preview and not state.get('changed_studies') and preview['accessions'] == included and 'annotations' in preview
                 and all('conditions_by_gsm' in row for row in preview['annotations'].values())):
+            if (duration := preview.get("timings", {}).get("screen_to_tables")) is not None:
+                st.caption(f"Screening and review · {duration:.1f} s total")
             if preview.get("intervention_version") != interventions.MODEL_VERSION:
                 st.info("This draft uses earlier intervention categories. Preparing the tables again uses "
                         "the new categories and may incur model charges.")
+            elif "specimen_version" not in preview:
+                st.info("This draft predates sample-level specimen labels. Preparing the tables again "
+                        "adds them and may incur model charges.")
+            elif preview.get("catalog_version") == 7:
+                st.info("This draft has no replicate assessments. Preparing the tables again adds them "
+                        "and may incur model charges.")
             if history and history[-1]["status"] in ("Failed", "Cancelled"):
                 st.warning("The latest preparation did not finish. These tables are from the previous draft.")
             if errors := preview.get('annotation_errors'):
@@ -1122,6 +1159,7 @@ def render_results():
             render_catalog_preview(result["candidates"], state, auto_prepare=auto, updates=updates)
         with details:
             run_record(result, show_source=True)
+            review.render_citation_repairs(state.get("review_attempts", []))
         if runs.overlap_pending(result):
             retrieval_controls(result)
         else:

@@ -1,6 +1,5 @@
 """Evidence for catalog annotations, independent of assigning GSMs to conditions."""
 
-from collections import defaultdict
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -15,8 +14,7 @@ CATEGORIES = {
     )["categories"]
 }
 TREATMENT = ("contain_treatment", "treatment_type")
-REPLICATES = ("technical_replicates", "biological_replicates")
-FIELDS = ("seq_type", "sample_types", *TREATMENT, *REPLICATES, "study_category")
+FIELDS = ("seq_type", "sample_types", *TREATMENT, "study_category")
 
 
 @dataclass
@@ -174,85 +172,6 @@ def _treatments(result, samples, design):
         result.record("treatment_type", "not_reported", reason)
 
 
-def _replication(result, samples, groups, design):
-    donors = defaultdict(set)
-    for sample in samples:
-        ids = re.findall(
-            r"(?:^|[,;\n])\s*(?:patient|donor|subject|animal)[ _]id\s*:\s*([^;,\n]+)",
-            sample.get("characteristics", ""),
-            re.I,
-        )
-        if len(ids) == 1 and ids[0].strip().casefold() not in {
-            "",
-            "unknown",
-            "na",
-            "n/a",
-            "missing",
-            "none",
-            "not reported",
-        }:
-            donors[groups[sample["gsm"]]].add(ids[0].strip().casefold())
-    for name, kind in zip(REPLICATES, (r"tech(?:nical)?", r"bio(?:l|logical)?")):
-        marker = rf"\b{kind}[ _-]+rep(?:licate)?s?"
-        numbered = re.compile(marker + r"[\s:#_-]*(\d+)\b", re.I)
-        marker += r"\b"
-        ids = defaultdict(set)
-        for sample in samples:
-            text = "\n".join(sample.get(k, "") for k in ("title", "characteristics", "description"))
-            numbers = set(numbered.findall(text))
-            if len(numbers) == 1:
-                ids[groups[sample["gsm"]]].update(numbers)
-        typed = any(len(numbers) >= 2 for numbers in ids.values())
-        negated = re.search(
-            rf"\b(?:no|without|one|single|1|zero|0|lack of)\s+{marker}|{marker}\s+(?:were )?not\b",
-            design,
-            re.I,
-        )
-        repeated = re.search(
-            rf"\b(?:[2-9]|\d{{2,}}|two|three|four|five|six|multiple|several)\s+(?:independent\s+)?{marker}",
-            design,
-            re.I,
-        )
-        independent = name == "biological_replicates" and any(len(v) >= 2 for v in donors.values())
-        if independent and not negated:
-            result.record(name, "T", "Distinct reported biological unit IDs within a condition")
-        elif typed and not negated:
-            result.record(name, "T", "Distinct explicitly typed replicate IDs within a condition")
-        elif (
-            repeated
-            and not negated
-            and len(samples) >= 2
-            and not re.search(
-                r"\b(?:planned|intended|failed|excluded|pooled|unavailable|other stud(?:y|ies))\b",
-                design,
-                re.I,
-            )
-        ):
-            result.record(name, "T", repeated.group(0) + " in the study design")
-        elif (negated and (typed or repeated or independent)) or (
-            not negated
-            and (
-                re.search(marker, design, re.I)
-                or re.search(
-                    r"\b(?:independent (?:cultures|animals|patients|donors)|different (?:patients|donors))\b"
-                    if name == "biological_replicates"
-                    else r"\b(?:resequenced|sequenced twice|duplicate libraries|same (?:rna|lysate|extract))\b",
-                    design,
-                    re.I,
-                )
-            )
-        ):
-            result.defer([name], "Study design needs interpretation of replicate evidence")
-        elif negated and re.search(
-            rf"\b(?:no|without|zero|0)\s+{marker}(?!\s+(?:(?:were|are)\s+)?(?:reported|described|specified|mentioned))",
-            design,
-            re.I,
-        ):
-            result.record(name, "F", "The study design explicitly excludes this replicate type")
-        else:
-            result.record(name, "", "Replication of this type is not established by the supplied metadata")
-
-
 def _categories(result, study, samples, design):
     title = study.get("title") or ""
     summary = study.get("geo_summary") or ""
@@ -305,7 +224,7 @@ def _categories(result, study, samples, design):
         )
 
 
-def assess(study, samples, groups, *, check=None, geo=None):
+def assess(study, samples, *, check=None, geo=None):
     """Group membership is read-only. Study text can clarify annotations but never changes groups."""
     result = Assessment()
     design = " ".join(study.get(k) or "" for k in ("title", "geo_overall_design")).strip()
@@ -313,6 +232,5 @@ def assess(study, samples, groups, *, check=None, geo=None):
     _materials(result, samples, geo)
     context = design + " " + (study.get("geo_summary") or "")
     _treatments(result, samples, context)
-    _replication(result, samples, groups, context)
     _categories(result, study, samples, design)
     return result

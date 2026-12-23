@@ -1658,11 +1658,11 @@ DEFAULT_ENRICHMENT_OUTPUT = Path('pephub_colorectal_geo_types.csv')
 FIELDS = ['gse', 'title', 'geo_release_status', 'sample_count', 'geo_experiment_type', 'geo_overall_design', 'geo_species',
           'seq_type', 'contain_treatment', 'treatment_type', 'contain_cell_lines', 'sample_types', 'same_condition',
           'conditions', 'n_of_conditions', 'condition_status', 'condition_review_reason',
-          'technical_replicates', 'biological_replicates', 'study_category']
+          'samples_per_group', 'study_category']
 RETIRED_STUDY_FIELDS = frozenset({'sample_condition', 'biological_condition', 'subcategories'})
 LLM_ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'condition_status', 'condition_review_reason', 'sample_types', 'seq_type',
                          'contain_treatment', 'treatment_type',
-                         'technical_replicates', 'biological_replicates', 'study_category')
+                         'samples_per_group', 'study_category')
 
 
 GEO_LIBRARY_SOURCES = (

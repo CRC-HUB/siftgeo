@@ -130,6 +130,7 @@ def run_once(providers, root, workers):
     calls = providers.calls.copy()
     calls["count_retries"] = len(retry)
     calls["model_validation_failures"] = sum("validation_error" in m for m in state.get("models", []))
+    calls["exclusion_rechecks"] = sum(m.get("stage") == "recheck" for m in state.get("models", []))
     calls["sample_exclusions"] = sum(e.get("reason_code") == "sample_exclusion" for e in state["history"])
     checked = sum("counts" in e.get("timing", {}) for e in state["history"])
     calls["count_cache_hits"] = checked - calls["count_reads"]
@@ -177,7 +178,8 @@ def benchmark(*, repeats=5, workers=6):
                     "model_validation_failures": 2,
                     "sample_exclusions": 1,
                     "count_reads": 15 if mode == "cold" else 2,
-                    "model_requests": 12 if mode == "cold" else 2,
+                    "model_requests": 14 if mode == "cold" else 2,
+                    "exclusion_rechecks": 2 if mode == "cold" else 0,
                     "model_cache_hits": 0 if mode == "cold" else 10,
                     "count_cache_hits": 0 if mode == "cold" else 12,
                 }.items():

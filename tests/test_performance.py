@@ -925,11 +925,11 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
     classifier = Mock(model="fixture", provenance=[])
     classifier.classify_relevance.return_value = {"decision": "include", "reason": "CRC"}
     annotation = Mock(provenance=[])
-    from tests import mock_interventions
+    from tests import mock_assignments
 
     annotation.classify_with_samples.return_value = (
         {
-            "interventions_by_gsm": mock_interventions("GSM1"),
+            **mock_assignments("GSM1"),
             "condition_status": "resolved",
             "n_of_conditions": 1,
             "conditions": '["Tumor"]',
@@ -986,6 +986,95 @@ def test_streamlit_background_screen_and_draft_wait_for_overlap(check_counts):
         assert len(state["review_attempts"]) == 1
         classifier.classify_relevance.assert_called_once()
         annotation.classify_with_samples.assert_called_once()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_auto_review_overlaps_screening_without_duplicate_calls(background, monkeypatch):
+    from tests import mock_assignments
+
+    first_annotation = Event()
+    model = Mock(model="fixture", provenance=[])
+    review = Mock(model="fixture", provenance=[])
+
+    def classify(study, samples, **options):
+        if study["gse"] == "GSE1":
+            assert first_annotation.wait(5), "Screening blocked the review pool"
+        choice = {"GSE3": "exclude", "GSE4": "uncertain"}.get(study["gse"], "include")
+        return {"decision": choice, "reason": "fixture"}
+
+    def annotate(study, samples):
+        assert execution.session_cache.get() is not None
+        gsm = samples[0]["gsm"]
+        review.provenance.append({"gse": study["gse"], "cache": False})
+        if study["gse"] == "GSE2":
+            first_annotation.set()
+        return {
+            **mock_assignments(gsm),
+            "condition_status": "resolved",
+            "n_of_conditions": 1,
+            "conditions": '["Tumor"]',
+        }, {gsm: "Tumor"}
+
+    model.classify_relevance.side_effect = classify
+    review.classify_with_samples.side_effect = annotate
+    monkeypatch.setattr(geo, "fetch_series_and_samples", records)
+    monkeypatch.setattr(
+        ui.relevance,
+        "candidate_study_and_samples",
+        lambda gse, *args, **kw: ({"gse": gse, "sample_count": 1}, []),
+    )
+    monkeypatch.setattr(ui.relevance.OpenAICRCRelevanceClassifier, "from_env", lambda: model)
+    monkeypatch.setattr(geo, "make_condition_classifier", lambda mode: review)
+    test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=15).run()
+    test.radio(key="study_source").set_value("list").run()
+    test.text_area(key="audit_gse_input").set_value("GSE1 GSE2 GSE3 GSE4").run()
+    test.checkbox(key="search_background").set_value(background).run()
+    test.button(key="load_audit").click().run()
+    test.checkbox(key=ui.AUTO_REVIEW_KEY).check().run()
+    test.button(key="check_crc_relevance").click().run()
+    test.switch_page("app/screening_results.py")
+    while ui.jobs.JOB in test.session_state:
+        test.session_state[ui.jobs.JOB].future.result(timeout=8)
+        test.run()
+    assert not test.exception and not test.error
+    _, state = runs.replay(test.session_state["checkpoint_bytes"])
+    assert "_pending_review" not in state
+    assert [r["gse"] for r in state["catalog_preview"]["studies"]] == ["GSE1", "GSE2"]
+    assert state["review_attempts"][0]["calls"] == 2
+    assert state["catalog_preview"]["timings"]["early_start"] > 0
+    elapsed = state["catalog_preview"]["timings"]["screen_to_tables"]
+    assert elapsed >= state["screen_timing"]["outcomes_elapsed"]
+    assert elapsed >= state["catalog_preview"]["timings"]["elapsed"]
+    assert any(f"Screening and review · {elapsed:.1f} s total" in c.value for c in test.caption)
+    assert [c.args[0]["gse"] for c in review.classify_with_samples.call_args_list] == ["GSE2", "GSE1"]
+    test.run()
+    assert review.classify_with_samples.call_count == 2
+
+
+def test_cancel_stops_queued_annotations_and_retains_already_billed_calls(monkeypatch):
+    cancel, started, release = Event(), Event(), Event()
+    review = Mock(model="fixture", provenance=[])
+
+    def annotate(study, samples):
+        review.provenance.append({"gse": study["gse"], "cache": False})
+        started.set()
+        assert release.wait(5)
+        raise ValueError("Fixture error")
+
+    review.classify_with_samples.side_effect = annotate
+    monkeypatch.setattr(geo, "make_condition_classifier", lambda mode: review)
+    state = {"batches": [{"interrupted": False}]}
+    with screening.automatic_review(
+        state, enabled=True, geo=geo, catalog=catalog, cancel=cancel, workers=1, requested_at=0
+    ) as submit:
+        for gse in ["GSE1", "GSE2"]:
+            submit(gse, {"study": {"gse": gse}, "records": {}})
+        assert started.wait(5)
+        cancel.set()
+        release.set()
+    assert "_pending_review" not in state
+    assert state["models"] == [{"gse": "GSE1", "cache": False}]
+    review.classify_with_samples.assert_called_once()
 
 
 def test_cancelled_screen_does_not_start_review_even_if_last_request_completes():
@@ -1057,7 +1146,7 @@ def test_explicit_list_validation_and_preservation():
 @pytest.mark.parametrize("source", ["atlas", "list"])
 @pytest.mark.parametrize("counts,auto", [(False, False), (True, False), (False, True), (True, True)])
 def test_read_only_audit_modes(source, counts, auto):
-    from tests import mock_interventions
+    from tests import mock_assignments
 
     def fetch(gse, pace):
         return (
@@ -1071,7 +1160,7 @@ def test_read_only_audit_modes(source, counts, auto):
     annotation = Mock(provenance=[])
     annotation.classify_with_samples.return_value = (
         {
-            "interventions_by_gsm": mock_interventions("GSM1"),
+            **mock_assignments("GSM1"),
             "condition_status": "resolved",
             "n_of_conditions": 1,
             "conditions": '["Tumor"]',

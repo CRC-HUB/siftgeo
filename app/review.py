@@ -1,13 +1,50 @@
 """Readable views of a validated draft. Never change the underlying catalog rows."""
 
-from collections import Counter
+from collections import defaultdict
 import json
 from math import prod
 import re
 
 import streamlit as st
 
-from siftgeo import catalog, replicates
+from siftgeo import catalog, conditions, replicates
+
+
+def render_citation_repairs(history):
+    """Show only actual review requests. A single request can address multiple citations."""
+    rows = []
+    count = 0
+    for attempt, item in enumerate(history, 1):
+        for repair in item.get("citation_repairs", []):
+            count += 1
+            for index, issue in enumerate(repair["issues"]):
+                path = issue["path"]
+                field = re.split(r"[.\[]", path, maxsplit=1)[0]
+                rows.append(
+                    {
+                        "Review": attempt,
+                        "Study": repair["gse"],
+                        "Annotation": "Condition groups"
+                        if field == "axes"
+                        else field.replace("_", " ").capitalize(),
+                        "Reason": issue["reason"],
+                        "Outcome": repair["outcome"],
+                        "Request (s)": repair["seconds"] if index == 0 else None,
+                        "GEO field": issue["source_field"],
+                        "Citation path": path,
+                    }
+                )
+    if rows:
+        with st.expander(f"Review citation corrections ({count})"):
+            st.caption(
+                "Each row identifies a citation. Request time appears once per call, even when several citations needed correction."
+            )
+            st.dataframe(
+                rows,
+                hide_index=True,
+                width="stretch",
+                column_config={"Request (s)": st.column_config.NumberColumn(format="%.2f")},
+            )
 
 
 def _short_value(field, value):
@@ -24,17 +61,10 @@ def _short_value(field, value):
 
 def factor_groups(labels):
     """Split named factors only when every condition has the same unambiguous structure."""
-    if not labels:
+    parsed = conditions.named_factors(labels)
+    if not parsed or "Samples" in parsed[0]:
         return None
-    parsed = []
-    for label in labels:
-        parts = [part.partition(": ") for part in label.split(" + ")]
-        if len(parts) < 2 or any(not name or not value for name, _, value in parts):
-            return None
-        fields = tuple(name for name, _, _ in parts)
-        if len(set(fields)) != len(fields) or "Samples" in fields or (parsed and fields != tuple(parsed[0])):
-            return None
-        parsed.append({name: value for name, _, value in parts})
+    fields = tuple(parsed[0])
 
     aliases = {}
     notes = []
@@ -62,6 +92,9 @@ def display_rows(studies, samples, groups):
     for study in studies:
         info = groups.get(study["gse"])
         summary = info["summary"] if info else " · ".join(json.loads(study["conditions"]))
+        if info and study.get("samples_per_group") and len(set(json.loads(study["samples_per_group"]))) > 1:
+            # A product shorthand does not specify the order of unequal group sizes.
+            summary = "  |  ".join(info["labels"].values())
         study_rows.append(dict(study, conditions=summary))
 
     def short(gse, label):
@@ -83,9 +116,36 @@ def display_rows(studies, samples, groups):
 
 
 def _review_columns(rows):
+    profile = {}
+    if "specimen_types" in rows[0]:
+        profile = {
+            "specimen_types": st.column_config.TextColumn(
+                "Specimens",
+                help="Material profiled across all samples. Unresolved indicates missing or conflicting evidence.",
+            ),
+            "n_specimen_types": st.column_config.NumberColumn(
+                "Types", help="Distinct specimen types identified, excluding unresolved samples."
+            ),
+            "multiple_specimen_types": st.column_config.TextColumn(
+                "Multiple types",
+                help="Yes means at least two types were identified. No requires all samples to share one known type.",
+            ),
+            "anatomical_sites": "Collection sites",
+            "experimental_models": "Models",
+            **({"cell_compartments": "Cell compartments"} if "cell_compartments" in rows[0] else {}),
+        }
+    elif "specimen_type" in rows[0]:
+        profile = {
+            "specimen_type": "Specimen",
+            "anatomical_site": "Collection site",
+            "experimental_model": "Model",
+            **({"cell_compartment": "Cell compartment"} if "cell_compartment" in rows[0] else {}),
+            "biological_material": "Reported material",
+        }
     if "treatment_status" not in rows[0]:
-        return {}
+        return profile
     return {
+        **profile,
         "intervention_type": st.column_config.TextColumn(
             "Intervention type",
             help="Gene perturbation covers changes to DNA or gene expression. The Method column "
@@ -124,9 +184,28 @@ def _display_exposure(row):
     return shown
 
 
+def _with_group_sizes(studies, samples):
+    """Compute missing counts for old drafts, leaving their archived exports intact."""
+    if all(row.get("samples_per_group") for row in studies):
+        return studies
+    assignments = defaultdict(dict)
+    for link in catalog.memberships(studies, samples, subset=True):
+        assignments[link["gse"]][link["gsm"]] = link["condition"]
+    return [
+        dict(
+            row,
+            samples_per_group=conditions.samples_per_group(
+                json.loads(row["conditions"]), assignments[row["gse"]]
+            ),
+        )
+        for row in studies
+    ]
+
+
 @st.fragment
 def render_tables(preview, hidden):
-    studies, samples = preview["studies"], preview["samples"]
+    samples = preview["samples"]
+    studies = _with_group_sizes(preview["studies"], samples)
     groups = {}
     for row in studies:
         if details := factor_groups(json.loads(row["conditions"])):
@@ -141,12 +220,41 @@ def render_tables(preview, hidden):
     studies_tab, samples_tab = st.tabs(["Studies", "Samples"])
     with studies_tab:
         study_rows = [_display_exposure({k: v for k, v in row.items() if k not in hidden}) for row in shown]
-        for row in study_rows:
-            for key in replicates.FIELDS:
-                if key in row:
-                    row[key] = replicates.display(row[key], preview.get("replicate_version"))
-        columns = _review_columns(study_rows)
-        leading = ["gse", "n_of_conditions", "conditions", *columns]
+        for row, original in zip(study_rows, studies, strict=True):
+            if "n_of_factors" not in row:
+                # Display older drafts without mutating the saved rows or their exports.
+                row["n_of_factors"] = conditions.label_factor_count(json.loads(original["conditions"]))
+            if "multiple_specimen_types" in row:
+                row.pop("sample_types", None)
+                row["multiple_specimen_types"] = {True: "Yes", False: "No", None: "Unresolved"}[
+                    row["multiple_specimen_types"]
+                ]
+            row["samples_per_group"] = ", ".join(map(str, json.loads(original["samples_per_group"])))
+            annotation = preview.get("annotations", {}).get(row["gse"], {})
+            details = replicates.review_details(annotation)
+            row.update(replicates.review_values(row, details, preview.get("replicate_version")))
+        replication = {
+            "biological_replicates": st.column_config.TextColumn(
+                "Biological replicates",
+                help="Independent biological units measured separately within a condition. "
+                "Probable means the evidence is suggestive. No requires explicit absence. "
+                "Unknown means evidence is missing or conflicting.",
+            ),
+            "technical_replicates": st.column_config.TextColumn(
+                "Technical replicates",
+                help="Repeated measurements of the same biological material under the same condition. "
+                "Probable means the evidence is suggestive. No requires explicit absence. "
+                "Unknown means evidence is missing or conflicting.",
+            ),
+            "biological_pooling": st.column_config.TextColumn(
+                "RNA pooling",
+                help="RNA combined before library preparation. Each pool contributes "
+                "one biological observation, regardless of how many samples went into it.",
+            ),
+        }
+        columns = {k: v for k, v in replication.items() if k in study_rows[0]}
+        columns.update(_review_columns(study_rows))
+        leading = ["gse", "n_of_conditions", "n_of_factors", "conditions", "samples_per_group", *columns]
         st.dataframe(
             study_rows,
             hide_index=True,
@@ -155,17 +263,19 @@ def render_tables(preview, hidden):
             column_config={
                 "gse": "Study",
                 "n_of_conditions": "Groups",
+                "n_of_factors": st.column_config.NumberColumn(
+                    "Factors",
+                    format="%d",
+                    help="Number of variables defining the observed groups. Genotype and treatment "
+                    "count as two factors even if some combinations are missing. A shared condition has zero.",
+                ),
                 "conditions": st.column_config.TextColumn("Conditions", width="large"),
+                "samples_per_group": st.column_config.TextColumn(
+                    "Samples per group",
+                    help="GEO samples (GSMs) in condition order. For crossed factors, see the breakdown below. "
+                    "These counts do not establish biological independence.",
+                ),
                 **columns,
-                **{
-                    key: st.column_config.TextColumn(
-                        key.replace("_", " ").capitalize(),
-                        help="Yes means documented. No requires explicit evidence of absence. "
-                        "Unknown means the sources are insufficient or conflicting.",
-                    )
-                    for key in ("technical_replicates", "biological_replicates")
-                    if key in study_rows[0]
-                },
             },
         )
         for row in study_rows:
@@ -178,7 +288,7 @@ def render_tables(preview, hidden):
                     message += f" The publication reports {source['reported_pairs']} pairs."
                 st.warning(message + " Verify patient IDs before paired analysis.")
             if source:
-                st.caption(f"{gse} · [Replication evidence]({source['url']}) · {source['excerpt']}")
+                st.caption(f"{gse} · [Study design evidence]({source['url']}) · {source['excerpt']}")
             if pairs:
                 with st.expander(f"Check possible pairs for {gse}"):
                     st.caption(
@@ -195,14 +305,11 @@ def render_tables(preview, hidden):
                 next(iter(groups)) if len(groups) == 1 else st.selectbox("Condition breakdown", list(groups))
             )
             info = groups[gse]
-            counts = Counter(
-                row["condition"]
-                for row in catalog.memberships(studies, samples, subset=True)
-                if row["gse"] == gse
-            )
-            st.markdown(f"**{gse}** · {len(info['rows'])} conditions · {sum(counts.values())} samples")
+            study = next(row for row in studies if row["gse"] == gse)
+            sizes = json.loads(study["samples_per_group"])
+            st.markdown(f"**{gse}** · {len(info['rows'])} conditions · {sum(sizes)} samples")
             st.dataframe(
-                [dict(row, Samples=counts[label]) for label, row in zip(info["labels"], info["rows"])],
+                [dict(row, Samples=size) for row, size in zip(info["rows"], sizes, strict=True)],
                 hide_index=True,
                 width="stretch",
             )

@@ -48,6 +48,7 @@ def _snapshot(path):
         "policy": draft.get("condition_policy"),
         "grouping_version": draft.get("grouping_version", "full"),
         "intervention_version": draft.get("intervention_version"),
+        "specimen_version": draft.get("specimen_version"),
         "vocabulary_sha256": draft.get("vocabulary_sha256"),
         "status": status,
         "studies": len(studies),
@@ -83,6 +84,8 @@ def compare_annotations(archives):
                 continue
             fields = _changed(ref["study"], row["study"])
             changed_labels = _changed(ref["labels"], row["labels"])
+            before = ref["annotation"].get("specimens_by_gsm", {})
+            after = row["annotation"].get("specimens_by_gsm", {})
             report["differences"].append(
                 {
                     "run_id": current["run_id"],
@@ -98,6 +101,13 @@ def compare_annotations(archives):
                     "manual_review_changed": ref["review"] != row["review"],
                     "annotation_error_changed": ref["error"] != row["error"],
                     "changed_sample_labels": changed_labels,
+                    "specimen_changes": {
+                        gsm: {
+                            field: [before.get(gsm, {}).get(field), after.get(gsm, {}).get(field)]
+                            for field in _changed(before.get(gsm, {}), after.get(gsm, {}))
+                        }
+                        for gsm in _changed(before, after)
+                    },
                     "sample_label_changes": {
                         gsm: [ref["labels"].get(gsm), row["labels"].get(gsm)] for gsm in changed_labels
                     },

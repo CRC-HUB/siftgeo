@@ -11,7 +11,7 @@ from http.client import HTTPException
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from .execution import process_study
-from . import interventions
+from . import conditions, interventions, specimens
 from .policy import library_match, library_value
 
 
@@ -526,6 +526,16 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
                 "conditions": json.dumps(labels, ensure_ascii=False),
                 "n_of_conditions": len(labels),
             }
+            if "n_of_factors" in study:
+                study["n_of_factors"] = conditions.label_factor_count(labels)
+        if preview.get("catalog_version", 0) >= 7:
+            # Rebuild after manual clarification, without changing the model annotation.
+            study = dict(
+                study,
+                samples_per_group=conditions.samples_per_group(
+                    json.loads(study["conditions"]), study["conditions_by_gsm"]
+                ),
+            )
         accepted.append(study)
     accepted_records = {study["gse"]: retained[study["gse"]]["records"] for study in accepted}
     accepted_samples = {gsm for records in accepted_records.values() for gsm in records}
@@ -543,10 +553,14 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
         for row in merged_samples
         if row["gsm"] in accepted_samples
     ]
-    study_rows = [
-        {k: v for k, v in row.items() if k not in ("conditions_by_gsm", "interventions_by_gsm")}
-        for row in accepted
-    ]
+    internal = {
+        "conditions_by_gsm",
+        "interventions_by_gsm",
+        "specimens_by_gsm",
+        "replicate_details",
+        "pooling_details",
+    }
+    study_rows = [{k: v for k, v in row.items() if k not in internal} for row in accepted]
     # Keep old checkpoints byte-for-byte reproducible until the user prepares a new draft.
     if "intervention_version" in preview:
         if preview["intervention_version"] not in (
@@ -563,6 +577,17 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
             preview["existing_samples"],
             geo,
             version=preview["intervention_version"],
+        )
+    if "specimen_version" in preview:
+        if preview["specimen_version"] not in (1, specimens.VERSION):
+            raise ValueError("This draft uses an unsupported specimen policy.")
+        specimens.enrich(
+            study_rows,
+            samples,
+            accepted,
+            accepted_records,
+            preview["existing_samples"],
+            version=preview["specimen_version"],
         )
     return {
         "studies": study_rows,

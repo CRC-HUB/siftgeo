@@ -1,5 +1,6 @@
 """Determine reported condition labels independently of inferred biological meaning."""
 
+from collections import Counter
 from itertools import combinations
 import json
 from pathlib import Path
@@ -216,6 +217,42 @@ def reported_conditions(axes, assignments, samples, *, model_only=False):
         labels = next(iter(stable.values()))
         return {g: labels[g] for g in records}, ""
     return {g: " + ".join(f"{name.strip()}: {row[g]}" for name, row in stable.items()) for g in records}, ""
+
+
+def named_factors(labels):
+    """Read the canonical multi-factor labels produced by reported_conditions."""
+    parsed = []
+    for label in labels:
+        parts = [part.partition(": ") for part in label.split(" + ")]
+        if len(parts) < 2 or any(not name or not value for name, _, value in parts):
+            return None
+        fields = tuple(name for name, _, _ in parts)
+        if len(set(fields)) != len(fields) or (parsed and fields != tuple(parsed[0])):
+            return None
+        parsed.append({name: value for name, _, value in parts})
+    return parsed or None
+
+
+def samples_per_group(labels, by_gsm):
+    """Return a JSON array in condition order, counting each assigned accession once."""
+    counts = Counter(by_gsm.values())
+    if not counts or len(labels) != len(counts) or set(labels) != counts.keys():
+        raise ValueError("Condition labels disagree with sample assignments.")
+    return json.dumps([counts[label] for label in labels])
+
+
+def label_factor_count(labels):
+    """Recover the count from full condition labels when structured axes are unavailable."""
+    if not labels:
+        return None
+    if len(set(labels)) == 1:
+        return 0
+    if rows := named_factors(labels):
+        return sum(len({row[name] for row in rows}) > 1 for name in rows[0])
+    # Inconsistent multi-axis labels cannot establish a reliable factor count.
+    if any(" + " in label and ": " in label for label in labels):
+        return None
+    return 1
 
 
 def uniform_label(result, samples):

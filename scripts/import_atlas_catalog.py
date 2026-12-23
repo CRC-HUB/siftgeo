@@ -15,10 +15,10 @@ from psycopg.types.json import Jsonb
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from siftgeo.catalog import (  # noqa: E402
     MEMBERSHIP_FIELDS, IMPORT_SAMPLE_FIELDS as SAMPLE_FIELDS, IMPORT_STUDY_FIELDS as STUDY_FIELDS,
-    LEGACY_STUDY_FIELDS, STUDY_FIELDS as V2_STUDY_FIELDS,
-    EXTENDED_FIELDS, CLI_FIELDS, ATLAS_FIELDS, validate_frames,
+    LEGACY_STUDY_FIELDS, V2_STUDY_FIELDS, REPLICATE_FIELDS,
+    EXTENDED_FIELDS, DESIGN_FIELDS, CLI_FIELDS, ATLAS_FIELDS, validate_frames,
 )
-from siftgeo import interventions  # noqa: E402
+from siftgeo import interventions, specimens  # noqa: E402
 
 
 def read_rows(path, fields, accession_pattern, *, optional=()):
@@ -27,8 +27,16 @@ def read_rows(path, fields, accession_pattern, *, optional=()):
         names = reader.fieldnames or []
         valid = set(fields).difference(optional) <= set(names) <= set(fields)
         if fields == STUDY_FIELDS:
-            valid = set(names) in (set(LEGACY_STUDY_FIELDS), set(V2_STUDY_FIELDS), CLI_FIELDS, ATLAS_FIELDS,
-                                   set(STUDY_FIELDS), CLI_FIELDS.union(interventions.STUDY_FIELDS))
+            # Version 7 and the standalone grouping export omit the replicate assessments.
+            base = set(names).difference(DESIGN_FIELDS)
+            if 'samples_per_group' in names and not base.intersection(REPLICATE_FIELDS):
+                base.update(REPLICATE_FIELDS)
+            valid = base in (set(LEGACY_STUDY_FIELDS), set(V2_STUDY_FIELDS), CLI_FIELDS, ATLAS_FIELDS,
+                                   set(V2_STUDY_FIELDS).union(interventions.STUDY_FIELDS),
+                                   set(V2_STUDY_FIELDS).union(interventions.STUDY_FIELDS, specimens.STUDY_FIELDS),
+                                   CLI_FIELDS.union(interventions.STUDY_FIELDS, specimens.IMPORT_STUDY_FIELDS),
+                                   set(STUDY_FIELDS).difference(DESIGN_FIELDS), CLI_FIELDS.union(interventions.STUDY_FIELDS),
+                                   CLI_FIELDS.union(interventions.STUDY_FIELDS, specimens.STUDY_FIELDS))
         if not valid or len(names) != len(set(names)):
             raise ValueError(f"{path.name} columns do not match the Atlas import schema.")
         rows = []
@@ -50,7 +58,8 @@ def load_catalog(directory):
         study_path, sample_path = directory / "Geo_studies_metadata.csv", directory / "geo_sample_metadata.csv"
     studies, study_ids = read_rows(study_path, STUDY_FIELDS, r"GSE[0-9]+")
     samples, _ = read_rows(sample_path, SAMPLE_FIELDS, r"GSM[0-9]+",
-                           optional=('condition','sample_class','cohort_group', *interventions.SAMPLE_FIELDS))
+                           optional=('condition','sample_class','cohort_group', *interventions.SAMPLE_FIELDS,
+                                     *specimens.IMPORT_SAMPLE_FIELDS))
     validate_frames([dict(zip(STUDY_FIELDS,row)) for row in studies],
                     [dict(zip(SAMPLE_FIELDS,row)) for row in samples])
     columns = [SAMPLE_FIELDS.index(field) for field in MEMBERSHIP_FIELDS]
@@ -123,9 +132,9 @@ def import_catalog(dsn, studies, samples, reader_password=None):
         if already_loaded:
             raise ValueError("The target catalog already contains rows. The seed import requires empty tables.")
         connection.execute("""ALTER TABLE crc_catalog.samples ADD COLUMN IF NOT EXISTS "condition" text NOT NULL DEFAULT ''""")
-        for field in interventions.SAMPLE_FIELDS:
+        for field in (*interventions.SAMPLE_FIELDS, *specimens.IMPORT_SAMPLE_FIELDS):
             connection.execute(sql.SQL("ALTER TABLE crc_catalog.samples ADD COLUMN IF NOT EXISTS {} text NOT NULL DEFAULT ''").format(sql.Identifier(field)))
-        for field in (*EXTENDED_FIELDS, *interventions.STUDY_FIELDS):
+        for field in (*EXTENDED_FIELDS, *interventions.STUDY_FIELDS, *specimens.IMPORT_STUDY_FIELDS, *DESIGN_FIELDS):
             connection.execute(sql.SQL("ALTER TABLE crc_catalog.studies ADD COLUMN IF NOT EXISTS {} text NOT NULL DEFAULT ''").format(sql.Identifier(field)))
         import_table(connection, "studies", STUDY_FIELDS, studies)
         import_table(connection, "samples", SAMPLE_FIELDS, samples)

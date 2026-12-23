@@ -114,9 +114,9 @@ def check_cancelled():
 class Job:
     """A single background operation. Only the caller interacts with Streamlit."""
 
-    def __init__(self, operation):
+    def __init__(self, operation, *, cancel=None):
         self.started = time.perf_counter()
-        self.cancel = Event()
+        self.cancel = cancel or Event()
         self.future = Future()
         self.lock = Lock()
         self.progress = ("Starting", ())

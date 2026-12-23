@@ -12,7 +12,7 @@ import zipfile
 
 import httpx
 from app import main as app
-from tests import mock_interventions
+from tests import mock_assignments
 from scripts import import_atlas_catalog as importer
 from siftgeo import catalog, cli, consistency, matrix, runs, screening, validation, workflow
 from siftgeo.clients import EntrezClient, OpenAIClient
@@ -53,13 +53,13 @@ class RunContracts(unittest.TestCase):
         def annotation(study, samples):
             if study["gse"] == "GSE1":
                 return {
-                    "interventions_by_gsm": mock_interventions("GSM20"),
+                    **mock_assignments("GSM20"),
                     "condition_status": "review",
                     "conditions": "",
                     "n_of_conditions": None,
                 }, {}
             return {
-                "interventions_by_gsm": mock_interventions("GSM20"),
+                **mock_assignments("GSM20"),
                 "condition_status": "resolved",
                 "conditions": '["Control"]',
                 "n_of_conditions": 1,
@@ -67,7 +67,9 @@ class RunContracts(unittest.TestCase):
 
         self.classifier.classify_with_samples.side_effect = annotation
 
-    def _annotation_archive(self, category="Genetics", labels=("MOCK", "KO"), intervention=None):
+    def _annotation_archive(
+        self, category="Genetics", labels=("MOCK", "KO"), intervention=None, swap_specimens=False
+    ):
         gse = "GSE2"
         self.records[gse]["GSM21"] = {"title": ["Another specimen"]}
         self.metadata[gse]["study"]["sample_count"] = 2
@@ -79,17 +81,35 @@ class RunContracts(unittest.TestCase):
             "metadata": self.metadata,
         }
         mapping = dict(zip(self.records[gse], labels))
-        answers = mock_interventions(*mapping)
+        answers = mock_assignments(*mapping)
+        profiles = answers["specimens_by_gsm"]
+        profiles["GSM20"].update(
+            specimen_type="Tissue", anatomical_site="Colon", experimental_model="Direct specimen"
+        )
+        profiles["GSM21"].update(
+            specimen_type="Liquid biopsy", anatomical_site="Blood", experimental_model="Direct specimen"
+        )
+        if swap_specimens:
+            profiles["GSM20"], profiles["GSM21"] = profiles["GSM21"], profiles["GSM20"]
         if intervention:
             gsm, kind, method, target = intervention
-            answers[gsm].update(
+            answers["interventions_by_gsm"][gsm].update(
                 intervention_type=kind, intervention_method=method, intervention_target=target
             )
         classifier = Mock()
         classifier.classify_with_samples.return_value = (
             {
                 "study_category": category,
-                "interventions_by_gsm": answers,
+                "technical_replicates": "",
+                "biological_replicates": "",
+                "replicate_details": {
+                    "technical_replicates": None,
+                    "biological_replicates": {
+                        "present": "probable",
+                        "evidence": [{"gsm": "GSM21", "field": "title", "quote": "Another specimen"}],
+                    },
+                },
+                **answers,
                 "condition_status": "resolved",
                 "conditions": json.dumps(list(dict.fromkeys(labels))),
                 "n_of_conditions": len(set(labels)),
@@ -123,9 +143,26 @@ class RunContracts(unittest.TestCase):
             labels=("GENE1 KO", "Control"),
             intervention=("GSM20", "Gene perturbation", "Knockout", "GENE1"),
         )
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["catalog_version"], 8)
         search, state = runs.replay(path, self.folder / "v3")
+        with (self.folder / "v3/replicates.csv").open() as stream:
+            flags = next(csv.DictReader(stream))
+        self.assertEqual(flags["biological_replicates"], "Probable")
+        self.assertEqual(flags["technical_replicates"], "Unknown")
+        self.assertEqual(json.loads(flags["evidence"])["biological_replicates"][0]["gsm"], "GSM21")
+        with (self.folder / "v3/pooling.csv").open() as stream:
+            evidence = next(csv.DictReader(stream))
+        self.assertEqual(evidence["gse"], "GSE2")
+        self.assertEqual(evidence["biological_pooling"], "Not reported")
+        self.assertNotIn("biological_replicates", evidence)
         with (self.folder / "v3/studies.csv").open() as stream:
             study = next(csv.DictReader(stream))
+        self.assertNotIn("pooling_details", study)
+        self.assertTrue(catalog.REPLICATE_FIELDS.issubset(study))
+        self.assertEqual(study["biological_replicates"], "")
+        self.assertNotIn("replicate_details", study)
+        self.assertEqual(json.loads(study["samples_per_group"]), [1, 1])
         self.assertEqual(study["intervention_type"], "Gene perturbation")
         self.assertEqual(study["intervention_method"], "Knockout")
         self.assertEqual(study["treatment_status"], "not_reported")
@@ -135,7 +172,56 @@ class RunContracts(unittest.TestCase):
         self.assertEqual(samples["GSM20"]["intervention_target"], "GENE1")
         self.assertEqual(samples["GSM21"]["intervention_target"], "")
         imported, _ = importer.load_catalog(self.folder / "v3/studies.csv")
+        self.assertEqual(study["n_of_factors"], "1")
+        self.assertEqual(json.loads(imported[0][importer.STUDY_FIELDS.index("samples_per_group")]), [1, 1])
+        self.assertEqual(imported[0][importer.STUDY_FIELDS.index("n_of_factors")], "1")
         self.assertEqual(imported[0][importer.STUDY_FIELDS.index("intervention_target")], "GENE1")
+        self.assertEqual(study["specimen_types"], "Tissue; Liquid biopsy")
+        self.assertEqual(study["n_specimen_types"], "2")
+        self.assertEqual(study["multiple_specimen_types"], "True")
+        self.assertNotIn("specimens_by_gsm", study)
+        self.assertEqual(samples["GSM21"]["anatomical_site"], "Blood")
+        self.assertEqual(samples["GSM20"]["specimen_type"], "Tissue")
+        preview = state["catalog_preview"]
+        preview["catalog_version"] = 7
+        preview.pop("replicate_version")
+        for key in (*catalog.REPLICATE_FIELDS, "replicate_details"):
+            preview["annotations"]["GSE2"].pop(key)
+        v7 = runs.download_bytes(search, state)
+        with zipfile.ZipFile(io.BytesIO(v7)) as archive:
+            self.assertNotIn("results/replicates.csv", archive.namelist())
+            self.assertNotIn(b"biological_replicates", archive.read("results/studies.csv"))
+            self.assertIn(b"samples_per_group", archive.read("results/studies.csv"))
+        runs.replay(v7, self.folder / "v7")
+        importer.load_catalog(self.folder / "v7/studies.csv")
+        preview.pop("catalog_version")
+        preview["replicate_version"] = 2
+        annotation = preview["annotations"]["GSE2"]
+        annotation.pop("samples_per_group")
+        annotation.pop("pooling_details")
+        annotation.update(technical_replicates="", biological_replicates="T", replicate_details={})
+        legacy = runs.download_bytes(search, state)
+        with zipfile.ZipFile(io.BytesIO(legacy)) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["catalog_version"], 6)
+            self.assertIn("results/replicates.csv", archive.namelist())
+            self.assertNotIn(b"samples_per_group", archive.read("results/studies.csv"))
+        _, old = runs.replay(legacy, self.folder / "v6")
+        self.assertEqual(old["catalog_preview"]["studies"][0]["biological_replicates"], "T")
+        importer.load_catalog(self.folder / "v6/studies.csv")
+        annotation.pop("n_of_factors")
+        prior = runs.download_bytes(search, state)
+        with zipfile.ZipFile(io.BytesIO(prior)) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["catalog_version"], 5)
+        _, old = runs.replay(prior, self.folder / "v5")
+        self.assertNotIn("n_of_factors", old["catalog_preview"]["studies"][0])
+        importer.load_catalog(self.folder / "v5/studies.csv")
+        state["catalog_preview"].pop("specimen_version")
+        prior = runs.download_bytes(search, state)
+        with zipfile.ZipFile(io.BytesIO(prior)) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["catalog_version"], 3)
+        _, old = runs.replay(prior, self.folder / "previous")
+        self.assertNotIn("specimen_type", old["catalog_preview"]["samples"][0])
+        importer.load_catalog(self.folder / "previous/studies.csv")
         state["catalog_preview"].pop("intervention_version")
         older = runs.download_bytes(search, state)
         with zipfile.ZipFile(io.BytesIO(older)) as archive:
@@ -240,6 +326,35 @@ class RunContracts(unittest.TestCase):
         self.assertEqual([item["status"] for item in history], ["Failed", "Cancelled"])
         self.assertTrue(all(item["elapsed"] >= 0 and item["calls"] == 0 for item in history))
         self.classifier.classify_with_samples.assert_not_called()
+
+    def test_swapped_specimens_are_visible_even_when_study_summaries_match(self):
+        report = consistency.compare_annotations(
+            [self._annotation_archive(), self._annotation_archive(swap_specimens=True)]
+        )
+        self.assertEqual(report["runs"][0]["specimen_version"], 2)
+        self.assertTrue(report["matching_tables"]["studies"])
+        self.assertFalse(report["matching_tables"]["studies_samples"])
+        changes = report["differences"][0]["specimen_changes"]
+        self.assertEqual(changes["GSM20"]["specimen_type"], ["Tissue", "Liquid biopsy"])
+        self.assertEqual(changes["GSM21"]["anatomical_site"], ["Blood", "Colon"])
+
+    def test_previous_four_field_review_still_replays_and_imports(self):
+        search, state = runs.replay(self._annotation_archive())
+        preview = state["catalog_preview"]
+        self.assertNotIn("cell_compartment", preview["samples"][0])
+        self.assertNotIn("cell_compartments", preview["studies"][0])
+        preview.pop("catalog_version")
+        preview["specimen_version"] = 1
+        preview["annotations"]["GSE2"].pop("n_of_factors")
+        for sample in preview["annotations"]["GSE2"]["specimens_by_gsm"].values():
+            sample["cell_compartment"] = "Bulk"
+        old = runs.download_bytes(search, state)
+        with zipfile.ZipFile(io.BytesIO(old)) as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["catalog_version"], 4)
+        _, restored = runs.replay(old, self.folder / "v4")
+        self.assertEqual(restored["catalog_preview"]["studies"][0]["cell_compartments"], "Bulk")
+        self.assertEqual(restored["catalog_preview"]["samples"][0]["cell_compartment"], "Bulk")
+        importer.load_catalog(self.folder / "v4/studies.csv")
 
     def test_offline_comparison_reports_study_drift_separately_from_sample_assignments(self):
         baseline = self._annotation_archive()

@@ -20,7 +20,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from . import catalog, workflow
+from . import catalog, replicates, workflow
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "local_rebuild_inputs" / "runs"
@@ -90,7 +90,7 @@ class Manifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     schema_version: Literal[1] = 1
     policy_version: Literal[1] = 1
-    catalog_version: Literal[2, 3] = catalog.SCHEMA_VERSION
+    catalog_version: Literal[2, 3, 4, 5, 6, 7, 8] = catalog.SCHEMA_VERSION
     run_id: uuid.UUID
     parent_id: uuid.UUID | None
     started: datetime
@@ -142,7 +142,19 @@ def overlap_pending(search):
     return bool(search.get("pending_stage")) or search.get("overlap_status") in ("pending", "failed")
 
 
-def results(search, state):
+def _catalog_version(preview):
+    if not preview:
+        return catalog.SCHEMA_VERSION
+    if "catalog_version" in preview:
+        return preview["catalog_version"]
+    if preview.get("specimen_version"):
+        if preview["specimen_version"] == 1:
+            return 4
+        return 6 if any("n_of_factors" in row for row in preview["annotations"].values()) else 5
+    return 3 if preview.get("intervention_version") else 2
+
+
+def results(search, state, *, catalog_version=None):
     """Derive scientific exports from the retained inputs, never from downloaded CSVs."""
     rows, counts, included = [], [], []
     statuses = Counter()
@@ -222,10 +234,17 @@ def results(search, state):
             for g in search.get("overlap_candidates", search["candidates"])
             for scope in ("New studies", "CRC Atlas")
         ]
-    return status, {
+    version = catalog_version or _catalog_version(preview)
+    if version >= 8:
+        fields = catalog.STUDY_FIELDS
+    elif version == 7:
+        fields = catalog.V7_STUDY_FIELDS
+    else:
+        fields = catalog.V2_STUDY_FIELDS
+    exports = {
         "results/screening.csv": csv_bytes(rows, ["gse", "decision", "reason"]),
         "results/counts.csv": csv_bytes(counts, ["gse", "unit", "level", "status"]),
-        "results/studies.csv": csv_bytes(studies, [k for k in catalog.STUDY_FIELDS if k != "comparisons"]),
+        "results/studies.csv": csv_bytes(studies, [k for k in fields if k != "comparisons"]),
         "results/studies_samples.csv": csv_bytes(samples, catalog.SAMPLE_FIELDS),
         "results/memberships.csv": csv_bytes(mappings, ["gse", "gsm", "condition", "queried"]),
         "results/conditions.csv": csv_bytes(reviews, ["GEO accession", "Status", "Reason"]),
@@ -233,6 +252,35 @@ def results(search, state):
         "results/coverage.csv": csv_bytes(coverage, ["gse", "scope", "status"]),
         "results/reconciliation.json": encode(summary),
     }
+    if preview and version >= 7:
+        pooling = []
+        for study in studies:
+            gse = study["gse"]
+            pool = preview["annotations"][gse].get("pooling_details")
+            pooling.append(
+                {
+                    "gse": gse,
+                    "biological_pooling": replicates.pooling_label(pool),
+                    "evidence": pool["evidence"] if pool else [],
+                }
+            )
+        exports["results/pooling.csv"] = csv_bytes(pooling, ["gse", "biological_pooling", "evidence"])
+    if preview and version != 7 and preview.get("replicate_version") == replicates.VERSION:
+        replication = []
+        for study in studies:
+            gse = study["gse"]
+            details = replicates.review_details(preview["annotations"][gse])
+            replication.append(
+                {
+                    "gse": gse,
+                    **replicates.review_values(study, details, replicates.VERSION),
+                    "evidence": {key: value["evidence"] for key, value in details.items() if value},
+                }
+            )
+        exports["results/replicates.csv"] = csv_bytes(
+            replication, ["gse", *replicates.FIELDS, "biological_pooling", "evidence"]
+        )
+    return status, exports
 
 
 def snapshot(discovery, state):
@@ -249,7 +297,14 @@ def snapshot(discovery, state):
         search["atlas_index_sha256"] = discovery["atlas_index_sha256"]
     metadata = {k: discovery.get(k, {}) for k in ("metadata", "sra_lookup", "rejected_metadata", "saved")}
     # A monotonic clock reading is valid only in the live process. Persist batch durations instead.
-    transient = {"chart_generation", "screen_timing", "history", "models", "_outcomes_requested_at"}
+    transient = {
+        "chart_generation",
+        "screen_timing",
+        "history",
+        "models",
+        "_outcomes_requested_at",
+        "_pending_review",
+    }
     retained = {k: v for k, v in state.items() if k not in transient}
     for key in ("catalog_preview", "previous_preview"):
         if preview := retained.get(key):
@@ -290,10 +345,9 @@ def snapshot(discovery, state):
     }
     status, tables = results(search, retained)
     files.update(tables)
+    version = _catalog_version(retained.get("catalog_preview"))
     manifest = Manifest(
-        catalog_version=catalog.SCHEMA_VERSION
-        if (retained.get("catalog_preview") or {}).get("intervention_version")
-        else 2,
+        catalog_version=version,
         run_id=run["run_id"],
         parent_id=run["parent_id"],
         started=run["started"],
@@ -363,7 +417,7 @@ def replay(path, output=None):
     state = json.loads(files["inputs/screening.json"])
     if search["run"]["run_id"] != str(manifest.run_id):
         raise ValueError("Run ID mismatch")
-    status, tables = results(search, state)
+    status, tables = results(search, state, catalog_version=manifest.catalog_version)
     if (
         status != manifest.status
         or set(tables) | required != set(files)

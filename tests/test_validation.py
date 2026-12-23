@@ -217,7 +217,9 @@ def test_offline_benchmark_probes_the_real_validators_and_cache(tmp_path):
     cold, warm = [report["stages"][name] for name in ("cold", "warm")]
     assert cold["calls"]["count_retries"] == 1 and warm["calls"]["count_retries"] == 0
     assert warm["calls"]["matrix_bytes"] < cold["calls"]["matrix_bytes"]
-    assert cold["calls"]["model_requests"] == 12 and warm["calls"]["model_requests"] == 2
+    # Two model-based cohort exclusions are checked twice and cached once confirmed.
+    assert cold["calls"]["model_requests"] == 14 and warm["calls"]["model_requests"] == 2
+    assert cold["calls"]["exclusion_rechecks"] == 2 and warm["calls"]["exclusion_rechecks"] == 0
     assert cold["calls"]["sample_exclusions"] == warm["calls"]["sample_exclusions"] == 1
     assert cold["calls"]["count_cache_hits"] == 0 and warm["calls"]["count_cache_hits"] == 12
     assert warm["calls"]["model_validation_failures"] == 2
@@ -256,17 +258,17 @@ def test_frozen_workflow_review_replay_and_import(tmp_path):
         "GSM900000019": "Tumor",
     }
 
-    from tests import mock_interventions
+    from tests import mock_assignments
 
     def annotate(study, samples):
-        interventions = mock_interventions(*(s["gsm"] for s in samples))
+        assignments = mock_assignments(*(s["gsm"] for s in samples))
         if study["gse"] == included[0]:
-            return {"interventions_by_gsm": interventions, "condition_status": "review", "conditions": ""}, {}
+            return {**assignments, "condition_status": "review", "conditions": ""}, {}
         mapping = {sample["gsm"]: annotations[sample["gsm"]] for sample in samples}
         return {
             "condition_status": "resolved",
             "conditions": json.dumps(list(mapping.values())),
-            "interventions_by_gsm": interventions,
+            **assignments,
             "n_of_conditions": len(mapping),
         }, mapping
 
