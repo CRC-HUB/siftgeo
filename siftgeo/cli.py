@@ -225,6 +225,10 @@ def refresh(archive: Path):
     """Repeat discovery against current sources in a new run."""
     result, _ = runs.replay(archive)
     run = result["run"]
+    if source := result.get("audit_source"):
+        ids = adapters()[2].saved() if source == "atlas" else result["candidates"]
+        print(runs.save(workflow.audit_selection(ids, source, parent=run["run_id"]), {}))
+        return
     excluded = result["saved"] if result.get("exclusion_source") == "provided" else None
     print(
         discover(

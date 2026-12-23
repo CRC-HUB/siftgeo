@@ -126,6 +126,23 @@
 .st-key-sift_query [data-baseweb="select"] > div { background: #fafcf9; }
 .st-key-sift_query [data-testid="stWidgetLabel"] p { font-weight: 560; }
 .st-key-sift_query [data-testid="stPopover"] button { justify-content: center; }
+.st-key-study_source [role="radiogroup"] {
+  gap: .4rem;
+  padding-bottom: .8rem;
+  border-bottom: 1px solid #dae3da;
+}
+.st-key-study_source [role="radiogroup"] label {
+  margin: 0;
+  padding: .48rem .82rem;
+  border-radius: .65rem;
+}
+.st-key-study_source [role="radiogroup"] label:has(input:checked) {
+  color: var(--green);
+  background: #e6f2ea;
+}
+.st-key-study_source [role="radiogroup"] label:hover { background: #f3f7f1; }
+.st-key-study_source [role="radiogroup"] label:focus-within { outline: 2px solid var(--green); }
+.st-key-sift_query .st-key-crc_relevance_panel { border: 0; padding: .25rem 0; box-shadow: none; }
 
 .sift-intro { margin-bottom: .75rem; }
 .sift-intro h1 {

@@ -1028,6 +1028,155 @@ def test_cancelled_screen_does_not_start_review_even_if_last_request_completes()
         assert not test.button(key="prepare_catalog_preview").disabled
 
 
+def test_explicit_list_validation_and_preservation():
+    assert workflow.study_accessions(
+        "gse11, GSE1;\nGSE11 https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE2"
+    ) == ["GSE11", "GSE1", "GSE2"]
+    for value in ("", "GSE1 GSM2", "GSE0", "GSE3, https://example.org/?acc=GSE1", "GSE2 OR GSE3"):
+        with pytest.raises(ValueError):
+            workflow.study_accessions(value)
+    with (
+        patch.object(geo, "fetch_series_and_samples") as fetch,
+        patch.object(ui.relevance.OpenAICRCRelevanceClassifier, "from_env") as create,
+    ):
+        test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=20).run()
+        test.radio(key="study_source").set_value("list").run()
+        test.text_area(key="audit_gse_input").set_value("GSE3, GSE4 GSE3").run()
+        test.button(key="load_audit").click().run()
+        assert not test.exception
+        assert test.session_state[ui.DISCOVERY_RESULT_KEY]["candidates"] == ["GSE3", "GSE4"]
+        test.text_area(key="audit_gse_input").set_value("GSE4, GSM9").run()
+        assert "check_crc_relevance" not in [b.key for b in test.button]
+        test.button(key="load_audit").click().run()
+        assert "Item 2" in test.error[0].value
+        assert test.session_state[ui.DISCOVERY_RESULT_KEY]["candidates"] == ["GSE3", "GSE4"]
+        fetch.assert_not_called()
+        create.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["atlas", "list"])
+@pytest.mark.parametrize("counts,auto", [(False, False), (True, False), (False, True), (True, True)])
+def test_read_only_audit_modes(source, counts, auto):
+    from tests import mock_interventions
+
+    def fetch(gse, pace):
+        return (
+            f"^SERIES = {gse}\n!Series_sample_id = GSM1\n"
+            "!Series_type = Expression profiling by high throughput sequencing",
+            {"GSM1": {"title": ["Tumor"]}},
+        )
+
+    classifier = Mock(model="offline", provenance=[])
+    classifier.classify_relevance.return_value = {"decision": "include", "reason": "CRC"}
+    annotation = Mock(provenance=[])
+    annotation.classify_with_samples.return_value = (
+        {
+            "interventions_by_gsm": mock_interventions("GSM1"),
+            "condition_status": "resolved",
+            "n_of_conditions": 1,
+            "conditions": '["Tumor"]',
+        },
+        {"GSM1": "Tumor"},
+    )
+    with (
+        patch.object(catalog, "saved_studies", return_value={"GSE20", "GSE1"}) as saved,
+        patch.object(
+            catalog, "preview_inputs", side_effect=AssertionError("Audit must not merge Atlas rows")
+        ),
+        patch.object(geo, "search_accessions", side_effect=AssertionError("Unexpected keyword search")),
+        patch.object(geo, "fetch_series_and_samples", side_effect=fetch) as metadata,
+        patch.object(ui.relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=classifier),
+        patch.object(geo, "make_condition_classifier", return_value=annotation) as create,
+        patch.object(
+            checker, "check_rna_seq", return_value={"has_rna_seq_counts": True, "source": "ncbi_generated"}
+        ) as check,
+        patch.object(cache, "refresh_overlap", side_effect=AssertionError("Unexpected self-comparison")),
+    ):
+        test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=20).run()
+        test.radio(key="study_source").set_value(source).run()
+        if source == "list":
+            test.text_area(key="audit_gse_input").set_value("GSE1, gse1 GSE20").run()
+        test.button(key="load_audit").click().run()
+        assert not test.exception and not test.error
+        assert saved.call_count == int(source == "atlas")
+        assert test.number_input(key=ui.RELEVANCE_LIMIT_KEY).value == 2
+        assert not test.checkbox(key=ui.CHECK_COUNTS_KEY).value
+        assert not test.checkbox(key=ui.AUTO_REVIEW_KEY).value
+        test.number_input(key=ui.RELEVANCE_LIMIT_KEY).set_value(1)
+        test.checkbox(key=ui.CHECK_COUNTS_KEY).set_value(counts)
+        test.checkbox(key=ui.AUTO_REVIEW_KEY).set_value(auto).run()
+        metadata.assert_not_called()
+        create.assert_not_called()
+        assert test.button(key="check_crc_relevance").label == (
+            "Screen & prepare review tables" if auto else "Screen studies"
+        )
+        test.button(key="check_crc_relevance").click().run()
+        assert not test.exception and not test.error
+        test.switch_page("app/screening_results.py").run()
+        assert create.call_count == int(auto)
+        assert check.call_count == int(counts)
+        assert metadata.call_count == 1
+        assert classifier.classify_relevance.call_args.kwargs == {"check_raw_counts": counts}
+        search, state = runs.replay(test.session_state["checkpoint_bytes"])
+        assert search["audit_source"] == source and search["candidates"] == ["GSE1", "GSE20"]
+        assert list(state["rows"]) == ["GSE1"] and state["rows"]["GSE1"]["decision"] == "include"
+        assert state["batches"][-1]["auto_review"] == auto
+        assert ("catalog_preview" in state) == auto
+        if not auto:
+            test.button(key="prepare_catalog_preview").click().run()
+        assert not test.exception and not test.error
+        assert test.session_state[ui.RELEVANCE_RESULT_KEY]["catalog_preview"]["samples"][0]["gsm"] == "GSM1"
+        test.switch_page("app.py").run()
+        assert test.radio(key="study_source").value == source
+        assert test.checkbox(key=ui.AUTO_REVIEW_KEY).value == auto
+        assert test.checkbox(key=ui.CHECK_COUNTS_KEY).value == counts
+        assert not test.button(key="check_crc_relevance").disabled
+        classifier.classify_relevance.assert_called_once()
+        annotation.classify_with_samples.assert_called_once()
+
+
+def test_screen_only_background_retry_never_triggers_review():
+    classifier = Mock(model="fixture", provenance=[])
+    classifier.classify_relevance.return_value = {"decision": "include", "reason": "CRC"}
+    series = "^SERIES = GSE1\n!Series_sample_id = GSM1\n!Series_type = Expression profiling by array"
+    samples = {"GSM1": {"title": ["Tumor"]}}
+    with (
+        patch.object(geo, "fetch_series_and_samples", side_effect=[(series, {}), (series, samples)]),
+        patch.object(ui.relevance.OpenAICRCRelevanceClassifier, "from_env", return_value=classifier),
+        patch.object(geo, "make_condition_classifier") as annotate,
+        patch.object(checker, "check_rna_seq") as check,
+    ):
+        test = AppTest.from_file(str(runs.ROOT / "app.py"), default_timeout=20).run()
+        test.radio(key="study_source").set_value("list").run()
+        test.text_area(key="audit_gse_input").set_value("GSE1").run()
+        test.checkbox(key="search_background").check().run()
+        test.button(key="load_audit").click().run()
+        for action, expected in (("check_crc_relevance", "unverified"), ("retry_unverified", "include")):
+            test.button(key=action).click().run()
+            test.switch_page("app/screening_results.py")
+            while ui.jobs.JOB in test.session_state:
+                test.session_state[ui.jobs.JOB].future.result(timeout=6)
+                test.run()
+            assert not test.exception and not test.error
+            search, state = runs.replay(test.session_state["checkpoint_bytes"])
+            assert state["rows"]["GSE1"]["decision"] == expected
+            assert not state["batches"][-1]["auto_review"]
+        assert runs.results(search, state)[0] == "complete"
+        test.switch_page("app.py").run()
+        test.checkbox(key=ui.CHECK_COUNTS_KEY).check().run()
+        test.button(key="check_crc_relevance").click().run()
+        test.switch_page("app/screening_results.py")
+        while ui.jobs.JOB in test.session_state:
+            test.session_state[ui.jobs.JOB].future.result(timeout=6)
+            test.run()
+        assert not test.exception and not test.error
+        row = test.session_state[ui.RELEVANCE_RESULT_KEY]["rows"]["GSE1"]
+        assert row["decision"] == "unverified" and "expression assay" in row["reason"]
+        classifier.classify_relevance.assert_called_once()
+        annotate.assert_not_called()
+        check.assert_not_called()
+
+
 def test_streamlit_background_discovery_cancel_and_continue(monkeypatch):
     waiting, release = Event(), Event()
 

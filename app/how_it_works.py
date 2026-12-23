@@ -14,9 +14,9 @@ DISCOVER = """
 <section class="walkthrough-scene" aria-labelledby="discover-title">
   <div class="walkthrough-copy">
     <h2 id="discover-title">Find a study to review.</h2>
-    <p>Search GEO by keyword or add a study directly with its GSE ID or NCBI GEO link.
-      SiftGeo checks the organism, experiment type and selected library filters, then shows
-      studies missing from CRC Atlas.</p>
+    <p>GEO search finds new studies using keywords, organism, experiment type and library filters.
+      GSE list screens the IDs or GEO links you paste. CRC Atlas cohort loads all saved studies.
+      Both lists use public GEO records without changing the catalog.</p>
     <p>Watch the live tracker as SiftGeo finds studies, checks selected sample libraries and retrieves
       metadata. In Execution options, choose Run in background to monitor or cancel long searches.</p>
     <p>Read overlap can wait until you have reviewed the included studies. Check it before final export.
@@ -63,7 +63,8 @@ REVIEW = """
 <section class="walkthrough-scene" aria-labelledby="review-title">
   <div class="walkthrough-copy">
     <h2 id="review-title">See which samples belong together.</h2>
-    <p>Screening opens Results and prepares review tables for accepted studies.
+    <p>Screening opens Results. Automatic review prepares tables for accepted studies.
+      With this option off, you can prepare the same tables later in the Review tables tab.
       The Studies tab lists groups and the Samples tab shows which specimens belong to each group.</p>
     <p>The review tables show genetic changes, cell sorting, reporter assays, cell differentiation,
       co-culture and environmental exposures. “No intervention” means the comparison has no

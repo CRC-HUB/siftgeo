@@ -157,6 +157,12 @@ def screen(
                 study = None
                 if retained.get("records") and prepare_cached is not None:
                     series, records = retained["series"], retained["records"]
+                elif discovery and discovery.get("audit_source"):
+                    # An audit freezes the list up front, then retains full GEO records per batch.
+                    series, records = workflow.read_geo_records(geo, gse, pace)
+                    if not records:
+                        raise ValueError("No GEO sample records were available.")
+                    cached[gse] = {"series": series, "records": records}
                 elif discovery and discovery.get("frozen"):
                     raise ValueError("Missing frozen GEO metadata. Refresh discovery to fetch the record.")
                 elif (library_sources or library_strategies) and prepare_cached is not None:
@@ -172,11 +178,21 @@ def screen(
                     return exclusion, None, None
                 if study is None:
                     study, samples = prepare_cached(gse, series, records, **metadata_options)
+                if check_counts and discovery and discovery.get("audit_source"):
+                    assays = {v.strip().casefold() for v in study.get("geo_experiment_type", "").split(";")}
+                    if "expression profiling by high throughput sequencing" not in assays:
+                        raise ValueError(
+                            "GEO does not confirm the expression assay required for count checks."
+                        )
         except (OSError, HTTPException, ValueError, KeyError) as error:
             warning = None
             if isinstance(error, (OSError, HTTPException)):
                 stop.set()
-                warning = "GEO retrieval failed. Run GEO search again once connectivity is restored."
+                warning = (
+                    "GEO retrieval failed. Retry unverified studies once connectivity is restored."
+                    if discovery and discovery.get("audit_source")
+                    else "GEO retrieval failed. Run GEO search again once connectivity is restored."
+                )
             return {"decision": "unverified", "reason": f"Metadata retrieval: {error}"}, None, warning
 
         if stop.is_set():
@@ -402,7 +418,10 @@ def _build_catalog_preview(
     records_by_study = {gse: retained[gse]["records"] for gse in included}
     included_samples = {gsm for records in records_by_study.values() for gsm in records}
     with measure_stage(timings, "catalog"):
-        saved, existing_samples = atlas.preview(included, included_samples)
+        # A rescreen is an isolated draft, never a catalog addition or a merge with saved labels.
+        saved, existing_samples = (
+            atlas.preview(included, included_samples) if atlas is not None else (set(), {})
+        )
     already_saved = saved.intersection(included)
     if already_saved:
         raise ValueError(

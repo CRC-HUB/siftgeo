@@ -158,6 +158,10 @@ def results(search, state):
             rows.append({"gse": gse, "decision": "unscreened"})
         statuses[rows[-1]["decision"]] += 1
     preview = state.get("catalog_preview")
+    batches = state.get("batches", [])
+    screen_only = (
+        bool(batches) and batches[-1].get("auto_review") is False and not state.get("review_attempts")
+    )
     studies, samples, reviews = [], [], []
     status = "discovery" if not state.get("rows") else "partial"
     ready = not statuses["unscreened"] and not statuses["unverified"] and not statuses["uncertain"]
@@ -175,7 +179,7 @@ def results(search, state):
             elif note := preview.get("interpretation_notes", {}).get(gse):
                 reviews.append({"GEO accession": gse, "Status": "reported_label", "Reason": note})
         status = "complete" if ready and not tables["unresolved"] and not errors else "review"
-    elif ready and rows and not included:
+    elif ready and rows and (not included or (screen_only and not preview)):
         status = "complete"
     if overlap_pending(search):
         # Keep the private draft and audit trail. Release final tables after the comparison.
@@ -197,6 +201,10 @@ def results(search, state):
         summary["overlap_status"] = search["overlap_status"]
     if "check_raw_counts" in state:
         summary["check_raw_counts"] = state["check_raw_counts"]
+    if search.get("audit_source"):
+        summary["audit_source"] = search["audit_source"]
+    if batches and "auto_review" in batches[-1]:
+        summary["auto_review"] = batches[-1]["auto_review"]
     if "overlap_scope" in search:
         summary["overlap_scope"] = search["overlap_scope"]
         comparison = (

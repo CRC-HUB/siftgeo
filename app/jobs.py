@@ -16,7 +16,16 @@ def save_inputs():
         k: v
         for k, v in st.session_state.items()
         if k.startswith("search_")
-        or k in ("crc_relevance_limit", "crc_check_raw_counts", "reviewer", "show_crc_screening_rationale")
+        or k
+        in (
+            "study_source",
+            "audit_gse_input",
+            "crc_relevance_limit",
+            "crc_check_raw_counts",
+            "crc_auto_review",
+            "reviewer",
+            "show_crc_screening_rationale",
+        )
     }
 
 

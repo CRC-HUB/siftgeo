@@ -24,7 +24,7 @@ All ten sample records in this series identified **acute myeloid leukemia (AML)*
 
 ![SiftGeo’s screening rationale for GSE302061. All profiled samples were from acute myeloid leukemia.](docs/images/evidence.jpg)
 
-Screening now opens **Results** and prepares study and sample tables for accepted studies automatically. The screening decisions and review tables appear in separate tabs.
+Researchers can also screen a list of GSE IDs or revisit the saved CRC Atlas cohort. **Results** shows how many studies passed and why. Raw count verification and the preparation of study and sample tables are independent choices.
 
 *Searching GEO does not use OpenAI. Screening and annotation can incur API charges.*
 

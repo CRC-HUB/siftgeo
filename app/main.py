@@ -84,6 +84,8 @@ DISCOVERY_ERROR_KEY = "discovery_error"
 RELEVANCE_RESULT_KEY = "crc_relevance_results"
 RELEVANCE_LIMIT_KEY = "crc_relevance_limit"
 CHECK_COUNTS_KEY = "crc_check_raw_counts"
+AUTO_REVIEW_KEY = "crc_auto_review"
+STUDY_SOURCES = {"search": "GEO search", "list": "GSE list", "atlas": "CRC Atlas cohort"}
 OTHER_SCREEN_KEY = "crc_other_screen"
 RELEVANCE_WORKERS = 6
 
@@ -210,7 +212,7 @@ def render_discovery_results(result):
 
 
 def clear_relevance_state():
-    for key in (RELEVANCE_RESULT_KEY, RELEVANCE_LIMIT_KEY, CHECK_COUNTS_KEY, OTHER_SCREEN_KEY):
+    for key in (RELEVANCE_RESULT_KEY, RELEVANCE_LIMIT_KEY, CHECK_COUNTS_KEY, AUTO_REVIEW_KEY, OTHER_SCREEN_KEY):
         st.session_state.pop(key, None)
 
 
@@ -238,11 +240,12 @@ def start_screen_timer(selected=None):
     if selected is None:
         st.session_state["_retry_click"] = perf_counter()
     else:
-        st.session_state["_launch_screen"] = (perf_counter(), selected)
+        batch = selected[:st.session_state[RELEVANCE_LIMIT_KEY]]
+        st.session_state["_launch_screen"] = (perf_counter(), batch, st.session_state[AUTO_REVIEW_KEY])
 
 
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=(), library_sources=(),
-                                discovery=None, requested_at=None):
+                                discovery=None, requested_at=None, auto_review=False):
     if state.get("model") and state["model"] != classifier.model:
         st.error("The screening model changed. Restore the previous GEO_LLM_MODEL or start a new run.")
         return
@@ -254,6 +257,7 @@ def screen_relevance_candidates(selected, classifier, state, *, library_strategi
                          discovery=discovery, completed_studies=completed_studies, report=report,
                          refresh=metadata_cache.refresh_overlap, cancel=cancel, on_overlap=on_overlap)
         if requested_at is not None:
+            state["batches"][-1]["auto_review"] = auto_review
             state["_outcomes_requested_at"] = requested_at
             if cancel is not None and cancel.is_set():
                 state["batches"][-1]["interrupted"] = True
@@ -431,9 +435,11 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         st.info("Discovery is available for this assay. The current count verifier supports expression profiling by high throughput sequencing only.")
         return
     with st.container(key="crc_relevance_panel"):
-        batch, counts = st.columns([1, 2], vertical_alignment="bottom")
+        audit = bool(discovery.get("audit_source"))
+        batch, counts, review_option = st.columns([1, 1.2, 1.5], vertical_alignment="bottom")
         limit = batch.number_input("Studies to screen", min_value=1, max_value=len(candidates),
-                                   value=min(25, len(candidates)), step=1, key=RELEVANCE_LIMIT_KEY, width=320)
+                                   value=len(candidates) if audit else min(25, len(candidates)),
+                                   step=1, key=RELEVANCE_LIMIT_KEY, width=320)
         if CHECK_COUNTS_KEY not in st.session_state:
             active = st.session_state.get(RELEVANCE_RESULT_KEY, {})
             st.session_state[CHECK_COUNTS_KEY] = active.get("check_raw_counts", discovery.get("check_raw_counts", True))
@@ -441,6 +447,11 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                                    help="Require verified integer or RSEM expected counts. Turn off to skip file "
                                         "previews and count-related model questions. Switching modes keeps separate "
                                         "results in this session. Downloads cover the selected mode.")
+        st.session_state.setdefault(AUTO_REVIEW_KEY, discovery.get("auto_review", not audit))
+        auto_review = review_option.checkbox("Automatically prepare review tables", key=AUTO_REVIEW_KEY,
+                                             help="Annotate accepted studies after screening. Leave off to prepare "
+                                                  "tables later from Results. New annotations can incur OpenAI charges.")
+        discovery["auto_review"] = auto_review
         state = screening_workspace(discovery, library_strategies, check_counts)
         if state is None:
             return
@@ -451,14 +462,16 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         if limit < len(pending) and manual.intersection(pending):
             st.caption("Studies added by accession are screened first.")
         if pending:
-            st.caption(f"{len(pending):,} remaining · Screening and review can incur OpenAI charges.")
+            work = "Screening and review" if auto_review else "Screening"
+            st.caption(f"{min(limit, len(pending)):,} of {len(pending):,} remaining · {work} can incur OpenAI charges.")
         elif rows:
-            st.caption("Screening complete. Open Results to view the studies and samples.")
+            st.caption("Screening complete.")
         if OTHER_SCREEN_KEY in st.session_state and st.session_state[OTHER_SCREEN_KEY][0].get("rows"):
             st.caption("Switch the checkbox back to see the other screening results from this search.")
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.button("Screen & prepare review tables", key="check_crc_relevance", type="primary", disabled=not pending,
-                      icon=":material/fact_check:", on_click=start_screen_timer, args=(pending[:limit],))
+            label = "Screen & prepare review tables" if auto_review else "Screen studies"
+            st.button(label, key="check_crc_relevance", type="primary", disabled=not pending,
+                      icon=":material/fact_check:", on_click=start_screen_timer, args=(pending,))
             if rows:
                 st.page_link(results_page(), label="View results", icon=":material/arrow_forward:")
 
@@ -468,15 +481,17 @@ def render_screen_results(discovery, state, library_strategies):
     check_counts = state["check_raw_counts"]
     rows = state["rows"]
     retry = [gse for gse in candidates if rows.get(gse, {}).get("decision") == "unverified"]
+    auto_review = discovery.get("auto_review", not discovery.get("audit_source"))
+    retry_help = "Retry screening and prepare tables for newly accepted studies." if auto_review else "Retry screening only."
     if retry and st.button("Retry unverified studies", key="retry_unverified", on_click=start_screen_timer,
-                           help="Retry screening and prepare tables for newly accepted studies. Model requests can incur charges."):
+                           help=retry_help + " Model requests can incur charges."):
         requested_at = st.session_state.pop("_retry_click", None)
         try:
             classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
             limit = st.session_state.get(RELEVANCE_LIMIT_KEY, 25)
             screen_relevance_candidates(retry[:limit], classifier, state, library_strategies=library_strategies,
                                         library_sources=discovery.get("library_sources", ()), discovery=discovery,
-                                        requested_at=requested_at)
+                                        requested_at=requested_at, auto_review=auto_review)
         except (OSError, ValueError) as error:
             st.error(f"Retry could not start: {error}")
     decisions = [effective_screening_row(state, gse) for gse in candidates if gse in rows]
@@ -661,17 +676,17 @@ def render_screen_results(discovery, state, library_strategies):
     # Only the just-finished button press can start a billable review.
     if save_batch and accepted:
         batch = state["batches"][-1]
-        return not batch["interrupted"] and not set(accepted).isdisjoint(batch["selected"])
+        return batch.get("auto_review", False) and not batch["interrupted"] and not set(accepted).isdisjoint(batch["selected"])
     return False
 
 
-def prepare_catalog_preview(included, retained, classifier, *, previous=None, history=None):
+def prepare_catalog_preview(included, retained, classifier, *, previous=None, history=None, audit=False):
     progress = st.progress(0, text="Preparing study annotations and sample rows...")
     def report(n):
         progress.progress(n / len(included), text=f"Processed {n:,} of {len(included):,} studies")
     try:
         return screening.prepare_catalog_preview(included, retained, classifier, previous=previous,
-            geo=geo, catalog=supabase_catalog, atlas=AtlasRepository(supabase_catalog), report=report,
+            geo=geo, catalog=supabase_catalog, atlas=None if audit else AtlasRepository(supabase_catalog), report=report,
             workers=RELEVANCE_WORKERS, history=history)
     finally:
         progress.empty()
@@ -736,6 +751,8 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
         return
 
     with st.container(key="catalog_preview_panel"):
+        discovery = st.session_state[DISCOVERY_RESULT_KEY]
+        audit = bool(discovery.get("audit_source"))
         preview = state.get('catalog_preview')
         history = review_timing.history_for(state)
         action = st.empty()
@@ -752,13 +769,12 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
             try:
                 classifier = geo.make_condition_classifier('review')
                 if st.session_state.get("search_background") is True:
-                    discovery = st.session_state[DISCOVERY_RESULT_KEY]
                     def background(job):
                         job.update(f"Preparing review tables for {len(included):,} studies")
                         try:
                             prepared = screening.prepare_catalog_preview(
                                 included, state["metadata"], classifier, geo=geo, catalog=supabase_catalog,
-                                atlas=AtlasRepository(supabase_catalog), workers=RELEVANCE_WORKERS,
+                                atlas=None if audit else AtlasRepository(supabase_catalog), workers=RELEVANCE_WORKERS,
                                 previous=preview or state.get("previous_preview"), cancel=job.cancel, history=history,
                                 report=lambda n: job.update(f"Processed {n:,} of {len(included):,} studies"))
                             if prepared is not None:
@@ -773,7 +789,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                         return discovery, state
                     jobs.start(background)
                 with updates, st.spinner("Preparing review tables", show_time=True):
-                    preview = prepare_catalog_preview(included, state['metadata'], classifier,
+                    preview = prepare_catalog_preview(included, state['metadata'], classifier, audit=audit,
                                                       previous=preview or state.get("previous_preview"), history=history)
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
                 screening.collect_provenance(state, classifier)
@@ -973,6 +989,10 @@ def restore_workspace(path):
         widgets.pop("search_strategy_subcategories", None)
         result["run"]["widgets"] = widgets
     state.pop("_outcomes_requested_at", None)
+    if source := result.get("audit_source"):
+        st.session_state["study_source"] = source
+        if source == "list":
+            st.session_state["audit_gse_input"] = "\n".join(result["candidates"])
     for key, value in widgets.items():
         if key.startswith("search_"):
             st.session_state[key] = value
@@ -996,13 +1016,66 @@ def render_workspace():
     with st.container(key="sift_workspace"):
         landing.render_intro()
         with st.container(key="sift_query"):
+            source = st.radio("Study source", list(STUDY_SOURCES), format_func=STUDY_SOURCES.get, horizontal=True,
+                              key="study_source", label_visibility="collapsed")
+            if source != "search":
+                render_audit(source)
+                return
             search = render_search_form()
         if search is not None:
             with st.container(key="sift_results"):
                 render_search_results(*search)
 
 
-def run_record(result):
+def render_audit(source):
+    """Load an explicit roster without keyword discovery, catalog exclusion or paid calls."""
+    current = st.session_state.get(DISCOVERY_RESULT_KEY)
+    if source == "list":
+        text = st.text_area("GEO Series IDs or links", key="audit_gse_input", height=100,
+                            placeholder="GSE138202, GSE88945, GSE207398",
+                            help="Separate IDs or NCBI GEO links with spaces, commas, semicolons or new lines. "
+                                 "Duplicates are screened once, in input order.")
+        label = "Load GSE list"
+    else:
+        label = "Load CRC Atlas cohort"
+    st.caption("CRC screening uses public GEO metadata, including for saved studies. CRC Atlas stays unchanged.")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        load = st.button(label, key="load_audit", icon=":material/playlist_add:",
+                         help="Start a new run. Download the current checkpoint first to keep it.")
+        st.checkbox("Run in background", key="search_background",
+                    help="Show progress and allow cancellation during screening and annotation.")
+    if load:
+        try:
+            ids = AtlasRepository(supabase_catalog).saved() if source == "atlas" else workflow.study_accessions(text)
+            result = workflow.audit_selection(ids, source)
+            data = runs.download_bytes(result, {})
+        except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
+            st.error(f"Studies could not be loaded. {error}")
+            return
+        clear_relevance_state()
+        st.session_state.pop(DISCOVERY_ERROR_KEY, None)
+        st.session_state[DISCOVERY_RESULT_KEY] = current = result
+        st.session_state["checkpoint_bytes"] = data
+    if not current or current.get("audit_source") != source:
+        return
+    if source == "list":
+        try:
+            matches = workflow.study_accessions(text) == current["candidates"]
+        except ValueError:
+            matches = False
+        if not matches:
+            st.info("The IDs changed. Load the new list before screening.")
+            run_record(current)
+            return
+    with st.expander(f"Loaded studies · {len(current['candidates']):,}"):
+        st.dataframe({"gse": current["candidates"]}, hide_index=True, width="stretch", height="auto")
+    render_relevance_screen(current)
+    run_record(current)
+
+
+def run_record(result, *, show_source=False):
+    if show_source and (source := result.get("audit_source")):
+        st.caption(f"{STUDY_SOURCES[source]} · Read-only screening · {len(result['candidates']):,} studies")
     with st.expander("Run record and reviewer"):
         st.text_input("Reviewer ID (optional)", key="reviewer")
         st.caption("Private checkpoint with metadata, model responses and review evidence. Save before refreshing.")
@@ -1024,7 +1097,7 @@ def render_results():
     if not state:
         return
     if request:
-        requested_at, selected = request
+        requested_at, selected, auto_review = request
         try:
             classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
         except (OSError, ValueError) as error:
@@ -1033,7 +1106,7 @@ def render_results():
         with st.spinner("Screening studies", show_time=True):
             screen_relevance_candidates(selected, classifier, state, library_strategies=strategies,
                                         library_sources=result.get("library_sources", ()), discovery=result,
-                                        requested_at=requested_at)
+                                        requested_at=requested_at, auto_review=auto_review)
     if not state["rows"]:
         if finish_screen_timer(state):
             checkpoint(state)
@@ -1048,7 +1121,7 @@ def render_results():
         with tables:
             render_catalog_preview(result["candidates"], state, auto_prepare=auto, updates=updates)
         with details:
-            run_record(result)
+            run_record(result, show_source=True)
         if runs.overlap_pending(result):
             retrieval_controls(result)
         else:
@@ -1059,6 +1132,8 @@ def render_results():
 
 
 def matches_search(result, query, limit, sources, strategies):
+    if result.get("audit_source"):
+        return False
     if (result.get("library_sources"), result.get("library_strategies")) != (sources, strategies):
         return False
     config = result.get("run", {}).get("config")
@@ -1085,6 +1160,8 @@ def warm_screening_client(config):
 def add_study(value, query, limit):
     gse = workflow.study_accession(value)
     current = st.session_state.get(DISCOVERY_RESULT_KEY)
+    if current and current.get("audit_source"):
+        raise ValueError("Use GSE list to change your study list, or run a new GEO search first.")
     draft, config = draft_configuration(st.session_state, accession=gse)
     sources = tuple(sorted(config["library_source"]))
     strategies = tuple(sorted(config["library_strategy"]))
@@ -1311,7 +1388,7 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
     if error and error[0] == search_parameters:
         st.error(f"GEO discovery failed. {error[1]}")
     result = st.session_state.get(DISCOVERY_RESULT_KEY)
-    if result:
+    if result and not result.get("audit_source"):
         if matches_search(result, *search_parameters):
             render_discovery_results(result)
             if not result.get("pending_stage"):

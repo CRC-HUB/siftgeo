@@ -38,6 +38,50 @@ def study_accession(value):
     return value.upper()
 
 
+def study_accessions(text):
+    """Validate the whole input before replacing a run or attempting any retrieval."""
+    ids = {}
+    for position, value in enumerate(re.split(r"[\s,;]+", text.strip(" \t\r\n,;")), 1):
+        if not value:
+            continue
+        try:
+            ids[study_accession(value)] = None
+        except ValueError as exc:
+            raise ValueError(f"Item {position} must be a GSE ID or an NCBI GEO Series link.") from exc
+    if not ids:
+        raise ValueError("Enter at least one GSE ID.")
+    return list(ids)
+
+
+def audit_selection(accessions, source, *, parent=None):
+    """Freeze an explicit roster. GEO metadata is retrieved only for the requested screening batch."""
+    from . import runs
+
+    ids = list(dict.fromkeys(study_accession(gse) for gse in accessions))
+    if not ids or source not in ("atlas", "list"):
+        raise ValueError("Select a nonempty CRC Atlas cohort or GSE list.")
+    if source == "atlas":
+        ids.sort(key=lambda gse: int(gse[3:]))
+    result = {
+        "audit_source": source,
+        "retrieved_at": runs.utc(),
+        "candidates": ids,
+        "limit": len(ids),
+        "visited": [(gse, "candidate") for gse in ids],
+        "saved": [],
+        "excluded": [],
+        "exclusion_source": "none",
+        "library_sources": (),
+        "library_strategies": (),
+        "metadata": {},
+        "sra_lookup": {},
+        "overlap_status": "not_required",
+        "check_raw_counts": False,
+    }
+    runs.begin(result, original={"source": source, "accessions": ids}, parent=parent)
+    return result
+
+
 def discover(
     query,
     *,
@@ -338,6 +382,8 @@ def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=N
     """Continue interrupted retrieval or explicitly request a pending overlap comparison."""
     from .progress import Journal
 
+    if search.get("audit_source"):
+        raise ValueError("Use screening to retrieve studies for this read-only audit.")
     cancel = cancel or Event()
     if search.get("pending_stage") == "selection":
         old = search["run"]
