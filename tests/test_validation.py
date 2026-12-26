@@ -217,11 +217,11 @@ def test_offline_benchmark_probes_the_real_validators_and_cache(tmp_path):
     cold, warm = [report["stages"][name] for name in ("cold", "warm")]
     assert cold["calls"]["count_retries"] == 1 and warm["calls"]["count_retries"] == 0
     assert warm["calls"]["matrix_bytes"] < cold["calls"]["matrix_bytes"]
-    # Two model-based cohort exclusions are checked twice and cached once confirmed.
-    assert cold["calls"]["model_requests"] == 14 and warm["calls"]["model_requests"] == 2
-    assert cold["calls"]["exclusion_rechecks"] == 2 and warm["calls"]["exclusion_rechecks"] == 0
-    assert cold["calls"]["sample_exclusions"] == warm["calls"]["sample_exclusions"] == 1
-    assert cold["calls"]["count_cache_hits"] == 0 and warm["calls"]["count_cache_hits"] == 12
+    # Three model-based cohort exclusions are checked twice and cached once confirmed.
+    assert cold["calls"]["model_requests"] == 16 and warm["calls"]["model_requests"] == 2
+    assert cold["calls"]["exclusion_rechecks"] == 3 and warm["calls"]["exclusion_rechecks"] == 0
+    assert cold["calls"]["sample_exclusions"] == warm["calls"]["sample_exclusions"] == 0
+    assert cold["calls"]["count_cache_hits"] == 0 and warm["calls"]["count_cache_hits"] == 13
     assert warm["calls"]["model_validation_failures"] == 2
     for condition in (cold, warm):
         assert condition["peak_python_bytes"] > 0

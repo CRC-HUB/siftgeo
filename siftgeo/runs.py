@@ -252,6 +252,16 @@ def results(search, state, *, catalog_version=None):
         "results/coverage.csv": csv_bytes(coverage, ["gse", "scope", "status"]),
         "results/reconciliation.json": encode(summary),
     }
+    if preview and any("factor_plan" in a for a in preview["annotations"].values()):
+        # The plan records the model assessment, including studies held for review.
+        plans = [
+            {"gse": gse, "condition_status": annotation.get("condition_status", ""), **factor}
+            for gse, annotation in sorted(preview["annotations"].items())
+            for factor in annotation.get("factor_plan", [])
+        ]
+        exports["results/factors.csv"] = csv_bytes(
+            plans, ["gse", "condition_status", "name", "kind", "role", "reason", "evidence"]
+        )
     if preview and version >= 7:
         pooling = []
         for study in studies:

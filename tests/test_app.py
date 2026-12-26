@@ -1237,8 +1237,12 @@ class SearchBuilderTests(unittest.TestCase):
                     'coverage': {'expected_samples': 1, 'observed_samples': 2, 'unresolved_columns': ['A', 'B']}}
 
         self.count_checker.side_effect = verify
-        transport = Mock(side_effect=AssertionError('unnecessary model call'))
-        model = relevance.OpenAICRCRelevanceClassifier('', 'offline', transport=transport)
+        model = Mock(provenance=[])
+        model.classify_relevance.return_value = {
+            'decision': 'include', 'reason': 'GSM21 identifies RKO cells.',
+            'evidence': [{'gsm': 'GSM21', 'field': 'characteristics', 'quote': 'cell line: RKO', 'role': 'crc_cohort'}],
+            'strategy_check': {'status':'matched', 'gsm':'GSM21'},
+            'actual_strategy_check': {'status':'matched', 'reason':'Bulk RNA sequencing', 'strategies':['RNA-Seq']}}
         with (
             patch.object(geo, 'search_accessions', return_value=iter(['GSE21', 'GSE22'])),
             patch.object(geo, 'fetch_series_and_samples', side_effect=metadata),
@@ -1255,7 +1259,8 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(state['rows']['GSE22']['decision'], 'exclude')
             self.assertIn('GSE21', state['metadata'])
             self.assertEqual(self.count_checker.call_count, 2)
-            transport.assert_not_called()
+            model.classify_relevance.assert_called_once()
+            self.assertEqual(model.classify_relevance.call_args.args[0]['gse'], 'GSE21')
             self.assertTrue(any('GSE21' in w.value and 'column-to-sample' in w.value for w in test.warning))
 
     def test_screen_only_attempts_survive_rerender_csv_and_checkpoint(self):
@@ -1269,6 +1274,8 @@ class SearchBuilderTests(unittest.TestCase):
                      'other_cancer_cohorts_present': 'absent', 'evidence': [
                          {'gsm': 'GSM9', 'field': 'characteristics', 'quote': quote,
                           'role': 'exclude_no_eligible_specimens'}]}
+            if reason == 'Corrected':
+                claim = {k: claim[k] for k in ('reason', 'evidence')}
             return {'status': 'completed', 'output': [
                 {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(claim)}]}]}
 
@@ -1303,11 +1310,17 @@ class SearchBuilderTests(unittest.TestCase):
             _, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
             self.assertEqual(saved['rows']['GSE9']['screening_attempts'], attempts)
 
-    def test_disease_exclusion_shows_skipped_checks_and_cited_sample(self):
+    def test_disease_exclusion_shows_model_checks_and_cited_sample(self):
         series = '^SERIES = GSE9\n!Series_sample_id = GSM9'
         records = {'GSM9': {'title': ['Specimen 1'], 'characteristics_ch1': ['diagnosis: gastric cancer'],
                             'library_strategy': ['RNA-Seq']}}
         classifier = Mock(provenance=[])
+        classifier.classify_relevance.return_value = {
+            'decision': 'exclude', 'reason': 'GSM9 identifies gastric cancer.',
+            'strategy_check': {'status':'matched', 'gsm':'GSM9'},
+            'actual_strategy_check': {'status':'uncertain', 'reason':'Unknown', 'strategies':[], 'evidence':[]},
+            'evidence': [{'gsm': 'GSM9', 'field': 'characteristics', 'quote': 'diagnosis: gastric cancer',
+                          'role': 'other_cancer'}]}
         with (
             patch.object(geo, 'search_accessions', return_value=iter(['GSE9'])),
             patch.object(geo, 'fetch_series_and_samples', return_value=(series, records)),
@@ -1316,16 +1329,18 @@ class SearchBuilderTests(unittest.TestCase):
             test = self.make_app()
             test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
             test.button(key='run_search').click().run()
+            test.checkbox(key=app.CHECK_COUNTS_KEY).uncheck().run()
             test.button(key='check_crc_relevance').click().run()
             test.switch_page("app/screening_results.py")
             test.toggle(key='show_crc_screening_rationale').set_value(True).run()
             self.assertFalse(test.exception)
             self.count_checker.assert_not_called()
-            classifier.classify_relevance.assert_not_called()
+            classifier.classify_relevance.assert_called_once()
             row = test.dataframe[0].value.iloc[0]
             self.assertEqual(row['decision'], 'exclude')
-            for key in ('raw_counts', 'library_strategy_match', 'actual_strategy_match'):
-                self.assertEqual(row[key], 'Not checked')
+            self.assertEqual(row['raw_counts'], 'Not checked')
+            self.assertEqual(row['library_strategy_match'], 'matched')
+            self.assertEqual(row['actual_strategy_match'], 'uncertain')
             self.assertIn('GSM9', row['reason'])
             self.assertEqual(test.dataframe[1].value.iloc[0]['Excerpt'], 'diagnosis: gastric cancer')
 
@@ -1458,7 +1473,7 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertEqual(table.loc['GSE1008', 'actual_strategy_match'], 'uncertain')
                 self.assertEqual(table.loc['GSE1009', 'actual_strategies'], 'RNA-Seq; miRNA-Seq')
                 # Two cohort exclusions get independent reassessments. Method mismatches do not.
-                self.assertEqual(transport.call_count, 11)
+                self.assertEqual(transport.call_count, 10)
 
                 test.switch_page("app.py").run()
                 test.multiselect(key=app.STRATEGY_KEY).set_value(['Bisulfite-Seq']).run()
@@ -1466,15 +1481,15 @@ class SearchBuilderTests(unittest.TestCase):
                 self.assertFalse(test.dataframe)
                 test.button(key='run_search').click().run()
                 self.assertEqual(test.session_state[app.DISCOVERY_RESULT_KEY]['candidates'], [])
-                self.assertEqual(transport.call_count, 11)
+                self.assertEqual(transport.call_count, 10)
 
                 test.multiselect(key=app.STRATEGY_KEY).set_value(['RNA-Seq', 'ssRNA-Seq']).run()
                 test.button(key='run_search').click().run()
                 test.button(key='check_crc_relevance').click().run()
                 test.switch_page("app/screening_results.py")
                 self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows']['GSE1000']['decision'], 'include')
-                # The invalid response and its one retry for GSE1003 were never cached.
-                self.assertEqual(transport.call_count, 13)
+                # The invalid strategy ID for GSE1003 cannot be fixed by a citation patch and is never cached.
+                self.assertEqual(transport.call_count, 11)
                 self.assertEqual(search.call_count, 3)
                 self.assertEqual(list(Path(folder).iterdir()), [])  # Includes failed validation attempts.
 
@@ -1636,8 +1651,8 @@ class SearchBuilderTests(unittest.TestCase):
             test.switch_page("app/screening_results.py")
             test.run()
             self.assertFalse(test.exception or test.error)
-            self.assertTrue(any(e.label == "Review citation corrections (1)" for e in test.expander))
-            table, = [df.value for df in test.dataframe if 'Citation path' in df.value.columns]
+            self.assertTrue(any(e.label == "Review corrections (1)" for e in test.expander))
+            table, = [df.value for df in test.dataframe if 'Correction path' in df.value.columns]
             self.assertEqual(table['Study'].tolist(), ['GSE11', 'GSE11'])
             self.assertEqual(table['Annotation'].tolist(), ['Condition groups', 'Study category'])
             self.assertEqual(table['Request (s)'].dropna().tolist(), [1.25])
@@ -1693,7 +1708,7 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(saved['catalog_preview']['grouping'], preview['grouping'])
             self.assertEqual(saved['review_attempts'], state['review_attempts'])
             self.assertFalse(any('How groups were assigned' in e.label for e in test.expander))
-            self.assertFalse(any('Review citation corrections' in e.label for e in test.expander))
+            self.assertFalse(any('Review corrections' in e.label for e in test.expander))
             self.assertEqual(test.dataframe[-2].value['study_category'].tolist(), ['Treatments'])
             self.assertEqual(test.dataframe[-2].value['multiple_specimen_types'].tolist(), ['Unresolved'])
             self.assertNotIn('sample_types', test.dataframe[-2].value.columns)

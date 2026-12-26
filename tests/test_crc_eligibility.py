@@ -85,6 +85,26 @@ def test_reviewed_cohorts(design, specimen, role, expected):
             assert "Synthetic screening reason" not in b["instructions"] + b["input"]
 
 
+def evidence_patch(reply):
+    original = json.loads(reply["output"][0]["content"][0]["text"])
+    patch = json.dumps({key: original[key] for key in ("reason", "evidence")})
+    return {
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": patch}]}],
+    }
+
+
+def test_correction_cannot_rewrite_screening_decision():
+    bad = response(citation("invented", crc.POLYP_ROLE))
+    replacement = response(citation("tissue: Left colon", "no_crc_cohort"), decision="exclude")
+    transport = Mock(side_effect=[bad, replacement])
+    with session_storage({}):
+        classifier = crc.OpenAICRCRelevanceClassifier("", "offline", transport=transport)
+        with pytest.raises(crc.CRCRelevanceValidationError, match="only replace"):
+            classifier.classify_relevance(STUDY, SAMPLES)
+    assert transport.call_count == 2
+
+
 def test_nonadjacent_values_split_into_verified_citations_without_repair():
     reply = response(citation("phenotype: FAP\ntissue: Left colon", crc.POLYP_ROLE))
     transport = Mock(return_value=reply)
@@ -104,7 +124,7 @@ def test_nonadjacent_values_split_into_verified_citations_without_repair():
 def test_crc_only_repair_retains_original_reason_and_error(wrong):
     bad = response(citation(wrong, crc.POLYP_ROLE), reason="First explanation")
     good = response(citation("phenotype: FAP", crc.POLYP_ROLE), reason="Repaired explanation")
-    transport = Mock(side_effect=[bad, good])
+    transport = Mock(side_effect=[bad, evidence_patch(good)])
     metrics = {}
     with session_storage({}), track_model_calls(metrics):
         classifier = crc.OpenAICRCRelevanceClassifier("", "offline", transport=transport)
@@ -121,7 +141,7 @@ def test_repeated_invalid_gsm_does_not_poison_cache():
     bad = response(citation("phenotype: FAP", crc.POLYP_ROLE, "GSM2"))
     good = response(citation("phenotype: FAP", crc.POLYP_ROLE))
     with session_storage({}):
-        transport = Mock(side_effect=[bad, bad, good])
+        transport = Mock(side_effect=[bad, evidence_patch(bad), good])
         classifier = crc.OpenAICRCRelevanceClassifier("", "offline", transport=transport)
         with pytest.raises(crc.CRCRelevanceValidationError) as failure:
             classifier.classify_relevance(STUDY, SAMPLES)
@@ -144,9 +164,9 @@ def test_conflicting_recheck_goes_to_review_and_is_not_cached():
 
 
 def test_one_shared_repair_budget_for_both_passes():
-    bad = response(citation("invented", "no_crc_cohort"), decision="exclude")
-    negative = response(citation("tissue: Left colon", "no_crc_cohort"), decision="exclude")
-    transport = Mock(side_effect=[bad, negative, bad])
+    bad = response(citation("invented", "exclude_no_eligible_specimens"), decision="exclude")
+    negative = response(citation("tissue: Left colon", "exclude_no_eligible_specimens"), decision="exclude")
+    transport = Mock(side_effect=[bad, evidence_patch(negative), bad])
     with session_storage({}):
         classifier = crc.OpenAICRCRelevanceClassifier("", "offline", transport=transport)
         with pytest.raises(crc.CRCRelevanceValidationError) as failure:

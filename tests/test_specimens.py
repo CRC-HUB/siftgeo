@@ -11,6 +11,38 @@ def profile(kind, site="Unresolved", model="Unresolved"):
     return dict(specimen_type=kind, anatomical_site=site, experimental_model=model)
 
 
+def test_primary_culture_and_established_lines_keep_distinct_model_labels():
+    primary = profile("Primary cells", "Colon", "Primary culture")
+    line = profile("Cultured cells", "Not applicable", "Cell line")
+    rows = specimens.assignments([dict(gsms=["GSM1"], **primary), dict(gsms=["GSM2"], **line)])
+    assert rows == {"GSM1": primary, "GSM2": line}
+    assert specimens.summary(rows)["anatomical_sites"] == "Colon"
+
+
+def test_shared_growth_protocol_keeps_tissue_and_culture_assignments_separate():
+    protocol = "Patient-derived stem cells were maintained in culture."
+    samples = [
+        dict(source_name=name, growth_protocol=protocol)
+        for name in ("tumor tissue", "treated cells", "patient-derived organoid")
+    ]
+    assert specimens.shared_tissue_protocol(samples)
+    samples[-1]["growth_protocol"] = "Distinct."
+    assert not specimens.shared_tissue_protocol(samples)
+    profiles = [
+        profile("Tissue", "Liver", "Direct specimen"),
+        profile("Primary cells", "Liver", "Primary culture"),
+        profile("3D culture", "Liver", "Organoid"),
+    ]
+    rows = specimens.assignments([dict(gsms=[f"GSM{i}"], **p) for i, p in enumerate(profiles)])
+    assert list(rows.values()) == profiles
+
+
+@pytest.mark.parametrize("name", ["patient-derived cells", "donor-derived stem cells", "primary fibroblasts"])
+def test_primary_material_passages_reach_model_verbatim(name):
+    text = f"We isolated {name} from the specimen."
+    assert specimens.growth_evidence(text) == text
+
+
 def test_cell_line_sites_never_inflate_mixed_studies_or_replace_a_tissue_site():
     rows = specimens.assignments(
         [

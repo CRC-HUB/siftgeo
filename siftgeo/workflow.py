@@ -559,6 +559,8 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
         "specimens_by_gsm",
         "replicate_details",
         "pooling_details",
+        "factor_plan",
+        "condition_limitation",
     }
     study_rows = [{k: v for k, v in row.items() if k not in internal} for row in accepted]
     # Keep old checkpoints byte-for-byte reproducible until the user prepares a new draft.

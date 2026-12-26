@@ -24,7 +24,7 @@ import llm_crc_relevance as relevance  # noqa: E402
 import supabase_catalog  # noqa: E402
 import supp_file_checker  # noqa: E402
 import metadata_cache  # noqa: E402
-from siftgeo import workflow, runs, screening, review_timing, interventions, specimens, catalog  # noqa: E402
+from siftgeo import workflow, runs, screening, review_timing, interventions, specimens, catalog, factors  # noqa: E402
 from siftgeo.workflow import effective_screening_row  # noqa: E402
 from siftgeo.clients import AtlasRepository, OpenAIClient  # noqa: E402
 from siftgeo.execution import session_storage  # noqa: E402
@@ -788,6 +788,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                  and not preview.get("annotation_errors") and preview.get("intervention_version") == interventions.MODEL_VERSION
                  and preview.get("specimen_version") == specimens.VERSION
                  and preview.get("catalog_version") == catalog.SCHEMA_VERSION
+                 and preview.get("grouping_version") == factors.VERSION
                  and "annotations" in preview and all("conditions_by_gsm" in row for row in preview["annotations"].values()))
         if auto_prepare or (not ready and prepare_button()):
             classifier = None
@@ -852,6 +853,8 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
             elif preview.get("catalog_version") == 7:
                 st.info("This draft has no replicate assessments. Preparing the tables again adds them "
                         "and may incur model charges.")
+            elif preview.get("grouping_version") != factors.VERSION:
+                st.info("This draft predates factor roles. Preparing it again may incur model charges.")
             if history and history[-1]["status"] in ("Failed", "Cancelled"):
                 st.warning("The latest preparation did not finish. These tables are from the previous draft.")
             if errors := preview.get('annotation_errors'):

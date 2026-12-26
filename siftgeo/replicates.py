@@ -1,4 +1,4 @@
-"""Study-level replication, RNA pooling and provisional tissue pairing."""
+"""Study-level replication and RNA pooling."""
 
 import json
 from collections import defaultdict
@@ -34,7 +34,7 @@ _MULTIPLE = re.compile(
 # Do not connect a pooling verb to material on the other side of a different object.
 _BOUNDARY = re.compile(
     r"[;:]|\b(?:RNA[- ]?seq|librar(?:y|ies)|reads?|lanes?|FASTQ|barcodes?|adapters?|primers?|reagents?|"
-    r"plasmids?|vectors?|siRNAs?|shRNAs?|oligos?|buffers?|media|medium|serum|enzymes?|"
+    r"plasmids?|vectors?|siRNAs?|shRNAs?|oligos?|buffers?|media|medium|serum|enzymes?|drugs?|inhibitors?|"
     r"transfection|master\s*mix)\b",
     re.I,
 )
@@ -86,8 +86,12 @@ def protocol_passages(samples):
                 if text:
                     excerpts[field, text].append(sample["gsm"])
 
-    passages = {"pooling_protocols": [], "replication_protocols": []}
+    passages = {"pooling_protocols": [], "replication_protocols": [], "treatment_protocols": []}
     for (field, text), ids in excerpts.items():
+        source = "all GSMs" if len(ids) == len(samples) else ", ".join(ids)
+        line = f"{field} ({source}): {text}"
+        if field == "treatment_protocol":
+            passages["treatment_protocols"].append(line)
         # A pool's contributors alone cannot establish independent observations.
         if _pooling_candidate(text):
             key = "pooling_protocols"
@@ -95,14 +99,8 @@ def protocol_passages(samples):
             key = "replication_protocols"
         else:
             continue
-        source = "all GSMs" if len(ids) == len(samples) else ", ".join(ids)
-        passages[key].append(f"{field} ({source}): {text}")
+        passages[key].append(line)
     return {key: "\n".join(lines) for key, lines in passages.items()}
-
-
-def protocol_evidence(samples):
-    """Return only the passages eligible for RNA pooling assessment."""
-    return protocol_passages(samples)["pooling_protocols"]
 
 
 def display(value, version, *, probable=False):
@@ -144,49 +142,3 @@ def pooling_label(pool):
         return "Pooled"
     unit = "library" if n == 1 else "libraries"
     return f"Pooled ({n} {unit} per condition)"
-
-
-def possible_pairs(samples):
-    """Suggest complete, one-to-one title matches across two explicit tissue classes.
-
-    Never assign patient IDs. Reject collisions,
-    missing counterparts, generic replicate numbers and inconsistent suffixes.
-    """
-    pairs = defaultdict(dict)
-    suffixes = {}
-    for sample in samples:
-        title = (sample.get("title") or "").strip()
-        match = re.fullmatch(
-            r"((?:(?:S|P|PT|Patient|Subject|Case)[ _.-]?)?\d+)[ _.-]?(A|B|N|T|Normal|Tumou?r)", title, re.I
-        )
-        if match:
-            prefix, suffix = match[1].upper(), match[2].upper()
-        elif match := re.fullmatch(r"(N|T|Normal|Tumou?r)[ _.-]?(\d+)", title, re.I):
-            prefix, suffix = match[2], match[1].upper()
-        else:
-            return {}
-        tissues = set()
-        for line in (sample.get("characteristics") or "").splitlines():
-            key, _, value = line.partition(":")
-            if key.strip().lower() not in {"tissue", "tissue type", "sample type", "disease state"}:
-                continue
-            if re.search(r"\bnon[- ]?tumou?r\b", value, re.I):
-                tissues.add("normal")
-                continue
-            if re.search(r"\b(normal|healthy)\b", value, re.I):
-                tissues.add("normal")
-            if re.search(r"\b(tumou?r|carcinoma|adenocarcinoma|CRC)\b", value, re.I):
-                tissues.add("tumor")
-        if len(tissues) != 1:
-            return {}
-        tissue = tissues.pop()
-        if (suffix in {"N", "NORMAL"} and tissue != "normal") or (
-            suffix in {"T", "TUMOR", "TUMOUR"} and tissue != "tumor"
-        ):
-            return {}
-        if tissue in pairs[prefix] or suffixes.setdefault(tissue, suffix) != suffix:
-            return {}
-        pairs[prefix][tissue] = title
-    if len(pairs) < 2 or len(set(suffixes.values())) != 2 or any(len(pair) != 2 for pair in pairs.values()):
-        return {}
-    return dict(pairs)

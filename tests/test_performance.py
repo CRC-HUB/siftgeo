@@ -465,20 +465,24 @@ def test_interrupted_metadata_recovers_only_completed_records_offline(monkeypatc
         ({"source_name_ch1": ["breast cancer"]}, "source_name", "breast cancer", "other_cancer"),
     ],
 )
-def test_one_disqualifying_sample_stops_before_counts_and_model(record, field, quote, role):
+def test_model_decides_on_disqualifying_sample(record, field, quote, role):
     cohort = {"GSM1": {"title": ["CRC"]}, "GSM2": record, "GSM3": {"title": ["Other"]}}
     search = {
         "metadata": {"GSE1": {"series": "^SERIES = GSE1", "records": cohort}},
         "candidates": ["GSE1"],
         "frozen": True,
     }
-    state = {"rows": {}, "metadata": {}}
+    state = {"rows": {}, "metadata": {}, "check_raw_counts": False}
     model = Mock(provenance=[])
+    model.classify_relevance.return_value = {
+        "decision": "exclude",
+        "reason": "Other cohort",
+        f"{role}_cohorts_present": "present",
+        "evidence": [{"gsm": "GSM2", "field": field, "quote": quote, "role": role}],
+    }
     counts = Mock(side_effect=AssertionError("count check after disease exclusion"))
-    with (
-        patch.object(geo, "disqualifying_specimen", wraps=geo.disqualifying_specimen) as check,
-        patch.object(ui.relevance, "candidate_study_and_samples") as prepare,
-    ):
+    with patch.object(ui.relevance, "candidate_study_and_samples") as prepare:
+        prepare.return_value = ({"gse": "GSE1"}, list(cohort.values()))
         screening.screen(
             search["candidates"],
             model,
@@ -493,17 +497,16 @@ def test_one_disqualifying_sample_stops_before_counts_and_model(record, field, q
             refresh=Mock(),
             library_strategies=("RNA-Seq",),
         )
-    assert check.call_count == 2
-    prepare.assert_not_called()
+    prepare.assert_called_once()
     counts.assert_not_called()
-    assert not model.mock_calls
+    model.classify_relevance.assert_called_once()
     row = state["rows"]["GSE1"]
-    assert row["decision"] == "exclude" and row["samples_checked"] == 2
+    assert row["decision"] == "exclude"
     assert row["raw_counts"] == "Not checked" and "count_verification" not in row
     assert row[f"{role}_cohorts_present"] == "present"
     assert row["evidence"] == [{"gsm": "GSM2", "field": field, "quote": quote, "role": role}]
-    assert state["history"][0]["reason_code"] == "sample_exclusion"
-    assert set(state["history"][0]["timing"]) == {"metadata", "elapsed"}
+    assert state["history"][0]["reason_code"] == "classification_exclude"
+    assert set(state["history"][0]["timing"]) == {"metadata", "relevance", "elapsed"}
     assert not validation.audit({**search, "run": {"run_id": "test"}}, state)["flags"]
 
 
@@ -525,7 +528,14 @@ def test_one_disqualifying_sample_stops_before_counts_and_model(record, field, q
     ],
 )
 def test_context_or_conflict_never_causes_early_exclusion(record):
-    assert screening.sample_exclusion(geo, {"GSM1": record}) is None
+    study, samples = ui.relevance.candidate_study_and_samples(
+        "GSE1", "^SERIES = GSE1\n!Series_sample_id = GSM1", {"GSM1": record}, check_raw_counts=False
+    )
+    model = Mock()
+    model.classify_relevance.return_value = {"decision": "uncertain", "reason": "Conflicting metadata"}
+    row = screening.classify_candidate(model, study, samples, (), check_raw_counts=False)
+    model.classify_relevance.assert_called_once_with(study, samples, check_raw_counts=False)
+    assert row["decision"] == "uncertain"
 
 
 def test_recover_screening_after_abrupt_stop_preserves_attempt_and_evidence(monkeypatch):

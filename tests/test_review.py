@@ -5,9 +5,26 @@ import json
 
 import pytest
 
-from app.review import _with_group_sizes, display_rows, factor_groups
+from app.review import _with_group_sizes, display_rows, experiment_groups, factor_groups
 from siftgeo import catalog
 from siftgeo.conditions import label_factor_count
+
+
+def test_independent_experiments_have_distinct_controls_and_no_product():
+    labels = ["Tissue — Control", "Tissue — Tumor", "Cells — Control", "Cells — Knockdown"]
+    annotation = {
+        "condition_status": "resolved",
+        "factor_plan": [
+            {"experiment": "Tissue", "name": "State", "role": "primary"},
+            {"experiment": "Cells", "name": "Treatment", "role": "primary"},
+        ],
+    }
+    info = experiment_groups(labels, annotation)
+    assert info["experiments"] == 2
+    assert "×" not in info["summary"]
+    assert info["rows"][2] == {"Experiment": "Cells", "Factors": "Treatment", "Condition": "Control"}
+    assert len(set(info["labels"].values())) == 4
+    assert experiment_groups(labels, {}) is None
 
 
 def test_factor_counts_use_full_labels_and_ignore_constant_fields():

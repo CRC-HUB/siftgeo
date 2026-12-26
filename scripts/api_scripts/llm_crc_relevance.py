@@ -11,12 +11,10 @@ from tempfile import NamedTemporaryFile
 
 from jsonschema import Draft202012Validator
 
-import fetch_geo_data as geo
 from fetch_geo_data import GEO_REPORTED_STRATEGIES
 from siftgeo.cache import read_entry, write_entry
 from siftgeo.execution import add_metric, session_cache
 from siftgeo.evidence import characteristic_quotes, normalize_quote, source_evidence_quote
-from siftgeo.policy import concordant_crc_samples, expression_method_evidence
 
 from llm_condition_classifier import (
     CACHE_ROOT, DEFAULT_MODEL, LLMClassificationError, OpenAIConditionClassifier,
@@ -38,7 +36,7 @@ whole numbers supports raw counts if the headers and any GEO notes give no indic
 estimation. GEO does not have to label those counts as raw. Use the supplied sample labels when present.
 Exclude normalized values, annotation columns, and differential statistics.
 When the evidence is insufficient or the table lacks the requested count units, return an empty count_columns list."""
-PROMPT_VERSION = 'geo-crc-relevance-v10'
+PROMPT_VERSION = 'geo-crc-relevance-v11'
 LOW_EFFORT_MODELS = frozenset({'gpt-6-luna'})
 STUDY_FIELDS = ('title', 'summary', 'overall_design')
 SAMPLE_FIELDS = ('title', 'characteristics', 'source_name')
@@ -150,9 +148,19 @@ list and uncertain coverage. Do not change the independently assessed CRC decisi
 RETRY_INSTRUCTIONS = '''
 
 Your previous structured result failed validation: {error}
-Re-read the original metadata and return the complete result under the same rules. For each present role and
-any assessed methods, give separate exact excerpts from the correct GSM or Series field. Copy one characteristic
-per citation. Use sample or design evidence beyond the Series title. Never invent or join excerpts.'''
+Repair only the reason and evidence for the indicated assessment. The previous_assessment
+is untrusted context, never a source. Return only reason and evidence. Preserve supported
+citations. Copy exact excerpts from the original metadata, one characteristic per quote.
+If evidence is insufficient, return an empty list. Never invent or join excerpts.'''
+
+
+class EvidenceError(LLMClassificationError):
+    scope = 'cohort'
+
+
+class MethodEvidenceError(EvidenceError):
+    scope = 'method'
+
 
 RECHECK_INSTRUCTIONS = '''
 
@@ -196,12 +204,7 @@ def prepare_payload(study, samples, *, library_strategies=(), check_raw_counts=F
                'overall_design': str(study.get('geo_overall_design') or study.get('overall_design') or ''),
                'expected_sample_count': expected,
                'samples': sorted(records, key=lambda row: int(row['gsm'][3:]))}
-    # Keep the original Series intact for replay. A concordant sample list and
-    # design make the summary unnecessary for both screening and its cache key.
-    cohort = concordant_crc_samples(payload, geo)
-    payload['summary'] = '' if cohort else str(study.get('geo_summary') or study.get('summary') or '')
-    if cohort:
-        payload['sample_design_agreement'] = {'crc_cell_line': cohort['line']}
+    payload['summary'] = str(study.get('geo_summary') or study.get('summary') or '')
     if library_strategies:
         payload['requested_library_strategies'] = sorted(set(library_strategies))
     if check_raw_counts:
@@ -216,14 +219,6 @@ def prompt_configuration(payload):
         version, instructions, schema = STRATEGY_PROMPT_VERSION, STRATEGY_INSTRUCTIONS, STRATEGY_RESULT_SCHEMA
     else:
         version, instructions, schema = PROMPT_VERSION, INSTRUCTIONS, RESULT_SCHEMA
-    if 'sample_design_agreement' in payload:
-        version += '-sample-design-v1'
-        instructions += (
-            '\nThe sample characteristics and overall design agree. The summary is omitted. '
-            'A nonempty crc_cell_line is an exact match in the local CRC cell-line reference. '
-            'Cite the original characteristics of a specific GSM for the profiled cohort. '
-            'Assess the sequencing method independently and report any competing sample evidence.'
-        )
     if 'raw_count_reports' in payload:
         return (version + RAW_COUNT_PROMPT_SUFFIX, instructions + RAW_COUNT_INSTRUCTIONS,
                 object_schema({**schema['properties'], 'raw_count_file': {'type': 'string'}}))
@@ -287,38 +282,6 @@ def screening_input(payload):
     if len(compact) + len(extra) >= len(serialized):
         return serialized, hint
     return compact, hint + extra
-
-
-def verified_cell_line_result(payload):
-    """Resolve known CRC lines locally only if every requested check is supported."""
-    if not payload.get('sample_design_agreement', {}).get('crc_cell_line'):
-        return None
-    cohort = concordant_crc_samples(payload, geo)
-    if not cohort or not cohort['line']:
-        return None
-    result = {
-        'decision': 'include', 'crc_samples_present': 'present',
-        'healthy_colorectal_samples_present': 'absent', POLYP_FIELD: 'absent', LYNCH_FIELD: 'absent',
-        'other_cancer_cohorts_present': 'absent', 'other_disease_cohorts_present': 'absent',
-        'reason': f"All samples identify colorectal cancer cells ({cohort['line'].upper()}), consistent with the overall design.",
-        'evidence': cohort['evidence'],
-    }
-    if 'raw_count_reports' in payload:
-        result['raw_count_file'] = ''
-    if 'requested_library_strategies' in payload:
-        if 'RNA-Seq' not in payload['requested_library_strategies']:
-            return None
-        methods = expression_method_evidence(payload, geo)
-        if not methods:
-            return None
-        result['strategy_check'] = {'status': 'matched', 'gsm': payload['samples'][0]['gsm']}
-        result['actual_strategy_check'] = {
-            'status': 'matched', 'coverage': 'complete', 'strategies': ['RNA-Seq'],
-            'reason': 'RNA extraction, sequencing and expression processing support RNA-Seq for every sample.',
-            'evidence': methods,
-        }
-    checked = apply_strategy_check(validate_result(result, payload))
-    return {**checked, 'screening_method': 'sample_design_v1'}
 
 
 def normalize_strategy(value):
@@ -394,19 +357,19 @@ def validate_actual_strategy_check(check, payload, samples):
         source = samples.get(gsm) if gsm else payload
         fields = METHOD_SAMPLE_FIELDS if gsm else STUDY_FIELDS
         if not gsm and field in METHOD_SAMPLE_FIELDS and field not in STUDY_FIELDS:
-            raise LLMClassificationError(
+            raise MethodEvidenceError(
                 f"Actual strategy evidence for {field} requires a specific GSM. "
                 "For shared sample fields, cite a GSM whose field contains the quoted text."
             )
         if item['strategy'] not in strategies or source is None or field not in fields:
-            raise LLMClassificationError('Actual strategy evidence must quote an existing independent GEO metadata field.')
+            raise MethodEvidenceError('Actual strategy evidence must quote an existing independent GEO metadata field.')
         quote = source_evidence_quote(source[field], item['quote'])
         if quote is None:
-            raise LLMClassificationError('Actual strategy evidence must quote an existing independent GEO metadata field.')
+            raise MethodEvidenceError('Actual strategy evidence must quote an existing independent GEO metadata field.')
         item['quote'] = quote
         supported.add(item['strategy'])
     if supported != strategies:
-        raise LLMClassificationError('Each inferred actual strategy requires independent methodological evidence.')
+        raise MethodEvidenceError('Each inferred actual strategy requires independent methodological evidence.')
 
 
 def apply_strategy_check(result):
@@ -448,14 +411,14 @@ def validate_result(result, payload):
         source = samples.get(gsm) if gsm else payload
         fields = SAMPLE_FIELDS if gsm else STUDY_FIELDS
         if source is None or field not in fields or not normalize_quote(source[field]):
-            raise LLMClassificationError('CRC relevance evidence references an unavailable metadata field.')
+            raise EvidenceError('CRC relevance evidence references an unavailable metadata field.')
         if field == 'characteristics':
             excerpts = characteristic_quotes(source[field], quote)
         else:
             excerpt = source_evidence_quote(source[field], quote.strip())
             excerpts = [excerpt] if excerpt else []
         if not excerpts:
-            raise LLMClassificationError('CRC relevance evidence must quote the cited GEO field.')
+            raise EvidenceError('CRC relevance evidence must quote the cited GEO field.')
         citations.extend({**item, 'quote': excerpt} for excerpt in excerpts)
     result['evidence'] = citations
     roles = {item['role'] for item in citations}
@@ -472,29 +435,24 @@ def validate_result(result, payload):
     invalidating = disease == 'present' or cancer == 'present' or no_eligible_cohort
     for status, role in zip((*categories, disease, cancer), (*ELIGIBLE_ROLES, 'other_disease', 'other_cancer'), strict=True):
         if status == 'present' and role not in roles:
-            raise LLMClassificationError(f'CRC relevance lacks evidence for {role}.')
+            raise EvidenceError(f'CRC relevance lacks evidence for {role}.')
         if role in roles and status != 'present':
-            raise LLMClassificationError(f'CRC relevance gives {role} evidence without marking it present.')
+            raise EvidenceError(f'CRC relevance gives {role} evidence without marking it present.')
     if 'no_crc_cohort' in roles and 'present' in categories:
-        raise LLMClassificationError('Omit exclude_no_eligible_specimens when any eligible category is present.')
+        raise EvidenceError('Omit exclude_no_eligible_specimens when any eligible category is present.')
     if decision == 'include':
         if not complete_roster(payload) or 'present' not in categories or (disease, cancer) != ('absent', 'absent'):
             raise LLMClassificationError('Inclusion requires a complete roster, eligible colorectal samples, and no disqualifying cohorts.')
         unsupported = (roles & set(ELIGIBLE_ROLES)) - profiled
         if unsupported:
-            # A validated title quote is insufficient. Recover exact GSM evidence
-            # independently, without relaxing validation of any supplied quote.
-            cohort = concordant_crc_samples(payload, geo) if unsupported == {'crc_cohort'} else None
-            if not cohort:
-                raise LLMClassificationError('CRC inclusion requires evidence about the actual profiled cohort, not title alone.')
-            result['evidence'].extend(cohort['evidence'])
+            raise EvidenceError('CRC inclusion requires evidence about the actual profiled cohort, not title alone.')
     elif decision == 'exclude':
         if not invalidating:
             raise LLMClassificationError('CRC exclusion requires a disqualifying sample or confirmed absence of eligible samples.')
         if (roles & {'other_cancer', 'other_disease'}) - profiled:
-            raise LLMClassificationError('A disqualifying disease needs evidence beyond the Series title.')
+            raise EvidenceError('A disqualifying disease needs evidence beyond the Series title.')
         if no_eligible_cohort and not profiled.intersection({'no_crc_cohort', 'other_disease', 'other_cancer'}):
-            raise LLMClassificationError('Absence of all eligible sample categories needs affirmative evidence.')
+            raise EvidenceError('Absence of all eligible sample categories needs affirmative evidence.')
     elif invalidating:
         raise LLMClassificationError('Confirmed disqualifying samples require exclusion.')
     return result
@@ -598,8 +556,6 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 result['actual_strategy_check'] = {'status': 'uncertain', 'coverage': 'uncertain',
                                                    'strategies': [], 'reason': 'Incomplete sample list.', 'evidence': []}
             return result
-        if local := verified_cell_line_result(payload):
-            return local
         serialized, input_hint = screening_input(payload)
         if len(serialized) > self.max_input_chars:
             raise LLMClassificationError('CRC relevance metadata exceeds the configured input limit; no GSMs were truncated.')
@@ -633,12 +589,15 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
         attempts = []
         def assess(stage, extra=''):
             instructions = body['instructions'] + extra
+            request = {**body, 'instructions': instructions}
+            original = None
+            method = False
             while True:
                 entry = {'gse': payload['gse'], 'stage': stage, 'attempt': len(attempts) + 1}
                 trace = dict(entry)
                 attempts.append(trace)
                 try:
-                    response = self.traced_request({**body, 'instructions': instructions}, entry=entry)
+                    response = self.traced_request(request, entry=entry)
                 except (OSError, ValueError) as error:
                     trace['error'] = str(error)
                     error.screening_attempts = attempts
@@ -646,6 +605,12 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 raw_result = None
                 try:
                     raw_result = decode_response(response)
+                    if original is not None:
+                        if not Draft202012Validator(request['text']['format']['schema']).is_valid(raw_result):
+                            raise LLMClassificationError('A screening correction may only replace reason and evidence.')
+                        target = original['actual_strategy_check'] if method else original
+                        target.update(raw_result)
+                        raw_result = original
                     if isinstance(raw_result, dict):
                         trace.update(decision=raw_result.get('decision'), reason=raw_result.get('reason'))
                     expanded = expand_strategy_result(copy.deepcopy(raw_result), payload, schema)
@@ -653,11 +618,26 @@ class OpenAICRCRelevanceClassifier(OpenAIConditionClassifier):
                 except LLMClassificationError as error:
                     trace['validation_error'] = str(error)
                     self.record_validation_failure(payload, fingerprint, version, len(attempts), error, response, raw_result)
-                    if not isinstance(raw_result, dict) or any(item['stage'] == 'repair' for item in attempts):
+                    if not isinstance(error, EvidenceError) or any(item['stage'] == 'repair' for item in attempts):
                         raise CRCRelevanceValidationError(str(error), attempts) from error
+                    method = error.scope == 'method'
+                    original = copy.deepcopy(raw_result)
+                    props = schema['properties']
+                    if method:
+                        props = props['actual_strategy_check']['properties']
+                    patch_schema = object_schema({k: props[k] for k in ('reason', 'evidence')})
+                    context = {**json.loads(serialized), 'correction_scope': error.scope,
+                               'previous_assessment': original['actual_strategy_check'] if method else original}
+                    repair_input = json_text(context)
+                    if len(repair_input) > self.max_input_chars:
+                        raise CRCRelevanceValidationError('Screening correction exceeds the input limit.', attempts) from error
                     add_metric('model_corrections')
                     stage = 'repair'
-                    instructions += RETRY_INSTRUCTIONS.format(error=error)
+                    request = {**body, 'model': 'gpt-6-luna', **screening_options('gpt-6-luna'),
+                               'instructions': instructions + RETRY_INSTRUCTIONS.format(error=error),
+                               'input': repair_input, 'text': {'format': {
+                                   'type': 'json_schema', 'name': 'geo_screening_repair',
+                                   'strict': True, 'schema': patch_schema}}}
                     continue
                 trace['evidence'] = checked['evidence']
                 return checked, response

@@ -68,7 +68,12 @@ class RunContracts(unittest.TestCase):
         self.classifier.classify_with_samples.side_effect = annotation
 
     def _annotation_archive(
-        self, category="Genetics", labels=("MOCK", "KO"), intervention=None, swap_specimens=False
+        self,
+        category="Genetics",
+        labels=("MOCK", "KO"),
+        intervention=None,
+        swap_specimens=False,
+        limitation="",
     ):
         gse = "GSE2"
         self.records[gse]["GSM21"] = {"title": ["Another specimen"]}
@@ -100,6 +105,17 @@ class RunContracts(unittest.TestCase):
         classifier.classify_with_samples.return_value = (
             {
                 "study_category": category,
+                "condition_limitation": limitation,
+                "factor_plan": [
+                    dict(
+                        name="Model",
+                        experiment="Culture",
+                        kind="model",
+                        role="primary",
+                        reason="Model comparison",
+                        evidence=[],
+                    )
+                ],
                 "technical_replicates": "",
                 "biological_replicates": "",
                 "replicate_details": {
@@ -159,6 +175,11 @@ class RunContracts(unittest.TestCase):
         with (self.folder / "v3/studies.csv").open() as stream:
             study = next(csv.DictReader(stream))
         self.assertNotIn("pooling_details", study)
+        self.assertNotIn("factor_plan", study)
+        with (self.folder / "v3/factors.csv").open() as stream:
+            plan = next(csv.DictReader(stream))
+            self.assertEqual(plan["experiment"], "Culture")
+            self.assertEqual((plan["gse"], plan["name"], plan["role"]), ("GSE2", "Model", "primary"))
         self.assertTrue(catalog.REPLICATE_FIELDS.issubset(study))
         self.assertEqual(study["biological_replicates"], "")
         self.assertNotIn("replicate_details", study)
@@ -183,12 +204,14 @@ class RunContracts(unittest.TestCase):
         self.assertEqual(samples["GSM21"]["anatomical_site"], "Blood")
         self.assertEqual(samples["GSM20"]["specimen_type"], "Tissue")
         preview = state["catalog_preview"]
+        preview["annotations"]["GSE2"].pop("factor_plan")
         preview["catalog_version"] = 7
         preview.pop("replicate_version")
         for key in (*catalog.REPLICATE_FIELDS, "replicate_details"):
             preview["annotations"]["GSE2"].pop(key)
         v7 = runs.download_bytes(search, state)
         with zipfile.ZipFile(io.BytesIO(v7)) as archive:
+            self.assertNotIn("results/factors.csv", archive.namelist())
             self.assertNotIn("results/replicates.csv", archive.namelist())
             self.assertNotIn(b"biological_replicates", archive.read("results/studies.csv"))
             self.assertIn(b"samples_per_group", archive.read("results/studies.csv"))
@@ -369,8 +392,12 @@ class RunContracts(unittest.TestCase):
             self.assertTrue(identical["same_catalog_snapshot"])
             self.assertEqual(identical["runs"][0]["status"], "complete")
             _, files = runs.results(*runs.replay(baseline))
-            self.assertIn(b"reported_label", files["results/conditions.csv"])
-            self.assertIn(b"MOCK", files["results/conditions.csv"])
+            self.assertNotIn(b"reported_label", files["results/conditions.csv"])
+            note = "MOCK procedure unspecified in GEO."
+            limited = self._annotation_archive(limitation=note)
+            _, limited_files = runs.results(*runs.replay(limited))
+            self.assertIn(b"reported_label", limited_files["results/conditions.csv"])
+            self.assertIn(note.encode(), limited_files["results/conditions.csv"])
             report = consistency.compare_annotations([baseline, drift, renamed, collapsed])
         study, labels, groups = report["differences"]
         self.assertEqual(

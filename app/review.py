@@ -31,13 +31,13 @@ def render_citation_repairs(history):
                         "Outcome": repair["outcome"],
                         "Request (s)": repair["seconds"] if index == 0 else None,
                         "GEO field": issue["source_field"],
-                        "Citation path": path,
+                        "Correction path": path,
                     }
                 )
     if rows:
-        with st.expander(f"Review citation corrections ({count})"):
+        with st.expander(f"Review corrections ({count})"):
             st.caption(
-                "Each row identifies a citation. Request time appears once per call, even when several citations needed correction."
+                "Each row identifies a citation or sample assignment. Request time appears once per call."
             )
             st.dataframe(
                 rows,
@@ -84,6 +84,38 @@ def factor_groups(labels):
     if prod(len(values) for values in aliases.values()) == len(labels):
         summary = " × ".join("(" + ", ".join(values.values()) + ")" for values in aliases.values())
     return dict(summary=summary, labels=dict(zip(labels, names)), rows=rows, notes=notes)
+
+
+def experiment_groups(labels, annotation):
+    """Keep independent conditions separate, even when controls share a name."""
+    if annotation.get("condition_status") != "resolved":
+        return None
+    experiments = defaultdict(list)
+    for item in annotation.get("factor_plan", []):
+        if item["role"] == "primary" and (name := item.get("experiment", "").strip()):
+            experiments[name].append(item["name"])
+    if len(experiments) < 2:
+        return None
+    rows = []
+    for label in labels:
+        matches = [name for name in experiments if label.startswith(name + " — ")]
+        if not matches:
+            return None
+        name = max(matches, key=len)
+        rows.append(
+            {
+                "Experiment": name,
+                "Factors": ", ".join(experiments[name]),
+                "Condition": label.removeprefix(name + " — "),
+            }
+        )
+    return dict(
+        summary="  |  ".join(labels),
+        labels={v: v for v in labels},
+        rows=rows,
+        notes=[],
+        experiments=len(experiments),
+    )
 
 
 def display_rows(studies, samples, groups):
@@ -208,7 +240,9 @@ def render_tables(preview, hidden):
     studies = _with_group_sizes(preview["studies"], samples)
     groups = {}
     for row in studies:
-        if details := factor_groups(json.loads(row["conditions"])):
+        labels = json.loads(row["conditions"])
+        annotation = preview.get("annotations", {}).get(row["gse"], {})
+        if details := experiment_groups(labels, annotation) or factor_groups(labels):
             groups[row["gse"]] = details
     full = bool(groups) and st.toggle(
         "Show full condition labels",
@@ -266,7 +300,7 @@ def render_tables(preview, hidden):
                 "n_of_factors": st.column_config.NumberColumn(
                     "Factors",
                     format="%d",
-                    help="Number of variables defining the observed groups. Genotype and treatment "
+                    help="Primary factors defining the groups. Other roles are in the checkpoint’s factors.csv. Genotype and treatment "
                     "count as two factors even if some combinations are missing. A shared condition has zero.",
                 ),
                 "conditions": st.column_config.TextColumn("Conditions", width="large"),
@@ -307,7 +341,8 @@ def render_tables(preview, hidden):
             info = groups[gse]
             study = next(row for row in studies if row["gse"] == gse)
             sizes = json.loads(study["samples_per_group"])
-            st.markdown(f"**{gse}** · {len(info['rows'])} conditions · {sum(sizes)} samples")
+            experiments = f" · {info['experiments']} experiments" if "experiments" in info else ""
+            st.markdown(f"**{gse}**{experiments} · {len(info['rows'])} conditions · {sum(sizes)} samples")
             st.dataframe(
                 [dict(row, Samples=size) for row, size in zip(info["rows"], sizes, strict=True)],
                 hide_index=True,

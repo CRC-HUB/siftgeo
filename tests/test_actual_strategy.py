@@ -96,7 +96,8 @@ class ActualStrategyValidationTests(unittest.TestCase):
     def test_failed_evidence_is_logged_and_retried_once_then_cached(self):
         bad = copy.deepcopy(self.result)
         bad['actual_strategy_check']['evidence'][0]['quote'] = 'Invented method evidence.'
-        transport = Mock(side_effect=[self.model_response(bad), self.model_response(self.result)])
+        repair = {k: self.result['actual_strategy_check'][k] for k in ('reason', 'evidence')}
+        transport = Mock(side_effect=[self.model_response(bad), self.model_response(repair)])
         with TemporaryDirectory() as folder:
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'gpt-6-luna', folder, transport=transport)
             first, repeat = {}, {}
@@ -109,7 +110,11 @@ class ActualStrategyValidationTests(unittest.TestCase):
             retry = transport.call_args_list[1].args[0]
             self.assertIn('previous structured result failed validation', retry['instructions'])
             self.assertIn('Actual strategy evidence must quote', retry['instructions'])
-            self.assertEqual(retry['input'], transport.call_args_list[0].args[0]['input'])
+            context = json.loads(retry['input'])
+            self.assertEqual(context.pop('correction_scope'), 'method')
+            self.assertEqual(context.pop('previous_assessment'), bad['actual_strategy_check'])
+            self.assertEqual(context, json.loads(transport.call_args_list[0].args[0]['input']))
+            self.assertEqual(set(retry['text']['format']['schema']['properties']), {'reason','evidence'})
             logs = list((Path(folder) / 'validation_failures').glob('*.json'))
             self.assertEqual(len(logs), 1)
             diagnostic = json.loads(logs[0].read_text(encoding='utf-8'))
@@ -225,49 +230,37 @@ class ActualStrategyValidationTests(unittest.TestCase):
         ]
         return study, samples
 
-    def test_sample_design_agreement_ignores_summary_and_cites_each_gsm(self):
+    def test_concordant_cell_line_still_requires_model_evidence(self):
         study, samples = self.cell_line_case('HCT116')
-        study['geo_overall_design'] = 'RNA-seq data for treated and untreated human CRC cells.'
-        for sample in samples:
-            sample['characteristics'] += '\ncell type: Human colorectal cancer cells'
-            sample['extract_protocol'] = 'TRIzol reagent for extraction.\nRNAseq.'
-            sample['molecule'] = 'polyA RNA'
-        payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
-        self.assertNotIn('HNSCC', json.dumps(payload))
-        self.assertEqual(payload, relevance.prepare_payload(
-            {**study, 'geo_summary': 'Different background.'}, samples, library_strategies=['RNA-Seq']))
-        transport = Mock(side_effect=AssertionError('unnecessary model call'))
-        classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', transport=transport)
-        result = classifier.classify_relevance(study, samples, library_strategies=['RNA-Seq'], check_raw_counts=True)
+        response = copy.deepcopy(self.result)
+        response['evidence'] = [{'gsm': 'GSM1', 'field': 'characteristics',
+                                 'quote': 'cell line: HCT116', 'role': 'crc_cohort'}]
+        response['actual_strategy_check']['evidence'] = [
+            {'strategy': 'RNA-Seq', 'gsm': '', 'field': 'overall_design', 'quote': 'HCT116 RNA-seq libraries'}]
+        transport = Mock(return_value=self.model_response(response))
+        with TemporaryDirectory() as folder:
+            classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', folder, transport=transport)
+            result = classifier.classify_relevance(study, samples, library_strategies=['RNA-Seq'])
         self.assertEqual(result['decision'], 'include')
-        self.assertEqual(result['screening_method'], 'sample_design_v1')
         self.assertEqual(result['actual_strategy_check']['status'], 'matched')
-        self.assertEqual([item['gsm'] for item in result['evidence']], ['GSM1', 'GSM2', ''])
-        self.assertEqual(result['evidence'][-1]['field'], 'overall_design')
-        self.assertTrue(all(e['quote'] == 'cell line: HCT116' for e in result['evidence'][:-1]))
-        transport.assert_not_called()
+        self.assertEqual(result['evidence'], response['evidence'])
+        transport.assert_called_once()
+        self.assertNotIn('sample_design_agreement', transport.call_args.args[0]['input'])
 
     def test_known_line_with_matched_rna_libraries_keeps_independent_strategy_checks(self):
         study, samples = self.cell_line_case()
         study['geo_overall_design'] += ' RNA-seq libraries are matched to separate ribosome profiling samples.'
         samples[-1]['description'] = 'Matched RNA-seq for ribosome profiling'
-        # With a second assay mentioned, a generic RNA-seq label is insufficient.
         payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
-        self.assertIsNone(relevance.verified_cell_line_result(payload))
-        for sample in samples:
-            sample['extract_protocol'] += ' Bulk RNA sequencing using a stranded RNA library kit.'
-        payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
-        result = relevance.verified_cell_line_result(payload)
-        self.assertEqual(result['decision'], 'include')
-        self.assertEqual(result['evidence'][0]['quote'], 'cell line: RKO')
+        self.assertEqual(payload['samples'][-1]['description'], samples[-1]['description'])
         for change in ({'description': 'Ribosome profiling'}, {'description': 'Single-cell RNA-seq'},
                        {'library_strategy': 'miRNA-Seq'}, {'extract_protocol': ''}, {'data_processing': ''}):
             with self.subTest(change=change):
                 changed = [samples[0], {**samples[1], **change}]
                 payload = relevance.prepare_payload(study, changed, library_strategies=['RNA-Seq'])
-                self.assertIsNone(relevance.verified_cell_line_result(payload))
-        payload = relevance.prepare_payload(study, samples, library_strategies=['miRNA-Seq'])
-        self.assertIsNone(relevance.verified_cell_line_result(payload))
+                for field, value in change.items():
+                    self.assertEqual(payload['samples'][-1][field], value)
+                self.assertEqual(payload['requested_library_strategies'], ['RNA-Seq'])
 
     def test_citation_recovery_requires_real_agreeing_samples_and_method_validation(self):
         study, samples = self.cell_line_case()
@@ -277,14 +270,18 @@ class ActualStrategyValidationTests(unittest.TestCase):
         response['actual_strategy_check']['evidence'] = [
             {'strategy': 'RNA-Seq', 'gsm': '', 'field': 'overall_design', 'quote': 'RKO RNA-seq libraries'}]
         payload = relevance.prepare_payload(study, samples, library_strategies=['RNA-Seq'])
-        transport = Mock(return_value=self.model_response(response))
+        corrected = copy.deepcopy(response)
+        corrected['evidence'] = [{'gsm': s['gsm'], 'field': 'characteristics', 'quote': 'cell line: RKO',
+                                  'role': 'crc_cohort'} for s in samples]
+        transport = Mock(side_effect=[self.model_response(response), self.model_response({k: corrected[k] for k in ('reason','evidence')})])
         with TemporaryDirectory() as folder:
             classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', folder, transport=transport)
             for _ in range(2):
                 row = classifier.classify_relevance(study, samples, library_strategies=['RNA-Seq'])
                 self.assertEqual([e['gsm'] for e in row['evidence'] if e['gsm']], ['GSM1', 'GSM2'])
-        transport.assert_called_once()
-        self.assertNotIn('HNSCC', transport.call_args.args[0]['input'])
+        self.assertEqual(transport.call_count, 2)
+        self.assertEqual(transport.call_args.args[0]['model'], 'gpt-6-luna')
+        self.assertIn('HNSCC', transport.call_args.args[0]['input'])
         bad = copy.deepcopy(response)
         bad['evidence'][0]['quote'] = 'Invented title'
         with self.assertRaisesRegex(ValueError, 'must quote'):
@@ -300,7 +297,6 @@ class ActualStrategyValidationTests(unittest.TestCase):
                 mixed = [samples[0], {**samples[1], **change}]
                 payload = relevance.prepare_payload(study, mixed, library_strategies=['RNA-Seq'])
                 self.assertEqual(payload['summary'], study['geo_summary'])
-                self.assertIsNone(relevance.verified_cell_line_result(payload))
                 with self.assertRaisesRegex(ValueError, 'title alone'):
                     relevance.validate_result(copy.deepcopy(response), payload)
 
@@ -312,7 +308,8 @@ class ActualStrategyValidationTests(unittest.TestCase):
             with self.subTest(change=change):
                 payload = relevance.prepare_payload({**study, **change}, samples)
                 self.assertEqual(payload['summary'], study['geo_summary'])
-                self.assertIsNone(relevance.verified_cell_line_result(payload))
+                self.assertEqual(payload['overall_design'], change.get('geo_overall_design', study['geo_overall_design']))
+                self.assertEqual(relevance.complete_roster(payload), 'sample_count' not in change)
 
     def test_missing_sample_roster_remains_uncertain_without_a_request(self):
         transport = Mock()
@@ -350,21 +347,21 @@ class ActualStrategyValidationTests(unittest.TestCase):
             s['characteristics'] += '\ncell type: epithelial cell'
             s['extract_protocol'] = 'Total RNA was extracted. Stranded mRNA libraries were prepared.'
             s['data_processing'] = 'Reads were aligned with STAR.'
-        def local(rows, design=study['geo_overall_design']):
-            return relevance.verified_cell_line_result(relevance.prepare_payload(
-                {**study, 'geo_overall_design': design}, rows, library_strategies=['RNA-Seq']))
-        result = local(samples)
-        self.assertEqual(result['decision'], 'include')
-        self.assertEqual([e['gsm'] for e in result['evidence']], ['GSM1', 'GSM2', ''])
-        self.assertEqual({e['gsm'] for e in result['actual_strategy_check']['evidence']}, {'GSM1', 'GSM2'})
-        self.assertIsNone(local(samples, 'RNA-seq of LoVo colorectal cancer cells.'))
+        self.assertEqual(len(relevance.prepare_payload(study, samples)['samples']), 2)
         for change in ({'source_name': 'HeLa'}, {'characteristics': 'cell line: Unknown'},
                        {'characteristics': 'cell line: SW480\ntissue: liver'},
                        {'data_processing': ''}, {'description': 'Single nucleus RNA-seq'},
                        {'library_strategy': 'miRNA-Seq'}, {'title': 'LoVo sample'},
                        {'extract_protocol': 'RNA was extracted.'}):
             with self.subTest(change=change):
-                self.assertIsNone(local([samples[0], {**samples[1], **change}]))
+                changed = [samples[0], {**samples[1], **change}]
+                transport = Mock(side_effect=OSError('Model unavailable'))
+                with TemporaryDirectory() as folder:
+                    classifier = relevance.OpenAICRCRelevanceClassifier('', 'offline', folder, transport=transport)
+                    with self.assertRaisesRegex(OSError, 'Model unavailable'):
+                        classifier.classify_relevance(study, changed, library_strategies=['RNA-Seq'])
+                transport.assert_called_once()
+                self.assertIn('GSM2', transport.call_args.args[0]['input'])
 
 
 if __name__ == '__main__':

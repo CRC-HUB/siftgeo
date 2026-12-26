@@ -230,6 +230,8 @@ class Providers:
             strict=True,
         ):
             result[key] = "present" if role == category else "unclear" if role == "uncertainty" else "absent"
+        if body["text"]["format"]["name"] == "geo_screening_repair":
+            result = {k: result[k] for k in ("reason", "evidence")}
         return {
             "status": "completed",
             "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(result)}]}],

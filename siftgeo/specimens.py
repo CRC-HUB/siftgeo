@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import json
+import re
 
 VERSION = 2
 UNKNOWN = "Unresolved"
@@ -91,6 +92,42 @@ LEGACY_LABELS = (
     "intestinal_tissue",
     "skeletal_muscle",
 )
+
+
+_ORIGIN = re.compile(
+    r"\b(?:(?:patient|donor|biopsy|tissue|tumou?r)[\s-]+derived|primary (?:\w+ ){0,3}"
+    r"(?:cultures?|cells?|fibroblasts?|isolates?)|isolated from (?:\w+ ){0,3}(?:patients?|donors?))\b",
+    re.I,
+)
+_LINE = re.compile(r"\b(?:cell[ -]?lines?|immortali[sz]ed|established lines?)\b", re.I)
+_MODEL = re.compile(
+    r"\b(?:organoids?|spheroids?|(?:colono|tumou?r|neuro|mammo)spheres?|xenografts?|pdx)\b", re.I
+)
+_INCUBATION = re.compile(r"\batmosphere\b", re.I)
+_TISSUE = re.compile(r"\b(?:tissue|biopsy|biopsies|resection)\b", re.I)
+
+
+def growth_evidence(value):
+    """Keep origin, model and incubation passages scoped to the GSM."""
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", value or "")
+    return "\n".join(
+        s.strip() for s in sentences if any(p.search(s) for p in (_ORIGIN, _LINE, _MODEL, _INCUBATION))
+    )
+
+
+def shared_tissue_protocol(samples):
+    """Detect a repeated culture description that can be mistaken for tissue-specific evidence."""
+    protocols = {s.get("growth_protocol", "") for s in samples}
+    return (
+        len(protocols) == 1
+        and bool(next(iter(protocols)))
+        and any(
+            _TISSUE.search(s["source_name"])
+            and not _MODEL.search(s["source_name"])
+            and "engineered" not in s["source_name"].casefold()
+            for s in samples
+        )
+    )
 
 
 def assignments(groups):

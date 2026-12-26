@@ -183,8 +183,8 @@ def _reported_labels(records, axes, assignments):
     return None
 
 
-def reported_conditions(axes, assignments, samples, *, model_only=False):
-    """Separate recognizable author labels from interpretation of the underlying procedures."""
+def reported_conditions(axes, assignments, samples):
+    """Normalize labels for the separate command-line classifier."""
     records = {s["gsm"]: characteristics(s) for s in samples}
     reasons = []
     for axis in axes:
@@ -193,7 +193,7 @@ def reported_conditions(axes, assignments, samples, *, model_only=False):
         for group in axis["groups"]:
             label = canonical(group["label"])
             # A familiar name alone cannot rescue an unsupported or contradictory mapping.
-            explicit = not model_only and _explicit(label, [records[g] for g in group["gsms"]])
+            explicit = _explicit(label, [records[g] for g in group["gsms"]])
             meaning = group["interpretation"]
             if not explicit and (not meaning["interpretable"] or OPAQUE.fullmatch(label)):
                 reason = meaning["reason"].strip() or "The group code needs a documented meaning."
@@ -201,11 +201,11 @@ def reported_conditions(axes, assignments, samples, *, model_only=False):
     if reasons:
         return None, "Unclear condition labels: " + "; ".join(reasons)
 
-    if not model_only and (genotypes := _genotype_conditions(records, axes, assignments, samples)):
+    if genotypes := _genotype_conditions(records, axes, assignments, samples):
         return genotypes, ""
     # Match a complete structured representation to the validated GSM partition. Never
     # derive assignments from row order, sample numbers, or the model's preferred wording.
-    if not model_only and (reported := _reported_labels(records, axes, assignments)):
+    if reported := _reported_labels(records, axes, assignments):
         return reported, ""
     stable = {}
     for name, row in assignments.items():
@@ -269,29 +269,3 @@ def uniform_label(result, samples):
         reason = meaning["reason"].strip() or "The group code needs a documented meaning."
         return None, f"Unclear condition label {label}: {reason}"
     return {sample["gsm"]: label for sample in samples}, ""
-
-
-def interpretation_notes(annotations, samples):
-    """Explain the limits of interpreting controls and clone-level sample identities."""
-    source = {s["gsm"]: canonical(characteristics(s).get("Genotype", "")) for s in samples}
-    notes = {}
-    for gse, study in annotations.items():
-        labels = study["conditions_by_gsm"]
-        details = []
-        if any(re.search(r"(?:^|: )MOCK(?:$| \+ )", v) for v in labels.values()):
-            details.append(
-                "MOCK is a reported group label. The label alone does not establish the control procedure."
-            )
-        clones = {}
-        for gsm, label in labels.items():
-            genotype = source.get(gsm, "")
-            if TARGET_KO.fullmatch(genotype) and genotype.startswith(label + "#"):
-                clones.setdefault(label, set()).add(genotype)
-        for label, values in sorted(clones.items()):
-            if len(values) > 1:
-                details.append(
-                    f"{', '.join(sorted(values))} share the {label} condition. The clone IDs remain in the sample records. This grouping alone does not establish biological replication."
-                )
-        if details:
-            notes[gse] = " ".join(details)
-    return notes

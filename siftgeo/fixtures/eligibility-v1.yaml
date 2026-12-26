@@ -28,7 +28,7 @@ studies:
       GSM900000005: Primary lung adenocarcinoma
     response: [other_cancer, GSM900000005, Primary lung adenocarcinoma]
     counts: ncbi
-    expected: {decision: exclude, reason_code: sample_exclusion, evidence_gsm: GSM900000005}
+    expected: {decision: exclude, unit: integer, reason_code: classification_exclude, evidence_gsm: GSM900000005}
   GSE900000005:
     samples:
       GSM900000006: Ulcerative colitis without malignancy

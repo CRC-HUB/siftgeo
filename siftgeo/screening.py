@@ -9,7 +9,7 @@ from threading import Event
 from time import perf_counter
 
 from .catalog import SCHEMA_VERSION
-from . import conditions, interventions, replicates, review_timing, runs, specimens, workflow
+from . import conditions, factors, interventions, replicates, review_timing, runs, specimens, workflow
 from .progress import Journal
 from .execution import MODEL_LIMIT, check_cancelled, process_study, track_model_calls
 from .policy import CountEvidence, classify_candidate
@@ -75,23 +75,6 @@ def unchecked_counts():
         "count_terms": "",
         "count_evidence": "",
     }
-
-
-def sample_exclusion(geo, records):
-    """Stop on the first decisive GSM. Absence of a match never establishes eligibility."""
-    for checked, (gsm, record) in enumerate(records.items(), start=1):
-        if evidence := geo.disqualifying_specimen(record):
-            role = evidence["role"]
-            return {
-                "decision": "exclude",
-                "screening_method": "sample_exclusion_v1",
-                "samples_checked": checked,
-                "reason": f"{gsm} identifies an ineligible cohort ({evidence['quote']}).",
-                "evidence": [{"gsm": gsm, **evidence}],
-                f"{role}_cohorts_present": "present",
-                **unchecked_counts(),
-            }
-    return None
 
 
 def screen(
@@ -178,8 +161,6 @@ def screen(
                     )
                     series = geo.retain_series_metadata(series)
                     cached[gse] = {"series": series, "records": records}
-                if exclusion := sample_exclusion(geo, records):
-                    return exclusion, None, None
                 if study is None:
                     study, samples = prepare_cached(gse, series, records, **metadata_options)
                 if check_counts and discovery and discovery.get("audit_source"):
@@ -396,8 +377,10 @@ def _annotate(gse, retained, classifier, geo, catalog):
     row = {field: study.get(field, "") for field in study_fields}
     # A model uncertainty is encoded as "". A missing assessment has no such evidence.
     row["contain_treatment"] = annotation.get("contain_treatment")
-    sample_types = annotation.get("sample_types")
-    row["contain_cell_lines"] = "cell_line" in sample_types.split("; ") if sample_types else ""
+    models = {item["experimental_model"] for item in profile.values()}
+    row["contain_cell_lines"] = (
+        True if "Cell line" in models else "" if specimens.UNKNOWN in models else False
+    )
     row["interventions_by_gsm"] = assignments
     row["specimens_by_gsm"] = profile
     row["n_of_factors"] = annotation.get("n_of_factors")
@@ -407,8 +390,10 @@ def _annotate(gse, retained, classifier, geo, catalog):
     for field in replicates.FIELDS:
         row[field] = annotation.get(field, "")
     row["replicate_details"] = annotation.get("replicate_details", {})
+    row["factor_plan"] = annotation.get("factor_plan", [])
+    if annotation.get("condition_limitation"):
+        row["condition_limitation"] = annotation["condition_limitation"]
     row["pooling_details"] = annotation.get("pooling_details")
-    row["possible_pairs"] = replicates.possible_pairs(sample_metadata)
     return {**row, "conditions_by_gsm": by_gsm}, None, perf_counter() - start
 
 
@@ -617,11 +602,10 @@ def _build_catalog_preview(
                 "annotation": previous["annotations"][gse],
                 "source": previous.get("fingerprints", {}).get(gse),
             }
-    pairs = {g: row.pop("possible_pairs") for g, row in by_gse.items()}
     preview = {
         "catalog_version": SCHEMA_VERSION,
         "replicate_version": replicates.VERSION,
-        "possible_pairs": {g: pairs[g] for g in included if pairs.get(g)},
+        "possible_pairs": {},  # Older checkpoints may contain pairing suggestions.
         "replicate_sources": {g: replicates.SOURCES[g] for g in by_gse if g in replicates.SOURCES},
         "fingerprints": fingerprints,
         "archived_reviews": archive,
@@ -629,7 +613,7 @@ def _build_catalog_preview(
         "annotations": by_gse,
         "intervention_version": interventions.MODEL_VERSION,
         "specimen_version": specimens.VERSION,
-        "grouping_version": "full",
+        "grouping_version": factors.VERSION,
         "grouping": {g: {"source": "full"} for g in by_gse},
         "condition_policy": conditions.POLICY["version"],
         "vocabulary_sha256": runs.fingerprint(conditions.POLICY),
@@ -646,6 +630,8 @@ def _build_catalog_preview(
         ):
             decisions[gse] = saved_review["decision"]
     preview.update(workflow.review_tables(preview, retained, decisions, geo, catalog.SAMPLE_FIELDS))
-    preview["interpretation_notes"] = conditions.interpretation_notes(by_gse, preview["samples"])
+    preview["interpretation_notes"] = {
+        g: row["condition_limitation"] for g, row in by_gse.items() if row.get("condition_limitation")
+    }
     timings["tables"] = perf_counter() - merge_started
     return preview

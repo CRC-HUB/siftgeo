@@ -106,7 +106,7 @@ def test_sample_identifiers_never_trigger_retired_annotations(label):
 )
 def test_pooling_filter_keeps_original_biological_evidence_including_negation(text):
     rows = [sample(i, "", extract_protocol=text) for i in range(1, 4)]
-    assert replicates.protocol_evidence(rows) == "extract_protocol (all GSMs): " + text
+    assert replicates.protocol_passages(rows)["pooling_protocols"] == "extract_protocol (all GSMs): " + text
 
 
 @pytest.mark.parametrize(
@@ -129,7 +129,18 @@ def test_pooling_filter_keeps_original_biological_evidence_including_negation(te
     ],
 )
 def test_pooling_filter_drops_unrelated_protocol_sentences(text):
-    assert not replicates.protocol_evidence([sample(1, "", treatment_protocol=text)])
+    assert not replicates.protocol_passages([sample(1, "", treatment_protocol=text)])["pooling_protocols"]
+
+
+def test_drug_mixture_is_a_treatment_and_does_not_imply_pooled_samples():
+    text = "Pre-mixed drug combinations were incubated with the cell cultures for two hours."
+    rows = [
+        sample(i, "", treatment_protocol=text, extract_protocol="RNA from two samples was pooled.")
+        for i in (1, 2)
+    ]
+    passages = replicates.protocol_passages(rows)
+    assert passages["treatment_protocols"] == "treatment_protocol (all GSMs): " + text
+    assert passages["pooling_protocols"] == "extract_protocol (all GSMs): RNA from two samples was pooled."
 
 
 def test_pooling_filter_preserves_protocol_source_and_deduplicates_only_matching_gsms():
@@ -139,27 +150,21 @@ def test_pooling_filter_preserves_protocol_source_and_deduplicates_only_matching
         sample(2, "", growth_protocol="We used a mix of reagents."),
         sample(1, "", growth_protocol=f"Cells were cultured separately. {text} {text}"),
     ]
-    assert replicates.protocol_evidence(rows) == f"growth_protocol (GSM1, GSM3): {text}"
+    assert replicates.protocol_passages(rows)["pooling_protocols"] == f"growth_protocol (GSM1, GSM3): {text}"
 
 
-def test_possible_pairs_need_consistent_tissues_and_complete_matching_labels():
-    rows = [
-        sample(i, "tissue: " + ("Normal" if title.endswith("A") else "Tumor"), title=title)
-        for i, title in enumerate(("S2A", "S3A", "S2B", "S3B"), 1)
+def test_apparent_pairs_do_not_imply_biological_or_technical_replication():
+    records = [
+        dict(gsm=f"GSM{i + 1}", title=f"{tissue}_{i // 2}", characteristics=f"tissue: {tissue}")
+        for i, tissue in enumerate(["Tumor", "Normal", "Tumor", "Normal"])
     ]
-    pairs = replicates.possible_pairs(rows)
-    assert pairs == {"S2": {"normal": "S2A", "tumor": "S2B"}, "S3": {"normal": "S3A", "tumor": "S3B"}}
-    assert replicates.possible_pairs(rows[::-1]) == pairs
-    assert not replicates.possible_pairs(rows[:-1])
-    assert not replicates.possible_pairs([*rows, rows[0]])
-    assert not replicates.possible_pairs([*rows[:3], dict(rows[3], characteristics="tissue: Normal")])
-    assert not replicates.possible_pairs([dict(r, title="Rep1") for r in rows])
-    assert not replicates.possible_pairs(rows[::2])
-    assert not replicates.possible_pairs([dict(r, characteristics="cell line: HCT116") for r in rows])
-    assert (
-        len(replicates.possible_pairs([dict(r, title=t) for r, t in zip(rows, ["N1", "N2", "T1", "T2"])]))
-        == 2
-    )
+    from llm_condition_classifier import prepare_payload
+
+    payload = prepare_payload(study(n=4), records)
+    assert len(payload["samples"]) == 4
+    assert [s["title"] for s in payload["samples"]] == [r["title"] for r in records]
+    assert "possible_pairs" not in payload
+    assert set(replicates.FIELDS).isdisjoint(payload)
 
 
 def test_legacy_flags_and_silent_metadata_never_imply_absence():
