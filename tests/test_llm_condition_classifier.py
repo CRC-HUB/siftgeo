@@ -142,6 +142,7 @@ class ConditionCountTests(unittest.TestCase):
                 return {k: convert(v) for k, v in value.items()}
             return value
         answer = convert(result)
+        answer['factor_dispute'] = 'none'
         selected = answer.pop('condition_axes')
         if selected != [f['name'] for f in answer['factor_plan'] if f['role'] == 'primary']:
             answer['factor_plan'] = [self.factor(name) for name in selected]
@@ -165,6 +166,426 @@ class ConditionCountTests(unittest.TestCase):
             if group['interventions'][0]['type'] in ('No intervention', 'Unknown'):
                 group['interventions'] = group['interventions'][0]['type']
         return answer
+
+    def passage(self, study, evidence):
+        _, passages = indexed_review_input(prepare_payload(study, self.samples))
+        return next(i for i, source in passages.items() if source == evidence)
+
+    def approved_review(self, wire):
+        return Mock(side_effect=[self.response(wire), self.response({
+            'verdict': {'decision': 'approve'}, 'reason': 'Supported by member titles.',
+            'evidence': [wire['axes'][0]['groups'][0]['evidence'][0]]})])
+
+    def test_factor_reviewer_is_targeted_and_does_not_repeat_on_cache_hit(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        for dispute in ('none', 'assignment_conflict', 'design_ambiguity'):
+            flagged = dispute != 'none'
+            wire = self.indexed_answer(self.review_result(), study)
+            wire['factor_dispute'] = dispute
+            with TemporaryDirectory() as cache:
+                transport = self.approved_review(wire)
+                model = OpenAIReviewClassifier('test', model='other', cache_dir=cache, transport=transport)
+                initial = model.classify_with_samples(study, self.samples)
+                self.assertEqual(model.classify_with_samples(study, self.samples), initial)
+                self.assertEqual(transport.call_count, 1 + int(flagged))
+                routing = {'dispute': dispute, 'requested': flagged}
+                self.assertEqual(model.provenance[0]['factor_routing'], routing)
+                self.assertEqual(model.provenance[-1]['record']['factor_routing'], routing)
+                self.assertEqual(initial[0]['condition_status'], 'resolved')
+                if flagged:
+                    review = transport.call_args.args[0]
+                    self.assertEqual(review['model'], 'gpt-6-luna')
+                    self.assertNotIn('tools', review)
+                    self.assertFalse(review['store'])
+                    self.assertEqual(json.loads(review['input'])['geo']['samples'],
+                                     json.loads(transport.call_args_list[0].args[0]['input'])['samples'])
+                    self.assertEqual(model.provenance[-1]['record']['factor_review']['decision'], 'approve')
+
+    def test_factor_review_holds_draft_without_changing_independent_fields(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        wire['factor_dispute'] = 'assignment_conflict'
+        verdict = dict(verdict={'decision': 'needs_review'}, reason='Reversed labels', evidence=[1])
+        transport = Mock(side_effect=[self.response(wire), self.response(verdict)])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, mapping = model.classify_with_samples(study, self.samples)
+        self.assertEqual((row['condition_status'], row['condition_review_reason']), ('review', 'Reversed labels'))
+        self.assertFalse(mapping)
+        self.assertIsNone(row['n_of_factors'])
+        self.assertEqual(set(row['specimens_by_gsm']), {'GSM1','GSM2','GSM3','GSM4'})
+
+    def test_reviewer_only_replaces_cited_complete_condition_fields(self):
+        from llm_condition_classifier import CONDITION_FIELDS
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        original = self.indexed_answer(self.review_result(), study)
+        original.update(same_condition={'conflict_reason': 'Conflicting labels'}, axes=[])
+        original['factor_plan'][0].update(assessment='conflict', evidence=[1])
+        for case in ('valid', 'missing', 'uncited', 'locked', 'incorrect_approval', 'bad_reason', 'null_patch'):
+            answer = self.indexed_answer(self.review_result(), study)
+            patch = {k: answer[k] for k in CONDITION_FIELDS}
+            verdict = dict(verdict=dict(decision='correct', correction=patch), reason='Material is explicit', evidence=[1])
+            if case == 'missing':
+                patch['axes'][0]['groups'][0]['gsms'].pop()
+            if case == 'locked':
+                patch['specimen_groups'] = []
+            if case == 'uncited':
+                verdict['evidence'] = [999]
+            if case == 'incorrect_approval':
+                verdict.update(verdict={'decision': 'approve'})
+            if case == 'null_patch':
+                verdict['verdict']['correction'] = None
+            if case == 'bad_reason':
+                verdict.update(reason='GSM999 has a different label.')
+            transport = Mock(side_effect=[self.response(original), self.response(verdict)])
+            with self.subTest(case=case), TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                if case == 'valid':
+                    row, labels = model.classify_with_samples(study, self.samples)
+                    self.assertEqual(list(labels.values()), ['Biopsies']*2 + ['Organoids']*2)
+                    self.assertEqual(row['condition_status'], 'resolved')
+                    self.assertIn('Material is explicit', row['condition_limitation'])
+                    self.assertEqual(model.provenance[-1]['factor_review']['decision'], 'correct')
+                else:
+                    with self.assertRaises(LLMClassificationError):
+                        model.classify_with_samples(study, self.samples)
+                    self.assertNotIn('axes', model.partial_annotations['GSE1'])
+                    self.assertFalse(list(Path(cache).glob('*.json')))
+                self.assertEqual(transport.call_count, 2)
+
+    def test_intervention_repair_keeps_unknown_without_details_before_factor_review(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        wire['intervention_groups'][0]['evidence'] = [3]
+        wire['factor_dispute'] = 'assignment_conflict'
+        repair = {'citation_0': {'interventions': 'Unknown', 'treatments': 'unclear', 'evidence': [1]}}
+        decision = dict(verdict={'decision': 'needs_review'}, reason='Reversed assignments', evidence=[1])
+        transport = Mock(side_effect=[self.response(r) for r in (wire, repair, decision)])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, mapping = model.classify_with_samples(study, self.samples)
+        self.assertFalse(mapping)
+        self.assertEqual(row['interventions_by_gsm']['GSM1']['intervention_type'], 'Unknown')
+        self.assertEqual([e['attempt'] for e in model.provenance], [1, 2, 3])
+        self.assertEqual(model.provenance[-1]['factor_review']['decision'], 'needs_review')
+
+    def test_literal_labels_are_retained_without_paying_to_expand_an_abbreviation(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        note = 'Stable group codes with an undocumented expansion.'
+        wire['factor_plan'][0].update(assessment='reported_only', reason=note)
+        wire.update(factor_dispute='interpretation_only', same_condition={'limited_reason': note})
+        transport = Mock(side_effect=[self.response(wire)])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, labels = model.classify_with_samples(study, self.samples)
+        self.assertEqual(row['condition_status'], 'resolved')
+        self.assertIn(note, row['condition_limitation'])
+        self.assertEqual(set(labels.values()), {'Biopsies', 'Organoids'})
+        self.assertEqual(transport.call_count, 1)
+
+    def test_irreconcilable_hold_stays_held_but_actionable_conflict_gets_review(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        wire.update(same_condition={'conflict_reason': 'Reversed arms'}, axes=[])
+        wire['factor_plan'][0].update(assessment='conflict', evidence=[1])
+        verdict = dict(verdict={'decision': 'needs_review'}, reason='Reversed labels', evidence=[1])
+        for signal, count in [('irreconcilable', 1), ('assignment_conflict', 2), ('missing_key', 2)]:
+            wire['factor_dispute'] = signal
+            transport = Mock(side_effect=[self.response(wire), self.response(verdict)])
+            with self.subTest(signal=signal), TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                row, labels = model.classify_with_samples(study, self.samples)
+                self.assertEqual(row['condition_status'], 'review')
+                self.assertFalse(labels)
+                self.assertEqual(transport.call_count, count)
+
+    def test_draft_conflict_and_provisional_assignments_cannot_bypass_assessment(self):
+        from siftgeo import factors
+        draft = self.review_result()
+        draft['factor_plan'][0]['assessment'] = 'mapped'
+        self.assertTrue(factors.needs_assessment(draft, 'irreconcilable', 'mixed'))
+        self.assertTrue(factors.needs_assessment(draft, 'interpretation_only', {'provisional_reason': 'Conflict'}))
+        self.assertTrue(factors.needs_assessment(draft, 'design_ambiguity', {'missing_reason': 'No key'}))
+        self.assertFalse(factors.needs_assessment(draft, 'missing_key', {'limited_reason': 'No key'}))
+        self.assertTrue(factors.needs_assessment(draft, 'none', {'unclear_reason': 'Unclear'}))
+
+    def test_missing_key_alone_does_not_trigger_factor_review(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        wire.update(same_condition={'missing_reason': 'No subtype key'}, axes=[])
+        wire['factor_plan'][0].update(assessment='missing', evidence=[1])
+        transport = Mock(side_effect=[self.response(wire)])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, labels = model.classify_with_samples(study, self.samples)
+        self.assertEqual(row['condition_status'], 'review')
+        self.assertFalse(labels)
+        self.assertEqual(transport.call_count, 1)
+
+    def test_review_schema_separates_growth_assays_and_group_sources(self):
+        from llm_condition_classifier import scoped_review_schema
+        payload = dict(self.payload, library_profiles='RNA-Seq', pooling_protocols='A pool.')
+        for sample in payload['samples']:
+            sample['growth_protocol'] = 'Shared culture conditions'
+        _, refs = indexed_review_input(payload)
+        fields = scoped_review_schema(refs)['properties']
+        def sources(schema):
+            return {refs[i]['field'] for i in schema['items']['enum']}
+        self.assertEqual(sources(fields['condition_evidence']), {'title'})
+        self.assertEqual(sources(fields['study_category']['items']['properties']['evidence']), {'title'})
+        self.assertEqual(sources(fields['seq_type']['items']['properties']['evidence']), {'title', 'library_profiles'})
+        self.assertIn('pooling_protocols', sources(fields['biological_pooling']['anyOf'][1]['properties']['evidence']))
+        factors = fields['factor_plan']['items']['anyOf']
+        for branch in factors:
+            rules = branch['properties']
+            technical = rules['kind']['enum'] == ['assay']
+            self.assertEqual('library_profiles' in sources(rules['evidence']), technical)
+
+    def test_structural_correction_only_changes_requested_group_label(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        result = self.review_result()
+        result['axes'][0]['groups'][1]['label'] = 'Biopsies'
+        for patch in ({'label': 'Organoids'}, {'label': 'Biopsies'}, {'label': 'Organoids', 'gsms':['GSM1']}):
+            transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
+                                          self.response({'citation_0': patch})])
+            with TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                if patch == {'label':'Organoids'}:
+                    _, labels = model.classify_with_samples(study, self.samples)
+                    self.assertEqual(list(labels.values()), ['Biopsies','Biopsies','Organoids','Organoids'])
+                else:
+                    with self.assertRaises(LLMClassificationError):
+                        model.classify_with_samples(study, self.samples)
+                    self.assertNotIn('axes', model.partial_annotations['GSE1'])
+                self.assertEqual(transport.call_count, 2)
+
+    def test_only_model_can_omit_an_unsupported_secondary_factor(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        result = self.review_result()
+        result['factor_plan'].append(self.factor('Reagent', 'reagent', 'secondary'))
+        transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
+                                      self.response({'citation_0':'omit_context'})])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, labels = model.classify_with_samples(study, self.samples)
+            self.assertEqual([f['name'] for f in row['factor_plan']], ['Material'])
+            self.assertEqual(len(labels), 4)
+
+    def test_mixed_assay_methods_supply_context_without_assigning_groups(self):
+        for i, sample in enumerate(self.samples):
+            sample.update(library_strategy='OTHER' if i else 'RNA-Seq',
+                          extract_protocol='Fraction A and B were collected separately.')
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        def inspect(body):
+            payload = json.loads(body['input'])
+            self.assertIn('Fraction A and B', payload['assay_methods'][0][1])
+            self.assertEqual([s['reported_strategy'] for s in payload['samples']], ['RNA-Seq']+['OTHER']*3)
+            self.assertNotIn('extract_protocol', payload['samples'][0])
+            raise LLMClassificationError('Inspected')
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=inspect)
+            with self.assertRaisesRegex(LLMClassificationError, 'Inspected'):
+                model.classify_with_samples(study, self.samples)
+
+    def test_supplementary_names_are_optional_context_only(self):
+        from siftgeo.evidence import sample_filenames
+        names = sample_filenames({
+            'supplementary_file': ['NONE', 'ftp://ftp.ncbi.nlm.nih.gov/path/A%20rep1.tsv.gz?private=1',
+                                   'file:///local/data.csv', 'https://example.org/key', 'C:\\private.csv'],
+            'supplementary_file_2': ['A rep1.tsv.gz', 'B.txt.gz', 'https://[bad', 'a%2Fb']})
+        self.assertEqual(names, ['A rep1.tsv.gz', 'B.txt.gz'])
+        self.samples[0]['supplementary_filenames'] = names
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        for budget, included in [(250000, True), (len(indexed_review_input(self.payload)[0]), False)]:
+            def inspect(body):
+                self.assertNotIn('tools', body)
+                metadata = json.loads(body['input'])['samples']
+                self.assertEqual(metadata[0].get('supplementary_filenames'), names if included else None)
+                self.assertEqual([s['gsm'] for s in metadata], [s['gsm'] for s in self.samples])
+                self.assertNotIn('supplementary_filenames', metadata[1])
+                raise LLMClassificationError('Inspected')
+            with TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=inspect, max_input_chars=budget)
+                with self.assertRaisesRegex(LLMClassificationError, 'Inspected'):
+                    model.classify_study(study, self.samples)
+
+    def test_provisional_groups_require_valid_ids_and_file_links(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        self.samples[0]['supplementary_filenames'] = ['sample_A.txt']
+        for ids, valid in [(['GSM1'], True), (['GSM2'], False), (['GSM1', 'GSM1'], False),
+                           (['GSM99'], False)]:
+            wire['same_condition'] = dict(provisional_reason='Sample code A conflicts with the tissue field.',
+                                          affected_gsms=ids, basis='linked_file_code')
+            with TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache,
+                                               transport=self.approved_review(wire))
+                if valid:
+                    row, mapping = model.classify_with_samples(study, self.samples)
+                    self.assertEqual(set(mapping), {'GSM1','GSM2','GSM3','GSM4'})
+                    self.assertIn('Provisional (GSM1)', row['condition_limitation'])
+                else:
+                    with self.assertRaises(LLMClassificationError):
+                        model.classify_with_samples(study, self.samples)
+        wire['same_condition'] = dict(provisional_reason='GSM99 conflicts.', affected_gsms=['GSM1'],
+                                      basis='replicate_suffix_increment')
+        with self.assertRaisesRegex(LLMClassificationError, 'unknown GSM'):
+            expand_review(wire, indexed_review_input(self.payload)[1])
+
+    def test_web_investigation_is_separate_cited_and_only_for_holds(self):
+        request = Mock()
+        model = OpenAIReviewClassifier('test', transport=request)
+        row = dict(gse='GSE1', condition_status='resolved', condition_review_reason='Missing labels',
+                   private_data='never send this')
+        with self.assertRaises(LLMClassificationError):
+            model.investigate_hold('GSE1', row)
+        request.assert_not_called()
+        row['condition_status'] = 'review'
+        part = dict(type='output_text', text='No sample key.')
+        request.return_value = dict(status='completed', output=[
+            dict(type='web_search_call', status='completed'), dict(type='message', content=[part])])
+        with self.assertRaisesRegex(LLMClassificationError, 'citations'):
+            model.investigate_hold('GSE1', row)
+        part['annotations'] = [dict(type='url_citation', url='https://www.ncbi.nlm.nih.gov/geo/')]
+        self.assertIn('https://www.ncbi.nlm.nih.gov/geo/', model.investigate_hold('GSE1', row))
+        body = request.call_args.args[0]
+        self.assertEqual(body['max_tool_calls'], 2)
+        self.assertNotIn('private_data', body['input'])
+        self.assertEqual(row['condition_status'], 'review')
+
+    def test_shared_protocol_is_labeled_as_text_not_universal_exposure(self):
+        for sample in self.samples:
+            sample['treatment_protocol'] = 'Cells received drug.'
+        def inspect(body):
+            methods = json.loads(body['input'])['treatment_protocols'][0][1]
+            self.assertIn('shared methods text', methods)
+            self.assertIn('Cells received drug.', methods)
+            self.assertNotIn('all GSMs', methods)
+            raise LLMClassificationError('Inspected')
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=inspect)
+            with self.assertRaisesRegex(LLMClassificationError, 'Inspected'):
+                model.classify_study({'gse':'GSE1', 'sample_count':4}, self.samples)
+
+    def test_missing_specimen_member_evidence_has_a_scoped_repair(self):
+        study = {'gse':'GSE1','sample_count':4,'title':'Tissue and organoids'}
+        result = self.review_result()
+        result['specimen_groups'][0]['evidence'] = [dict(gsm='',field='title',quote=study['title'])]
+        answer = self.indexed_answer(result, study)
+        patch = {'citation_0': self.passage(study, self.title_evidence(0))}
+        transport = Mock(side_effect=[self.response(answer), self.response(patch)])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row = model.classify_study(study, self.samples)
+            self.assertEqual(len(row['specimens_by_gsm']), 4)
+            context = json.loads(transport.call_args.args[0]['input'])
+            self.assertEqual({p[1] for p in context['passages']}, {'GSM1','GSM2'})
+            # A study citation alone cannot support specimen membership. The repair
+            # must supply a valid sample citation or leave the assignment unresolved.
+            schema = transport.call_args.args[0]['text']['format']['schema']
+            self.assertNotIn('withdraw', json.dumps(schema['properties']['citation_0']))
+
+    def test_repair_can_revise_only_the_failed_claim_with_member_evidence(self):
+        result = self.review_result()
+        result['specimen_groups'][0]['evidence'] = [self.title_evidence(2)]
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        for source in [0, 3]:
+            patch = {'citation_0': {'evidence': [self.passage(study, self.title_evidence(source))],
+                     'experimental_model': 'Direct specimen', 'specimen_type': 'Tissue',
+                     'anatomical_site': 'Colon'}}
+            transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)), self.response(patch)])
+            with TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                if source == 0:
+                    row, labels = model.classify_with_samples(study, self.samples)
+                    self.assertEqual(row['specimens_by_gsm']['GSM1']['anatomical_site'], 'Colon')
+                    self.assertEqual(row['specimens_by_gsm']['GSM3']['experimental_model'], 'Organoid')
+                    self.assertEqual(labels['GSM4'], 'Organoids')
+                else:
+                    with self.assertRaises(LLMClassificationError):
+                        model.classify_with_samples(study, self.samples)
+                    kept = model.partial_annotations['GSE1']
+                    self.assertNotIn('specimen_groups', kept)
+                    self.assertIn('axes', kept)
+                    self.assertIn('intervention_groups', kept)
+                    self.assertFalse(list(Path(cache).iterdir()))
+                context = json.loads(transport.call_args.args[0]['input'])
+                self.assertEqual({r[1] for r in context['passages']}, {'GSM1', 'GSM2'})
+                self.assertNotIn('samples', context)
+
+    def test_mixed_assay_review_requires_separate_support_for_other(self):
+        result = self.review_result()
+        result['seq_type'].append({'label': 'RNA-Seq', 'evidence': [self.title_evidence(0)]})
+        with self.assertRaises(LLMClassificationError):
+            validate_result(result, self.payload, fields='review')
+        result['seq_type'][0]['evidence'] = [dict(gsm='', field='library_profiles', quote='OTHER')]
+        payload = dict(self.payload, library_profiles='RNA-Seq and OTHER')
+        checked = validate_result(result, payload, fields='review')
+        row, _ = format_study_and_samples(checked, payload)
+        self.assertEqual(set(row['seq_type'].split('; ')), {'RNA-Seq', 'OTHER'})
+
+    def test_model_can_withdraw_redundant_citation_but_never_required_evidence(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        for keep in (True, False):
+            result = self.review_result()
+            result['study_category'][0]['evidence'] = ([self.title_evidence(0)] if keep else []) + [
+                dict(gsm='', field='title', quote='not supplied')]
+            transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
+                                          self.response({'citation_0': 'withdraw'})])
+            with TemporaryDirectory() as cache:
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                if keep:
+                    self.assertTrue(model.classify_study(study, self.samples)['study_category'])
+                else:
+                    with self.assertRaises(LLMClassificationError):
+                        model.classify_study(study, self.samples)
+
+    def test_small_rosters_only_offer_a_whole_roster_shortcut(self):
+        from siftgeo import review_repair
+        samples = [dict(gsm=f'GSM{i}', title=str(i), source_name='Culture',
+                        characteristics='Arm: A' if i%2 else 'Arm: B') for i in range(14)]
+        payload = prepare_payload({'gse':'GSE1','sample_count':14}, samples)
+        _, refs = indexed_review_input(payload)
+        index, sets = review_repair.roster_sets(payload['samples'], refs)
+        self.assertEqual(list(index), ['@0'])
+        self.assertEqual(sets, {'@0': [s['gsm'] for s in payload['samples']]})
+
+    def test_partition_hints_cover_every_gsm_once_and_remain_optional(self):
+        from siftgeo import review_repair
+        samples = [
+            dict(gsm=f'GSM{i}', title=str(i), source_name='A' if i < 10 else 'B',
+                 characteristics=f'Tissue: {i%2}\nPatient: {i//2}\nBatch: {i//8}')
+            for i in range(20)
+        ]
+        payload = prepare_payload({'gse':'GSE1','sample_count':20}, samples)
+        _, refs = indexed_review_input(payload)
+        index, sets = review_repair.roster_sets(payload['samples'], refs)
+        self.assertFalse(any('Patient:' in row[1] for row in index.values()))
+        partitions = review_repair.complete_partitions(index, sets)
+        self.assertEqual(len(partitions), 3)
+        for keys in partitions:
+            self.assertCountEqual([gsm for key in keys for gsm in sets[key]], sets['@0'])
+        first, second = partitions[0]
+        sets[first][0] = sets[second][0]
+        sets[partitions[1][0]].pop()
+        self.assertEqual(review_repair.complete_partitions(index, sets), [partitions[2]])
+
+    def test_exact_sample_sets_are_optional_and_never_override_membership_checks(self):
+        from siftgeo import review_repair
+        samples = [dict(gsm=f'GSM{i}', title=str(i), source_name='Tissue',
+                        characteristics='Arm: A' if i%2 else 'Arm: B') for i in range(1, 21)]
+        payload = prepare_payload({'gse':'GSE1','sample_count':20}, samples)
+        _, refs = indexed_review_input(payload)
+        index, sets = review_repair.roster_sets(payload['samples'], refs)
+        self.assertEqual(sets['@0'], [s['gsm'] for s in samples])
+        key = next(k for k, record in index.items() if record[1]=='Arm: A')
+        self.assertEqual(sets[key], [s['gsm'] for s in samples[::2]])
+        raw = self.review_result()
+        raw['specimen_groups'][0]['gsms'] = [key, 'GSM1']
+        review_repair.expand_sets(raw, sets)
+        with self.assertRaisesRegex(LLMClassificationError, 'repeated GSM'):
+            validate_result(raw, payload, fields='review')
 
     def test_review_counts_defining_factors_not_arms_or_secondary_comparisons(self):
         study = {'gse': 'GSE1', 'sample_count': 4}
@@ -282,7 +703,7 @@ class ConditionCountTests(unittest.TestCase):
         result['study_category'][0]['evidence'] = []
         for answer in (0, None, 2, False, '1'):
             with self.subTest(answer=answer), TemporaryDirectory() as cache:
-                patch = {'assignment_0': answer, 'citation_0': self.title_evidence(0)}
+                patch = {'assignment_0': answer, 'citation_0': self.passage(study, self.title_evidence(0))}
                 transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
                                               self.response(patch)])
                 model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
@@ -302,7 +723,8 @@ class ConditionCountTests(unittest.TestCase):
         result['study_category'][0]['evidence'] = []
         study = {'gse': 'GSE1', 'sample_count': 4}
         transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
-                                      self.response({'citation_0': self.title_evidence(0), 'citation_1': self.title_evidence(0)})])
+                                      self.response({k: self.passage(study, self.title_evidence(0))
+                                                     for k in ('citation_0', 'citation_1')})])
         with TemporaryDirectory() as cache:
             model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
             row, labels = model.classify_with_samples(study, self.samples)
@@ -325,7 +747,7 @@ class ConditionCountTests(unittest.TestCase):
                                           dict(gsm='', field='series_summary', quote=study['geo_summary'])])
         citation = dict(gsm='', field='overall_design', quote=study['geo_overall_design'])
         transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
-                                      self.response({'citation_0': citation})])
+                                      self.response({'citation_0': self.passage(study, citation)})])
         with TemporaryDirectory() as cache:
             model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
             row, labels = model.classify_with_samples(study, self.samples)
@@ -398,6 +820,30 @@ class ConditionCountTests(unittest.TestCase):
             self.assertTrue(mapping['GSM4'].startswith('Experiment 2'))
             self.assertTrue(mapping['GSM4'].endswith(arm))
 
+    def test_repeated_specimen_codes_with_disputed_meaning_keep_a_single_reported_factor(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        for sample, code, tissue in zip(self.samples, ['1_X','1_Y','2_X','2_Y'],
+                                        ['Normal','Tumor','Tumor','Tumor']):
+            sample.update(title=f'{tissue} {code}', description=code,
+                          supplementary_filenames=[code + '.txt.gz'])
+        result = self.review_result()
+        name = 'Specimen code'
+        result.update(axes=[self.axis(name, {'X': [0,2], 'Y': [1,3]})], condition_axes=[name],
+                      factor_plan=[self.factor(name, 'tissue'),
+                                   self.factor('Patient', 'donor', 'blocking', [self.title_evidence(0)])])
+        wire = self.indexed_answer(result, study)
+        note = 'X has conflicting tissue labels in GSM1 and GSM3.'
+        wire['factor_plan'][0].update(assessment='reported_only', reason=note)
+        wire['same_condition'] = {'limited_reason': note}
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache,
+                                           transport=self.approved_review(wire))
+            row, mapping = model.classify_with_samples(study, self.samples)
+        self.assertEqual(row['n_of_factors'], 1)
+        self.assertEqual(row['n_of_conditions'], 2)
+        self.assertIn(note, row['condition_limitation'])
+        self.assertEqual(mapping, {'GSM1':'X', 'GSM2':'Y', 'GSM3':'X', 'GSM4':'Y'})
+
     def test_tissue_codes_stay_literal_until_the_model_reports_conflict(self):
         result = self.review_result()
         result['axes'] = [self.axis('Material', {'AA': [0,1], 'BB': [2,3]})]
@@ -424,6 +870,45 @@ class ConditionCountTests(unittest.TestCase):
         self.assertEqual(len(labels), 4)
         self.payload['samples'][0]['characteristics'] += '\nmaterial: Organoids'
         self.assertEqual(format_study_and_samples(result, self.payload)[1], labels)
+
+    def test_request_schema_limits_assessments_by_factor_role(self):
+        from jsonschema import Draft202012Validator
+        from llm_condition_classifier import scoped_review_schema
+        _, passages = indexed_review_input(self.payload)
+        schema = scoped_review_schema(passages)['properties']['factor_plan']['items']
+        validate = Draft202012Validator(schema).is_valid
+        for role, kind in [('primary', 'treatment'), ('secondary', 'dose'),
+                           ('technical', 'assay'), ('blocking', 'donor')]:
+            for assessment in ('mapped', 'reported_only', 'missing', 'conflict', 'context'):
+                with self.subTest(role=role, assessment=assessment):
+                    factor = dict(self.factor('Example', kind, role), assessment=assessment)
+                    self.assertEqual(validate(factor), (role == 'primary') == (assessment != 'context'))
+                    if role != 'primary':
+                        self.assertFalse(validate(dict(factor, experiment='Unrelated experiment')))
+
+    def test_full_review_distinguishes_two_crossed_factors_from_four_alternative_arms(self):
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        for expected, names, levels in (
+            (2, ['A', 'B'], [{'Absent': [0,2], 'Present': [1,3]},
+                             {'Absent': [0,1], 'Present': [2,3]}]),
+            (1, ['Treatment'], [{'Vehicle': [0], 'A': [1], 'B': [2], 'C': [3]}]),
+        ):
+            with self.subTest(expected=expected), TemporaryDirectory() as cache:
+                titles = ['Vehicle', 'A', 'B', 'A+B' if expected == 2 else 'C']
+                for sample, title in zip(self.samples, titles):
+                    sample['title'] = title
+                result = self.review_result()
+                result.update(axes=[self.axis(name, groups) for name, groups in zip(names, levels)],
+                              condition_axes=names, factor_plan=[self.factor(n, 'treatment') for n in names])
+                wire = self.indexed_answer(result, study)
+                transport = Mock(return_value=self.response(wire))
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                row, mapping = model.classify_with_samples(study, self.samples)
+                self.assertEqual(row['n_of_factors'], expected)
+                self.assertEqual(row['n_of_conditions'], 4)
+                self.assertEqual(mapping['GSM4'], 'A: Present + B: Present' if expected == 2 else 'C')
+                self.assertEqual(set(mapping), {'GSM1', 'GSM2', 'GSM3', 'GSM4'})
+                self.assertNotIn('tools', transport.call_args.args[0])
 
     def test_factor_roles_use_only_primary_axes_in_the_wire_response(self):
         for role, kind in [('secondary', 'cell_line'), ('secondary', 'reagent'), ('blocking', 'donor'),
@@ -622,7 +1107,8 @@ class ConditionCountTests(unittest.TestCase):
             return {'status': 'completed', 'output': [{'type': 'message', 'content': [
                 {'type': 'output_text', 'text': json.dumps(data)}]}]}
         indexed = self.indexed_answer(result, {'gse': 'GSE1', 'sample_count': 4})
-        transport = Mock(side_effect=[response(indexed), response({'citation_0': self.title_evidence(2)})])
+        patch = {'citation_0': self.passage({'gse': 'GSE1', 'sample_count': 4}, self.title_evidence(2))}
+        transport = Mock(side_effect=[response(indexed), response(patch)])
         with TemporaryDirectory() as cache:
             model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
             annotation, _ = model.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
@@ -810,7 +1296,8 @@ class ConditionCountTests(unittest.TestCase):
                 def response(data):
                     return {'status': 'completed', 'output': [{'type': 'message', 'content': [
                         {'type': 'output_text', 'text': json.dumps(data)}]}]}
-                transport = Mock(side_effect=[response(wire), response({'citation_0': self.title_evidence(0)})])
+                patch = {'citation_0': self.passage(study, self.title_evidence(0))}
+                transport = Mock(side_effect=[response(wire), response(patch)])
                 model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
                 _, labels = model.classify_with_samples(study, self.samples)
                 self.assertEqual(labels['GSM1'], 'Biopsies')
@@ -946,10 +1433,8 @@ class ConditionCountTests(unittest.TestCase):
         note = 'Signs distinguish arms but the agent key is missing.'
         wire['same_condition'] = {'limited_reason': note}
         wire['axes'][0]['groups'][0]['interpretation'] = {'unclear_reason': 'Code has no expansion.'}
-        response = {'status': 'completed', 'output': [{'type': 'message', 'content': [
-            {'type': 'output_text', 'text': json.dumps(wire)}]}]}
         with TemporaryDirectory() as cache:
-            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=Mock(return_value=response))
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=self.approved_review(wire))
             row, mapping = model.classify_with_samples(study, self.samples)
         self.assertEqual(row['condition_status'], 'resolved')
         self.assertEqual(set(mapping.values()), {'Neg', 'Pos'})
@@ -980,7 +1465,7 @@ class ConditionCountTests(unittest.TestCase):
         result = self.review_result()
         result['study_category'][0]['evidence'].append(dict(gsm='', field='title', quote=''))
         transport = Mock(side_effect=[self.response(self.indexed_answer(result, study)),
-                                      self.response({'citation_0': self.title_evidence(1)})])
+                                      self.response({'citation_0': self.passage(study, self.title_evidence(1))})])
         with TemporaryDirectory() as cache:
             model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
             model.classify_with_samples(study, self.samples)
@@ -1212,6 +1697,59 @@ class ConditionCountTests(unittest.TestCase):
              'reason': 'Sample outside the assigned group'}])
         self.assertNotIn('private detail', json.dumps(details))
         self.assertNotIn('GSM3', json.dumps(details))
+
+    def test_initial_token_limit_restarts_once_then_repairs_and_reviews_in_order(self):
+        from siftgeo import review_timing
+        study = {'gse': 'GSE1', 'sample_count': 4}
+        wire = self.indexed_answer(self.review_result(), study)
+        wire['factor_dispute'] = 'assignment_conflict'
+        wire['intervention_groups'][0]['evidence'] = [3]
+        cutoff = {**self.response({}), 'status': 'incomplete',
+                  'incomplete_details': {'reason': 'max_output_tokens'}}
+        verdict = dict(verdict={'decision': 'approve'}, reason='Member labels agree.', evidence=[1])
+        transport = Mock(side_effect=[cutoff, self.response(wire), self.response({'citation_0': 1}),
+                                      self.response(verdict)])
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, labels = model.classify_with_samples(study, self.samples)
+            self.assertEqual((row['condition_status'], len(labels)), ('resolved', 4))
+            self.assertEqual([e['attempt'] for e in model.provenance], [1,2,3,4])
+            first, retry, repair, assessment = [call.args[0] for call in transport.call_args_list]
+            self.assertEqual((first['max_output_tokens'], retry['max_output_tokens']), (8192, 16000))
+            self.assertEqual(first['input'], retry['input'])
+            self.assertEqual(first['text'], retry['text'])
+            self.assertNotEqual(first['instructions'], retry['instructions'])
+            for body in (first, retry):
+                self.assertEqual(body['reasoning'], {'effort': 'low'})
+                self.assertNotIn('tools', body)
+            for body in (repair, assessment):
+                self.assertNotIn('reasoning', body)
+            details = review_timing.study_times(['GSE1'], model.provenance, {}, {})
+            stats = review_timing.summary({'studies': details}, ['GSE1'], {}, 'test', 'Complete')
+            self.assertEqual((stats['calls'], stats['output_limit_retries'], stats['repairs']), (4,1,1))
+            self.assertEqual(model.classify_with_samples(study, self.samples), (row, labels))
+            self.assertTrue(model.provenance[-1]['record']['output_limit_retry'])
+            self.assertEqual(transport.call_count, 4)
+
+    def test_token_limit_retry_is_bounded_and_never_caches_incomplete_annotations(self):
+        cutoff = {'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'}}
+        for name, response, count in (
+            ('gpt-6-luna', cutoff, 2),
+            ('other', cutoff, 1),
+            ('gpt-6-luna', {'status': 'incomplete'}, 1),
+            ('gpt-6-luna', {'status': 'incomplete', 'incomplete_details': {'reason': 'content_filter'}}, 1),
+        ):
+            with self.subTest(model=name, response=response), TemporaryDirectory() as cache:
+                transport = Mock(return_value=response)
+                model = OpenAIReviewClassifier('test', model=name, cache_dir=cache, transport=transport,
+                                               max_output_tokens=4096)
+                with self.assertRaises(LLMClassificationError):
+                    model.classify_with_samples({'gse': 'GSE1', 'sample_count': 4}, self.samples)
+                self.assertEqual(transport.call_count, count)
+                self.assertTrue(all(c.args[0]['max_output_tokens'] == 4096 for c in transport.call_args_list))
+                if name == 'other':
+                    self.assertNotIn('reasoning', transport.call_args.args[0])
+                self.assertFalse(list(Path(cache).iterdir()))
 
     def test_no_correction_for_transport_failure_refusal_or_incomplete_output(self):
         refusal = {'type': 'message', 'content': [{'type': 'refusal'}]}

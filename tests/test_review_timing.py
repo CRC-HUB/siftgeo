@@ -93,6 +93,24 @@ def test_unavailable_timing_log_does_not_interrupt_review(tmp_path, monkeypatch)
     assert item["log_unavailable"] and item["status"] == "Complete"
 
 
+def test_factor_assessment_is_billable_but_is_not_a_citation_repair():
+    calls = [
+        {"gse": "GSE1"},
+        {"gse": "GSE1", "factor_review": {"decision": "approve", "seconds": 1, "reason": "Private"}},
+    ]
+    details = review_timing.study_times(["GSE1"], calls, {}, {})
+    attempt = review_timing.summary({"studies": details}, ["GSE1"], {}, "test", "Complete")
+    assert (attempt["calls"], attempt["repairs"]) == (2, 0)
+    assert attempt["factor_reviews"] == [{"gse": "GSE1", "decision": "approve", "seconds": 1}]
+
+
+def test_output_limit_retry_is_separate_from_repairs():
+    calls = [{"gse": "GSE1"}, {"gse": "GSE1", "output_limit_retry": True}]
+    details = review_timing.study_times(["GSE1"], calls, {}, {})
+    result = review_timing.summary({"studies": details}, ["GSE1"], {}, "test", "Complete")
+    assert (result["calls"], result["output_limit_retries"], result["repairs"]) == (2, 1, 0)
+
+
 def test_interleaved_corrections_and_cache_hits_stay_with_their_studies():
     repair = {
         "outcome": "Corrected",

@@ -30,7 +30,7 @@ from siftgeo.clients import AtlasRepository, OpenAIClient  # noqa: E402
 from siftgeo.execution import session_storage  # noqa: E402
 from siftgeo.cache import CacheRepository, COUNT_CACHE_MAX_AGE  # noqa: E402, F401
 from siftgeo.policy import library_match  # noqa: E402
-from . import landing, how_it_works, jobs, review  # noqa: E402
+from . import landing, jobs, review  # noqa: E402
 from .search_progress import SearchProgress  # noqa: E402
 from .screening_results import (  # noqa: E402
     SELECTION_NAME, filter_outcome, outcome_chart, selected_outcome,
@@ -213,6 +213,7 @@ def render_discovery_results(result):
 
 
 def clear_relevance_state():
+    st.session_state.pop("condition_research", None)
     for key in (RELEVANCE_RESULT_KEY, RELEVANCE_LIMIT_KEY, CHECK_COUNTS_KEY, AUTO_REVIEW_KEY, OTHER_SCREEN_KEY):
         st.session_state.pop(key, None)
 
@@ -480,7 +481,9 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             st.button(label, key="check_crc_relevance", type="primary", disabled=not pending,
                       icon=":material/fact_check:", on_click=start_screen_timer, args=(pending,),
                       help="A proposed CRC exclusion gets a second assessment. Invalid evidence can trigger "
-                           "one correction per study. Both can incur additional OpenAI charges.")
+                           "one correction per study. Disputed factors can trigger one additional Luna review "
+                           "during annotation. Luna can retry once if the annotation reaches its output limit. "
+                           "Each extra request is billable.")
             if rows:
                 st.page_link(results_page(), label="View results", icon=":material/arrow_forward:")
 
@@ -722,6 +725,24 @@ def render_condition_review(preview, retained):
         st.link_button('View study in GEO', f'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={gse}')
         decisions = dict(preview['condition_decisions'])
         previous = decisions.get(gse, {})
+        unresolved = gse in preview['unresolved']
+        annotation = preview['annotations'][gse]
+        research_key = (gse, preview['fingerprints'][gse], annotation.get('condition_review_reason'))
+        if st.button("Look for published evidence", key=f"research_condition_{gse}", disabled=not unresolved,
+                     help="Optional paid OpenAI request with up to two web searches. Sends the GEO "
+                          "accession and review reason. No change to sample assignments.") and unresolved:
+            try:
+                with st.spinner("Checking published evidence…"):
+                    note = geo.make_condition_classifier('review').investigate_hold(gse, annotation)
+                st.session_state["condition_research"] = (research_key, note)
+            except (OSError, ValueError) as exc:
+                st.session_state.pop("condition_research", None)
+                st.error(str(exc))
+        research = st.session_state.get("condition_research")
+        with st.container():
+            if unresolved and research and research[0] == research_key:
+                st.caption("Web findings for manual review. Verify citations before applying a clarification.")
+                st.text(research[1])
         if st.toggle('Clarify sample conditions', key=f'clarify_conditions_{gse}'):
             records = retained[gse]['records']
             rows = [{'GSM': gsm, 'Sample title': geo.field_values(record, geo.EXPORT_FIELDS['title']),
@@ -854,14 +875,23 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                 st.info("This draft has no replicate assessments. Preparing the tables again adds them "
                         "and may incur model charges.")
             elif preview.get("grouping_version") != factors.VERSION:
-                st.info("This draft predates factor roles. Preparing it again may incur model charges.")
+                st.info("This draft uses earlier grouping rules. Preparing it again may incur model charges.")
             if history and history[-1]["status"] in ("Failed", "Cancelled"):
                 st.warning("The latest preparation did not finish. These tables are from the previous draft.")
             if errors := preview.get('annotation_errors'):
-                updates.warning("Some annotations failed. Open Review tables to retry them.")
+                updates.warning(f"Some annotations failed ({len(errors)}). Open Review tables to inspect or retry them.")
                 st.dataframe([{"GEO accession": gse, "Annotation error": reason} for gse, reason in errors.items()],
                              hide_index=True, width="stretch")
+                if partial := preview.get("partial_annotations"):
+                    with st.expander("Validated fields from incomplete annotations"):
+                        st.caption("Read-only. These studies stay out of the draft until the full annotation passes.")
+                        selected = st.selectbox("Incomplete study", list(partial), key="partial_review_study")
+                        st.json(partial[selected], expanded=False)
             if notes := preview.get("interpretation_notes"):
+                provisional = [g for g, note in notes.items() if note.startswith("Provisional (")]
+                if provisional:
+                    st.warning("Provisional conditions need confirmation for " + ", ".join(provisional)
+                               + ". See the evidence below before using these groups.")
                 with st.expander("Reported condition labels and interpretation"):
                     for accession, note in notes.items():
                         st.caption(f"{accession} · {note}")
@@ -869,7 +899,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
             if preview['unresolved']:
                 count = len(preview['unresolved'])
                 label = "study was" if count == 1 else "studies were"
-                condition_notice.warning(f"{count:,} {label} held for review. GEO did not establish conditions for all samples.")
+                condition_notice.warning(f"{count:,} {label} held for review. Confirm conditions for all samples before including these studies.")
             if preview['condition_reviews']:
                 render_condition_review(preview, state['metadata'])
             if not preview['studies']:
@@ -980,7 +1010,14 @@ def render():
     st.html(APP_ROOT / "app.css")
 
     search_page = st.Page(render_workspace, title="Search", default=True)
-    guide_page = st.Page(lambda: how_it_works.render(search_page), title="How it works", url_path="how-it-works")
+
+    def render_guide():
+        # Search and results can run without loading the walkthrough.
+        from .how_it_works import render as show_guide
+
+        show_guide(search_page)
+
+    guide_page = st.Page(render_guide, title="How it works", url_path="how-it-works")
     results = results_page()
     page = st.navigation([search_page, results, guide_page], position="hidden")
     with st.container(key="sift_discovery"):

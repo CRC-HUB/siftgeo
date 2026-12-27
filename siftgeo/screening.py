@@ -9,6 +9,7 @@ from threading import Event
 from time import perf_counter
 
 from .catalog import SCHEMA_VERSION
+from .evidence import sample_filenames
 from . import conditions, factors, interventions, replicates, review_timing, runs, specimens, workflow
 from .progress import Journal
 from .execution import MODEL_LIMIT, check_cancelled, process_study, track_model_calls
@@ -356,6 +357,7 @@ def _annotate(gse, retained, classifier, geo, catalog):
             "gsm": gsm,
             **{field: geo.field_values(record, keys) for field, keys in geo.EXPORT_FIELDS.items()},
             **{field: geo.field_values(record, keys) for field, keys in replicates.PROTOCOLS.items()},
+            "supplementary_filenames": sample_filenames(record),
         }
         for gsm, record in records.items()
     ]
@@ -621,6 +623,12 @@ def _build_catalog_preview(
         "existing_samples": existing_samples,
         "timings": timings,
     }
+    # Inspectable only. Incomplete studies must never enter draft exports or the validated cache.
+    partial = getattr(classifier, "partial_annotations", {})
+    if errors and isinstance(partial, dict):
+        kept = {g: partial[g] for g in errors if partial.get(g)}
+        if kept:
+            preview["partial_annotations"] = kept
     decisions = {}
     for gse, saved_review in archive.items():
         if (

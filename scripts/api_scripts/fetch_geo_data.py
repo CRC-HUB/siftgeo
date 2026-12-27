@@ -2617,7 +2617,9 @@ def retrieve_studies(accessions, excluded, limit, *, config=None, accepted_sampl
                 print(f'{accession}: complete GSM metadata is required before saving the study.',
                       file=sys.stderr, flush=True)
                 return None
-        condition_rows = [{'gsm': gsm, **{field: field_values(record, keys) for field, keys in EXPORT_FIELDS.items()}}
+        from siftgeo.evidence import sample_filenames
+        condition_rows = [{'gsm': gsm, 'supplementary_filenames': sample_filenames(record),
+                           **{field: field_values(record, keys) for field, keys in EXPORT_FIELDS.items()}}
                           for gsm, record in (samples or {}).items()]
         row['contain_cell_lines'] = (row['contain_cell_lines'] or study_has_cell_lines(row, summary=summary)
                                      or any(sample_has_cell_line(sample) for sample in condition_rows))

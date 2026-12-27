@@ -1,6 +1,32 @@
 """Recover contiguous GEO excerpts for the screening and annotation validators."""
 
 import re
+from urllib.parse import unquote, urlsplit
+
+
+def sample_filenames(record):
+    """Return only public per-GSM basenames. Never fetch the files or forward URLs."""
+    names = {}
+    for field, values in record.items():
+        if not re.fullmatch(r"supplementary_file(?:_\d+)?", field):
+            continue
+        for value in values if isinstance(values, list) else [values]:
+            if not isinstance(value, str):
+                continue
+            try:
+                url = urlsplit(value.strip())
+            except ValueError:
+                continue
+            if url.scheme:
+                if url.scheme not in {"ftp", "http", "https"} or url.hostname != "ftp.ncbi.nlm.nih.gov":
+                    continue
+            elif url.netloc or "/" in url.path:
+                continue
+            name = unquote(url.path.rsplit("/", 1)[-1])
+            if name.casefold() in {"", "none", ".", ".."} or re.search(r"[/\\?#\x00-\x1f]", name):
+                continue
+            names[name] = None
+    return list(names)
 
 
 def normalize_quote(text):

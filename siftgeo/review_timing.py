@@ -17,20 +17,28 @@ def study_times(included, calls, elapsed, errors, decisions=None):
     cached = set()
     requests = Counter()
     corrections = defaultdict(list)
+    assessments = {}
+    retries = Counter()
     for call in calls:
         if call.get("cache"):
             cached.add(call.get("input", {}).get("gse"))
         elif call.get("gse"):
             requests[call["gse"]] += 1
+            if call.get("output_limit_retry"):
+                retries[call["gse"]] += 1
             if repair := call.get("citation_repair"):
                 corrections[call["gse"]].append(repair)
+            if review := call.get("factor_review"):
+                assessments[call["gse"]] = {k: review.get(k) for k in ("decision", "seconds")}
     return [
         dict(
             gse=g,
             elapsed=elapsed.get(g),
             cached=g in cached,
             requests=requests[g],
+            **({"output_limit_retries": retries[g]} if g in retries else {}),
             **({"citation_repairs": corrections[g]} if g in corrections else {}),
+            **({"factor_review": assessments[g]} if g in assessments else {}),
             failed=g in errors,
             local=(decisions or {}).get(g, {}).get("source") == "samples"
             and not (decisions or {}).get(g, {}).get("model_fields"),
@@ -53,7 +61,9 @@ def summary(timing, included, metadata, model, status):
         calls = sum(d["requests"] for d in details)
         # Count requests, even when one fixes several citations. Older timings have only totals.
         repairs = sum(
-            len(d["citation_repairs"]) if "citation_repairs" in d else max(0, d["requests"] - 1)
+            len(d["citation_repairs"])
+            if "citation_repairs" in d
+            else max(0, d["requests"] - 1 - int("factor_review" in d) - d.get("output_limit_retries", 0))
             for d in details
         )
         corrections = [
@@ -83,7 +93,11 @@ def summary(timing, included, metadata, model, status):
         "fresh": fresh,
         "calls": calls,
         "repairs": repairs,
+        "output_limit_retries": sum(d.get("output_limit_retries", 0) for d in details or []),
         "citation_repairs": corrections,
+        "factor_reviews": [
+            {"gse": d["gse"], **d["factor_review"]} for d in details or [] if "factor_review" in d
+        ],
         **{key: timing.get(key) for key in ("elapsed", "catalog", "annotation", "tables")},
     }
 

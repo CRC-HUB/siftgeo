@@ -7,6 +7,8 @@ from pathlib import Path
 import json
 import os
 import re
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -23,6 +25,30 @@ import llm_crc_relevance as relevance
 
 
 APP = Path(__file__).resolve().parents[1] / "app.py"
+
+
+def test_results_reruns_do_not_load_the_guide_or_watch_source_files():
+    # Use a fresh interpreter so cached imports or a prior AppTest cannot hide a startup failure.
+    probe = """
+import sys
+from unittest.mock import patch
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+assert st.get_option("server.fileWatcherType") == "none"
+assert st.get_option("server.runOnSave") is False
+sys.modules["app.how_it_works"] = None
+from app import main
+with patch.object(main.landing, "hosted_counts", return_value={"studies": 0, "samples": 0}):
+    test = AppTest.from_file("app.py", default_timeout=25).run()
+    assert not test.exception, test.exception
+    test.switch_page("app/screening_results.py")
+    for _ in range(3):
+        test.run()
+        assert not test.exception, test.exception
+        assert any("No screening results yet" in message.value for message in test.info)
+"""
+    subprocess.run([sys.executable, "-B", "-c", probe], cwd=APP.parent, check=True, timeout=90)
 
 
 class SearchBuilderTests(unittest.TestCase):
@@ -1595,6 +1621,7 @@ class SearchBuilderTests(unittest.TestCase):
         screen.classify_relevance.return_value = {'decision': 'include', 'reason': 'Eligible'}
         classifier = Mock()
         classifier.classify_with_samples.side_effect = annotate
+        classifier.partial_annotations = {'GSE12': {'seq_type': [{'label': 'RNA-Seq'}]}}
         with (
             patch.object(app.supabase_catalog, 'preview_inputs', return_value=(set(), {})),
             patch.object(geo, 'search_accessions', side_effect=lambda query: iter(['GSE11', 'GSE12'])),
@@ -1608,6 +1635,7 @@ class SearchBuilderTests(unittest.TestCase):
             test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception or test.error)
             self.assertTrue(any('Some annotations failed' in w.value for w in test.warning))
+            self.assertEqual(test.selectbox(key='partial_review_study').value, 'GSE12')
             errors = next(frame.value for frame in test.dataframe if 'Annotation error' in frame.value.columns)
             self.assertEqual(errors.to_dict('records'), [{'GEO accession': 'GSE12', 'Annotation error': 'Invalid citation'}])
             self.assertEqual(test.dataframe[-2].value['gse'].tolist(), ['GSE11'])
@@ -1829,7 +1857,14 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(sample_rows.loc['GSM20', 'title'], 'Curated title')
             self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
             self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
+            annotation.investigate_hold.assert_not_called()
+            annotation.investigate_hold.return_value = 'Published source for manual checking'
+            test.button(key='research_condition_GSE13').click().run()
+            annotation.investigate_hold.assert_called_once()
+            self.assertTrue(any('Published source' in item.value for item in test.text))
+            self.assertEqual(draft['unresolved'], ['GSE13'])
             test.button(key='exclude_condition_GSE13').click().run()
+            self.assertTrue(test.button(key='research_condition_GSE13').disabled)
             draft = test.session_state[app.RELEVANCE_RESULT_KEY]['catalog_preview']
             self.assertEqual(draft['unresolved'], [])
             self.assertEqual(draft['condition_reviews'][0]['Status'], 'excluded')
