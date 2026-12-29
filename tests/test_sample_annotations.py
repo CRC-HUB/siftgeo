@@ -172,6 +172,14 @@ def test_legacy_flags_and_silent_metadata_never_imply_absence():
     assert replicates.display("", replicates.VERSION) == "Unknown"
     assert replicates.display("T", None) == "Yes"
     assert replicates.display("F", replicates.VERSION) == "No"
+    assert replicates.display("T", replicates.VERSION) == "Yes"
+    assert replicates.display("", replicates.VERSION, probable=True) == "Unknown"
+    assert replicates.display("T", 2) == "Confirmed"
+    assert replicates.display("", 2, probable=True) == "Probable"
+    assert replicates.catalog_flags({"biological_replicates": {"present": "absent", "evidence": []}}) == {
+        "technical_replicates": "",
+        "biological_replicates": "",
+    }
 
 
 def test_ambiguous_assay_and_treatment_request_only_unsettled_fields_once():

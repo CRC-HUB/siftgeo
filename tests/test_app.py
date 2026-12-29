@@ -1781,6 +1781,18 @@ class SearchBuilderTests(unittest.TestCase):
             'condition_status': 'resolved', 'condition_review_reason': '',
             'seq_type': 'Bulk RNA-seq', 'contain_treatment': False, 'treatment_type': 'not_reported',
             'technical_replicates': 'F', 'biological_replicates': 'T', 'study_category': 'Molecular Genetics; Treatments',
+            'replicate_details': {
+                'technical_replicates': {'present': 'absent', 'evidence': [
+                    {'gsm': '', 'field': 'overall_design', 'quote': 'No technical replicates.'}]},
+                'biological_replicates': {'present': 'confirmed', 'evidence': [
+                    {'gsm': '', 'field': 'overall_design', 'quote': 'Independent cultures.'}]},
+            },
+            'annotation_evidence': [
+                {'annotation': 'technical_replicates', 'value': {'present': 'absent'}, 'assigned_gsms': [],
+                 'citations': [{'source': 'GEO series', 'gsm': '', 'field': 'overall_design',
+                                'quote': 'No technical replicates.'}]},
+                {'annotation': 'biological_pooling', 'value': {}, 'assigned_gsms': [], 'citations': []},
+            ],
         }
         def annotate(study, samples):
             resolved = {**base, **mock_assignments(*(s['gsm'] for s in samples))}
@@ -1842,7 +1854,7 @@ class SearchBuilderTests(unittest.TestCase):
                                  'treatment_status', 'treatment_type'} <= set(frame.columns))
             self.assertNotIn('biological_condition', study_rows.columns)
             self.assertEqual(study_rows['technical_replicates'].tolist(), ['No', 'No'])
-            self.assertEqual(study_rows['biological_replicates'].tolist(), ['Confirmed', 'Confirmed'])
+            self.assertEqual(study_rows['biological_replicates'].tolist(), ['Yes', 'Yes'])
             self.assertEqual(study_rows['samples_per_group'].tolist(), ['1', '1, 1'])
             self.assertEqual(study_rows['study_category'].tolist(), ['Molecular Genetics; Treatments'] * 2)
             self.assertEqual(study_rows['count_evidence'].tolist(), ['NCBI', 'NCBI'])
@@ -1857,6 +1869,14 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(sample_rows.loc['GSM20', 'title'], 'Curated title')
             self.assertEqual(sample_rows.loc['GSM20', 'sample_class'], 'crc_tumor')
             self.assertEqual(sample_rows.loc['GSM21', 'cohort_group'], 'unresolved')
+            self.assertNotIn('annotation_evidence', study_rows.columns)
+            test.selectbox(key='annotation_evidence_gse').set_value('GSE13').run()
+            self.assertFalse(test.exception)
+            evidence = next(frame.value for frame in test.dataframe if 'Cited record' in frame.value.columns)
+            self.assertEqual(evidence['Cited record'].tolist(), ['GSE13', ''])
+            self.assertEqual(evidence['Source'].tolist(), ['GEO series', 'No citation'])
+            self.assertEqual(evidence['Quotation'].tolist(), ['No technical replicates.', ''])
+            self.assertEqual(annotation.classify_with_samples.call_count, 3)
             annotation.investigate_hold.assert_not_called()
             annotation.investigate_hold.return_value = 'Published source for manual checking'
             test.button(key='research_condition_GSE13').click().run()

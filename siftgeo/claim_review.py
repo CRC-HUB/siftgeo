@@ -8,6 +8,8 @@ group index in proposal. Read its original citations in geo and check against th
 other records for the assigned members. A real quote can still describe another
 method, sample, or experiment. Distinguish knockdown from knockout, primary culture
 from established lines and replicate numbering from documented replication.
+For either replicate type, absence requires an explicit GEO statement. Missing
+information alone does not support absence.
 Return one claim_checks entry per claim_id, with a brief reason and decisive passage
 IDs. For a group cite at least one of its own members, never a different group's
 sample. Use supported only if the citation and record substantiate the whole claim.

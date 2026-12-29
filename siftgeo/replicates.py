@@ -1,12 +1,11 @@
 """Study-level replication and RNA pooling."""
 
-import json
 from collections import defaultdict
-from pathlib import Path
 import re
 
-# Version 2 distinguishes confirmed, probable, absent and unknown replication.
-VERSION = 2
+# Version 3 uses GEO alone. Suggestive evidence remains in the assessment,
+# but the table only reports a definitive answer for documented presence or absence.
+VERSION = 3
 FIELDS = ("technical_replicates", "biological_replicates")
 FLAGS = {"confirmed": "T", "absent": "F", "probable": ""}
 _REPLICATION = re.compile(
@@ -42,11 +41,6 @@ _BOUNDARY = re.compile(
 _SEQUENCING_SUBJECT = re.compile(
     r"\b(?:libraries|reads|lanes|FASTQ files)\s+(?:from|for|of)\b[^;:.]{0,80}?\b(?:were|are|was|is)\s*$",
     re.I,
-)
-SOURCES = json.loads(
-    (Path(__file__).resolve().parents[1] / "knowledge_base" / "replicate_sources.json").read_text(
-        encoding="utf-8"
-    )
 )
 
 
@@ -103,13 +97,23 @@ def protocol_passages(samples):
     return {key: "\n".join(lines) for key, lines in passages.items()}
 
 
+def catalog_flags(details):
+    """Project checked assessments only. A missing citation cannot establish absence."""
+    return {
+        field: FLAGS[assessment["present"]]
+        if (assessment := details.get(field)) and assessment.get("evidence")
+        else ""
+        for field in FIELDS
+    }
+
+
 def display(value, version, *, probable=False):
     # In the legacy format F also covered missing evidence. Never reinterpret it as absence.
     if value == "T":
-        return "Confirmed" if version == VERSION else "Yes"
-    if value == "F" and version in (1, VERSION):
+        return "Confirmed" if version == 2 else "Yes"
+    if value == "F" and version in (1, 2, VERSION):
         return "No"
-    if probable and version == VERSION:
+    if probable and version == 2:
         return "Probable"
     return "Unknown"
 
@@ -129,7 +133,7 @@ def review_values(row, details, version):
         for field in FIELDS
         if field in row
     }
-    if version == VERSION or "biological_pooling" in details:
+    if version in (2, VERSION) or "biological_pooling" in details:
         values["biological_pooling"] = pooling_label(details.get("biological_pooling"))
     return values
 

@@ -10,6 +10,41 @@ import streamlit as st
 from siftgeo import catalog, conditions, replicates
 
 
+def render_annotation_evidence(preview):
+    """Inspect a single model assessment, including studies held for clarification."""
+    annotations = preview.get("annotations", {})
+    available = [gse for gse, row in annotations.items() if row.get("annotation_evidence")]
+    if not available:
+        return
+    with st.expander("GEO evidence for annotations"):
+        gse = st.selectbox("Study evidence", available, index=None, key="annotation_evidence_gse")
+        if not gse:
+            return
+        st.caption(
+            "Model assessment before manual edits. A cited sample may represent a whole group. "
+            "A sample summary combines fields from GEO sample records."
+        )
+        rows = []
+        for item in annotations[gse]["annotation_evidence"]:
+            value = " · ".join(
+                f"{key.replace('_', ' ')} = {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}"
+                for key, v in item["value"].items() if v is not None and v != ""
+            )
+            for citation in item["citations"] or [{}]:
+                rows.append(
+                    {
+                        "Annotation": item["annotation"].replace("_", " ").capitalize(),
+                        "Assessment": value or "No assessment",
+                        "Source": citation.get("source", "No citation"),
+                        "Cited record": citation.get("gsm") or (gse if citation.get("source") == "GEO series" else ""),
+                        "Field": citation.get("field", ""),
+                        "Quotation": citation.get("quote", ""),
+                        "Assigned samples": ", ".join(item["assigned_gsms"]),
+                    }
+                )
+        st.dataframe(rows, hide_index=True, width="stretch")
+
+
 def render_citation_repairs(history):
     """Show only actual review requests. A single request can address multiple citations."""
     rows = []
@@ -271,14 +306,14 @@ def render_tables(preview, hidden):
             "biological_replicates": st.column_config.TextColumn(
                 "Biological replicates",
                 help="Independent biological units measured separately within a condition. "
-                "Probable means the evidence is suggestive. No requires explicit absence. "
-                "Unknown means evidence is missing or conflicting.",
+                "Yes requires documented replication. No requires explicit absence. "
+                "Unknown means evidence is missing, incomplete or conflicting.",
             ),
             "technical_replicates": st.column_config.TextColumn(
                 "Technical replicates",
                 help="Repeated measurements of the same biological material under the same condition. "
-                "Probable means the evidence is suggestive. No requires explicit absence. "
-                "Unknown means evidence is missing or conflicting.",
+                "Yes requires documented replication. No requires explicit absence. "
+                "Unknown means evidence is missing, incomplete or conflicting.",
             ),
             "biological_pooling": st.column_config.TextColumn(
                 "RNA pooling",
@@ -314,6 +349,7 @@ def render_tables(preview, hidden):
         )
         for row in study_rows:
             gse = row["gse"]
+            # Historical checkpoints can contain publication context. Never fetch it.
             source = preview.get("replicate_sources", {}).get(gse)
             pairs = preview.get("possible_pairs", {}).get(gse)
             if pairs:
@@ -322,7 +358,7 @@ def render_tables(preview, hidden):
                     message += f" The publication reports {source['reported_pairs']} pairs."
                 st.warning(message + " Verify patient IDs before paired analysis.")
             if source:
-                st.caption(f"{gse} · [Study design evidence]({source['url']}) · {source['excerpt']}")
+                st.caption(f"{gse} · [Publication from earlier run]({source['url']}) · {source['excerpt']}")
             if pairs:
                 with st.expander(f"Check possible pairs for {gse}"):
                     st.caption(

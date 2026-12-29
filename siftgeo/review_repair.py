@@ -22,7 +22,8 @@ Final evidence rules for review
 - Cite treatment_protocols only for interventions with a member citation, or a secondary
   treatment, time or dose factor. Never for study_category or primary factors.
 - Use pooling_protocols only for biological_pooling. For replication use ordinary fields,
-  replication_protocols, replication_excerpt or assay_methods. Prefer overall_design.
+  replication_protocols or assay_methods. Prefer overall_design. Missing evidence is
+  unknown (null). Only explicit GEO evidence of absence supports absent.
 - Use library_profiles and experiment_type only for sequencing or technical assay factors.
   assay_methods is also allowed for pooling, replication and technical assay factors.
 - One strong allowed passage per claim usually suffices. Never add background citations.

@@ -76,7 +76,8 @@ REVIEW = """
       Missing treatment information is shown as “Not reported”.</p>
     <p>The model reads GEO study and sample records to assign groups, interventions, treatments,
       assay, material, study categories and RNA pooling. It assesses biological and technical
-      replicates separately using study records and available publication excerpts. SiftGeo checks the quoted evidence
+      replicates separately using GEO records. Only explicit evidence of absence gives “No”.
+      Missing or inconclusive evidence gives “Unknown”. SiftGeo checks the quoted evidence
       and sample coverage. Unresolved conditions go to manual review.</p>
   </div>
   <figure class="walkthrough-figure">

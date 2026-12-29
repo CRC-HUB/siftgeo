@@ -560,6 +560,7 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
         "interventions_by_gsm",
         "specimens_by_gsm",
         "replicate_details",
+        "annotation_evidence",
         "pooling_details",
         "factor_plan",
         "condition_limitation",

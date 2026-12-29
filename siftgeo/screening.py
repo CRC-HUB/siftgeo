@@ -389,9 +389,10 @@ def _annotate(gse, retained, classifier, geo, catalog):
     if "n_of_factors" not in annotation and by_gsm:
         row["n_of_factors"] = conditions.label_factor_count(list(by_gsm.values()))
     # A rescreen must never inherit historical replicate flags from Atlas.
-    for field in replicates.FIELDS:
-        row[field] = annotation.get(field, "")
     row["replicate_details"] = annotation.get("replicate_details", {})
+    row.update(replicates.catalog_flags(row["replicate_details"]))
+    if "annotation_evidence" in annotation:
+        row["annotation_evidence"] = annotation["annotation_evidence"]
     row["factor_plan"] = annotation.get("factor_plan", [])
     if annotation.get("claim_review_required"):
         row["claim_review_required"] = True
@@ -615,7 +616,6 @@ def _build_catalog_preview(
         "catalog_version": SCHEMA_VERSION,
         "replicate_version": replicates.VERSION,
         "possible_pairs": {},  # Older checkpoints may contain pairing suggestions.
-        "replicate_sources": {g: replicates.SOURCES[g] for g in by_gse if g in replicates.SOURCES},
         "fingerprints": fingerprints,
         "archived_reviews": archive,
         "accessions": included,

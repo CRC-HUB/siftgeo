@@ -1,6 +1,6 @@
 """OpenAI-primary semantic classification of GEO study annotations.
 
-Reviews use public GEO metadata and curated public study excerpts. A structured response is checked against
+Automatic reviews use only the supplied GEO metadata. A structured response is checked against
 the exact supplied GSM roster and source evidence, then cached locally.
 No rule-based classification is substituted when an API call fails.
 """
@@ -24,7 +24,7 @@ from jsonschema import Draft202012Validator
 from fetch_geo_data import (CELL_LINE_FIELDS, GEO_REPORTED_STRATEGIES, normalize_seq_text)
 from siftgeo.clients import OpenAIClient
 from siftgeo.cache import read_entry, write_entry
-from siftgeo.evidence import normalize_quote, source_evidence_quote
+from siftgeo.evidence import annotation_evidence, normalize_quote, source_evidence_quote
 from siftgeo import annotations, conditions, factors, interventions, model_review, replicates, review_repair, specimens
 
 APP_ROOT = Path(__file__).resolve().parents[2]
@@ -32,7 +32,7 @@ CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6-luna'
 DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
-PROMPT_VERSION = 'geo-study-conditions-v48'
+PROMPT_VERSION = 'geo-study-conditions-v49'
 CATEGORY_FILE = APP_ROOT / 'knowledge_base' / 'study_categories.json'
 STUDY_CATEGORIES = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
 CATEGORY_NAMES = {category['id']: category['name'] for category in STUDY_CATEGORIES}
@@ -46,10 +46,9 @@ ANNOTATION_FIELDS = ('same_condition', 'conditions', 'n_of_conditions', 'conditi
                      'contain_treatment', 'treatment_type',
                      'study_category', 'samples_per_group')
 POOLING_STUDY_FIELDS = (*SUMMARY_STUDY_FIELDS, 'assay_methods', 'pooling_protocols')
-REPLICATION_SOURCES = ('replication_excerpt', 'replication_protocols')
-REPLICATE_STUDY_FIELDS = (*SUMMARY_STUDY_FIELDS, 'assay_methods', *REPLICATION_SOURCES)
+REPLICATE_STUDY_FIELDS = (*SUMMARY_STUDY_FIELDS, 'assay_methods', 'replication_protocols')
 TREATMENT_FIELDS = (*SUMMARY_STUDY_FIELDS, 'treatment_protocols')
-ALL_STUDY_FIELDS = (*STUDY_FIELDS, 'pooling_protocols', *REPLICATION_SOURCES, 'treatment_protocols')
+ALL_STUDY_FIELDS = (*STUDY_FIELDS, 'pooling_protocols', 'replication_protocols', 'treatment_protocols')
 # Reuse canonical labels for filtering and downstream assay mapping.
 SAMPLE_TYPE_LABELS = specimens.LEGACY_LABELS
 SEQ_TYPE_LABELS = GEO_REPORTED_STRATEGIES
@@ -308,17 +307,20 @@ directly is Tissue with model Xenograft. Use Direct specimen for a documented hu
 an experimental model. Specify the model separately. Use Other for an explicit value outside the vocabulary and Unresolved for missing
 or conflicting evidence, separately for each field. Cite at least one member GSM passage per resolved
 group plus any necessary design or summary passage. Fully unresolved groups may have empty evidence.
+Use only the supplied GEO passages for every annotation, regardless of the study accession.
 Assess biological_replicates and technical_replicates independently for the profiled assay.
 Use null for missing, ambiguous or conflicting evidence. Otherwise cite supporting passage IDs.
 Use confirmed for direct evidence, probable for specific but incomplete evidence of that type,
-absent only if the authors explicitly rule it out. Presence in one condition suffices.
+absent only if GEO explicitly rules it out for the entire profiled assay. Silence, a single
+sample per group or pooling cannot establish absence. Presence in one condition suffices.
+Missing replication evidence alone never requires condition review.
 Biological requires separately measured independent units within a condition, e.g. distinct
 patients or independent cultures. Multiple paired patients can support replication within
 each tissue. Contributors combined into a single pool are not separate observations.
 Technical requires repeated library preparation, sequencing or measurement of the same
 biological material in the same condition. Paired reads and sequencing lanes alone do not count.
 GSM counts, generic Rep1/Rep2, clone numbers or matching title stems alone establish neither type.
-Only these two fields may cite replication_protocols or the linked publication's replication_excerpt.
+Only these two fields may cite replication_protocols.
 They may also cite assay_methods, Series title, design, summary and GSM fields.
 Only biological_pooling may cite pooling_protocols. It may also cite assay_methods.
 For biological_pooling return null unless multiple biological inputs were explicitly
@@ -762,7 +764,6 @@ def prepare_payload(study, samples):
                 values.add(value)
     return {'gse': gse, 'title': str(study.get('title') or ''),
             **replicates.protocol_passages(samples),
-            'replication_excerpt': replicates.SOURCES.get(gse, {}).get('excerpt', ''),
             'overall_design': str(study.get('geo_overall_design') or ''),
             'series_summary': str(study.get('geo_summary') or ''),
             'experiment_type': str(study.get('geo_experiment_type') or ''),
@@ -1472,7 +1473,7 @@ keep resistance as its own primary factor even when the resistant derivative has
 line name. Ignore constant selection markers.
 '''
         if fields != 'review':
-            for key in ('pooling_protocols', 'treatment_protocols', *REPLICATION_SOURCES):
+            for key in ('pooling_protocols', 'treatment_protocols', 'replication_protocols'):
                 payload.pop(key)
         if fields not in (None, 'review') and 'seq_type' not in fields:
             for key in ('experiment_type', 'library_profiles', 'assay_methods'):
@@ -1680,9 +1681,10 @@ line name. Ignore constant selection markers.
     @staticmethod
     def _review_context(payload, saved):
         # A condition-only edit cannot fix a disputed intervention or specimen.
-        checks = saved.get('factor_review', {}).get('claim_checks', [])
-        if any(check['support'] != 'supported' for check in checks):
-            return {**payload, 'claim_review_required': True}
+        if review := saved.get('factor_review'):
+            payload = {**payload, 'factor_review': review}
+            if any(check['support'] != 'supported' for check in review.get('claim_checks', [])):
+                payload['claim_review_required'] = True
         return payload
 
     def _independent_design(self, body, gse):
@@ -1831,7 +1833,13 @@ line name. Ignore constant selection markers.
                     concerns = claim_review.verify(checks, claims, passages)
                 except ValueError as exc:
                     raise LLMClassificationError(str(exc)) from exc
-                diagnostic['claim_checks'] = checks
+                diagnostic['claim_checks'] = []
+                for check in checks:
+                    field, index, group = claims[check['claim_id'] - 1]
+                    diagnostic['claim_checks'].append({
+                        **check, 'field': field, 'index': index, 'gsms': group.get('gsms', []),
+                        'evidence': [passages[i] for i in check['evidence']],
+                    })
                 if concerns:
                     diagnostic['model_decision'] = decision
                     decision = 'needs_review'
@@ -2010,6 +2018,8 @@ class OpenAIReviewClassifier(OpenAIConditionClassifier):
         if labels and result.get('condition_limitation'):
             annotation['condition_limitation'] = result['condition_limitation']
         annotation['factor_plan'] = factors.documented_plan(result)
+        annotation['annotation_evidence'] = annotation_evidence(
+            result, annotation['factor_plan'], payload.get('factor_review'))
         annotation['n_of_factors'] = factors.factor_count(result) if labels else None
         groups = []
         reported = set((result['cohort_only'] or {}).get('treatments', []))
@@ -2027,7 +2037,6 @@ class OpenAIReviewClassifier(OpenAIConditionClassifier):
         annotation['specimens_by_gsm'] = specimens.assignments(result['specimen_groups'])
         annotation['pooling_details'] = result['biological_pooling']
         annotation['replicate_details'] = {field: result[field] for field in replicates.FIELDS}
-        for field, assessment in annotation['replicate_details'].items():
-            annotation[field] = replicates.FLAGS[assessment['present']] if assessment else ''
+        annotation.update(replicates.catalog_flags(annotation['replicate_details']))
         annotation.update(specimens.summary(annotation['specimens_by_gsm']))
         return annotation, labels

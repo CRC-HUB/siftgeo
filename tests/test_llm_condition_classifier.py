@@ -1438,6 +1438,12 @@ class ConditionCountTests(unittest.TestCase):
         assignments = annotation['interventions_by_gsm']
         self.assertEqual(assignments['GSM4']['intervention_target'], 'BACH1')
         self.assertEqual(assignments['GSM1']['intervention_target'], '')
+        records = annotation['annotation_evidence']
+        for field in ('intervention_groups', 'claim_check'):
+            evidence = next(item for item in records if item['annotation'] == field
+                            and 'GSM4' in item['assigned_gsms'])
+            self.assertEqual(evidence['citations'], [{'source': 'GEO sample', **self.title_evidence(2)}])
+        self.assertNotIn('BACH1 silencing', json.dumps(records))
 
     def test_real_siRNA_quote_cannot_override_negative_luna_claim_review(self):
         study = {'gse': 'GSE1', 'sample_count': 4}
@@ -2578,15 +2584,18 @@ class ConditionCountTests(unittest.TestCase):
         self.samples[0]['source_name'] = self.samples[1]['source_name'] = 'HCT116'
         for sample in self.samples:
             sample['extract_protocol'] = 'Cultures were treated separately. RNA was pooled before library preparation.'
-        study = {'gse': 'GSE138202', 'sample_count': 4}
+        study = {'gse': 'GSE138202', 'sample_count': 4,
+                 'geo_overall_design': 'Independent cultures were measured separately within each group.'}
         payload = prepare_payload(study, self.samples)
-        self.assertIn('seven CRC patients', payload['replication_excerpt'])
+        self.assertNotIn('replication_excerpt', payload)
+        other = prepare_payload({**study, 'gse': 'GSE1'}, self.samples)
+        self.assertEqual({**payload, 'gse': 'GSE1'}, other)
         text = payload['pooling_protocols']
         self.assertEqual(text.count('RNA was pooled'), 1)
         self.assertNotIn('treated separately', text)
         result = self.review_result()
         result['biological_replicates'] = {'present': 'confirmed', 'evidence': [
-            {'gsm': '', 'field': 'replication_excerpt', 'quote': payload['replication_excerpt']}]}
+            {'gsm': '', 'field': 'overall_design', 'quote': payload['overall_design']}]}
         result['biological_pooling'] = {'libraries_per_condition': None, 'evidence': [
             {'gsm': '', 'field': 'pooling_protocols', 'quote': text}]}
         result['specimen_groups'][0].update(specimen_type='Cultured cells', experimental_model='Cell line')
@@ -2604,10 +2613,30 @@ class ConditionCountTests(unittest.TestCase):
         self.assertNotIn('samples_per_group', request)
         self.assertIn('technical_replicates', request)
         self.assertIn('biological_replicates', request)
+        self.assertNotIn('replication_excerpt', request)
+        self.assertNotIn('seven CRC patients', request)
         self.assertEqual(row['technical_replicates'], '')
         self.assertEqual(row['biological_replicates'], 'T')
         self.assertEqual(row['replicate_details']['biological_replicates'], result['biological_replicates'])
+        evidence = row['annotation_evidence']
+        claims = {r['annotation']: r for r in evidence}
+        self.assertTrue({'conditions', 'condition_group', 'factor_plan', 'study_category', 'seq_type',
+                         'specimen_groups', 'intervention_groups', 'cohort_only'} <= claims.keys())
+        self.assertEqual(claims['technical_replicates']['citations'], [])
+        self.assertEqual(claims['biological_replicates']['citations'], [
+            {'source': 'GEO series', 'gsm': '', 'field': 'overall_design', 'quote': payload['overall_design']}])
+        self.assertEqual(claims['biological_pooling']['citations'][0]['source'], 'GEO sample summary')
+        specimen = claims['specimen_groups']
+        self.assertEqual(specimen['assigned_gsms'], ['GSM3', 'GSM4'])
+        self.assertEqual(specimen['citations'], [{'source': 'GEO sample', **self.title_evidence(2)}])
         self.assertEqual(transport.call_count, 1)
+
+    def test_review_rejects_legacy_publication_citation_even_with_matching_text(self):
+        result = self.review_result()
+        result['biological_replicates'] = {'present': 'confirmed', 'evidence': [
+            {'gsm': '', 'field': 'replication_excerpt', 'quote': 'Independent cultures'}]}
+        with self.assertRaises(LLMClassificationError):
+            validate_result(result, {**self.payload, 'replication_excerpt': 'Independent cultures'}, fields='review')
 
     def test_replicates_require_evidence_even_for_absence_and_probable(self):
         for field in ('technical_replicates', 'biological_replicates'):
@@ -2625,7 +2654,7 @@ class ConditionCountTests(unittest.TestCase):
                                           'RNA from three cultures was pooled. A transfection mix was used.')
         study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Cultures appear to be independent.'}
         payload = prepare_payload(study, self.samples)
-        self.assertEqual(payload['replication_excerpt'], '')
+        self.assertNotIn('replication_excerpt', payload)
         self.assertEqual(payload['replication_protocols'],
                          'extract_protocol (all GSMs): No technical replicates were prepared.')
         result = self.review_result()
@@ -2638,7 +2667,8 @@ class ConditionCountTests(unittest.TestCase):
         row, _ = model.classify_with_samples(study, self.samples)
         self.assertEqual((row['technical_replicates'], row['biological_replicates']), ('F', ''))
         shown = replicates.review_values(row, row['replicate_details'], replicates.VERSION)
-        self.assertEqual((shown['technical_replicates'], shown['biological_replicates']), ('No', 'Probable'))
+        self.assertEqual((shown['technical_replicates'], shown['biological_replicates']), ('No', 'Unknown'))
+        self.assertEqual(row['replicate_details']['biological_replicates']['present'], 'probable')
         result['intervention_groups'][0]['evidence'] = result['technical_replicates']['evidence']
         with self.assertRaisesRegex(LLMClassificationError, 'invalid GSE field'):
             validate_result(result, payload, fields='review')

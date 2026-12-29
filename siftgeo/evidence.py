@@ -4,6 +4,73 @@ import re
 from urllib.parse import unquote, urlsplit
 
 
+def _geo_source(citation):
+    if citation["gsm"]:
+        return "GEO sample"
+    if citation["field"] in {
+        "library_profiles",
+        "assay_methods",
+        "shared_growth_protocol",
+        "pooling_protocols",
+        "replication_protocols",
+        "treatment_protocols",
+    }:
+        return "GEO sample summary"
+    return "GEO series"
+
+
+def annotation_evidence(result, plan, review=None):
+    """Project the final checked claims, separating group membership from cited samples."""
+    records = []
+
+    def record(field, item, **context):
+        item = item or {}
+        records.append(
+            {
+                "annotation": field,
+                "value": {**context, **{k: v for k, v in item.items() if k not in ("gsms", "evidence")}},
+                "assigned_gsms": item.get("gsms", []),
+                "citations": [
+                    {**citation, "source": _geo_source(citation)} for citation in item.get("evidence", [])
+                ],
+            }
+        )
+
+    record(
+        "conditions",
+        {"evidence": result["condition_evidence"]},
+        **{
+            key: result[key]
+            for key in (
+                "same_condition",
+                "uniform_condition",
+                "condition_axes",
+                "unclear_condition_reason",
+                "uniform_interpretation",
+                "condition_limitation",
+            )
+            if result.get(key)
+        },
+    )
+    for factor in plan:
+        record("factor_plan", factor)
+    for axis in result["axes"]:
+        for group in axis["groups"]:
+            record("condition_group", group, axis=axis["axis"], basis=axis["basis"])
+        for contrast in axis["contrasts"]:
+            record("contrast", contrast, axis=axis["axis"])
+    for field in ("seq_type", "study_category", "specimen_groups", "intervention_groups"):
+        for item in result[field]:
+            record(field, item)
+    for field in ("cohort_only", "biological_pooling", "biological_replicates", "technical_replicates"):
+        record(field, result[field])
+    if review:
+        record("factor_review", {key: review[key] for key in ("decision", "reason", "evidence")})
+        for check in review.get("claim_checks", []):
+            record("claim_check", check)
+    return records
+
+
 def sample_filenames(record):
     """Return only public per-GSM basenames. Never fetch the files or forward URLs."""
     names = {}

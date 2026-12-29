@@ -916,6 +916,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                 condition_notice.warning(f"{count:,} {label} held for review. Confirm conditions for all samples before including these studies.")
             if preview['condition_reviews']:
                 render_condition_review(preview, state['metadata'])
+            review.render_annotation_evidence(preview)
             if not preview['studies']:
                 st.info("No validated study rows are ready for review.")
                 return

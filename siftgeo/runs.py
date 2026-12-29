@@ -252,6 +252,14 @@ def results(search, state, *, catalog_version=None):
         "results/coverage.csv": csv_bytes(coverage, ["gse", "scope", "status"]),
         "results/reconciliation.json": encode(summary),
     }
+    if preview:
+        evidence = {
+            gse: row["annotation_evidence"]
+            for gse, row in preview["annotations"].items()
+            if "annotation_evidence" in row
+        }
+        if evidence:
+            exports["results/annotation_evidence.json"] = encode(evidence)
     if preview and any("factor_plan" in a for a in preview["annotations"].values()):
         # The plan records the model assessment, including studies held for review.
         plans = [
@@ -275,7 +283,7 @@ def results(search, state, *, catalog_version=None):
                 }
             )
         exports["results/pooling.csv"] = csv_bytes(pooling, ["gse", "biological_pooling", "evidence"])
-    if preview and version != 7 and preview.get("replicate_version") == replicates.VERSION:
+    if preview and version != 7 and preview.get("replicate_version") in (2, replicates.VERSION):
         replication = []
         for study in studies:
             gse = study["gse"]
@@ -283,7 +291,7 @@ def results(search, state, *, catalog_version=None):
             replication.append(
                 {
                     "gse": gse,
-                    **replicates.review_values(study, details, replicates.VERSION),
+                    **replicates.review_values(study, details, preview["replicate_version"]),
                     "evidence": {key: value["evidence"] for key, value in details.items() if value},
                 }
             )

@@ -105,6 +105,21 @@ class RunContracts(unittest.TestCase):
         classifier.classify_with_samples.return_value = (
             {
                 "study_category": category,
+                "annotation_evidence": [
+                    {
+                        "annotation": "study_category",
+                        "value": {"label": category},
+                        "assigned_gsms": [],
+                        "citations": [
+                            {
+                                "source": "GEO sample",
+                                "gsm": "GSM21",
+                                "field": "title",
+                                "quote": "Another specimen",
+                            }
+                        ],
+                    }
+                ],
                 "condition_limitation": limitation,
                 "factor_plan": [
                     dict(
@@ -164,7 +179,7 @@ class RunContracts(unittest.TestCase):
         search, state = runs.replay(path, self.folder / "v3")
         with (self.folder / "v3/replicates.csv").open() as stream:
             flags = next(csv.DictReader(stream))
-        self.assertEqual(flags["biological_replicates"], "Probable")
+        self.assertEqual(flags["biological_replicates"], "Unknown")
         self.assertEqual(flags["technical_replicates"], "Unknown")
         self.assertEqual(json.loads(flags["evidence"])["biological_replicates"][0]["gsm"], "GSM21")
         with (self.folder / "v3/pooling.csv").open() as stream:
@@ -183,6 +198,13 @@ class RunContracts(unittest.TestCase):
         self.assertTrue(catalog.REPLICATE_FIELDS.issubset(study))
         self.assertEqual(study["biological_replicates"], "")
         self.assertNotIn("replicate_details", study)
+        self.assertNotIn("annotation_evidence", study)
+        self.assertNotIn("replicate_sources", state["catalog_preview"])
+        evidence = json.loads((self.folder / "v3/annotation_evidence.json").read_bytes())
+        self.assertEqual(
+            evidence["GSE2"], state["catalog_preview"]["annotations"]["GSE2"]["annotation_evidence"]
+        )
+        self.assertEqual(evidence["GSE2"][0]["citations"][0]["quote"], "Another specimen")
         self.assertEqual(json.loads(study["samples_per_group"]), [1, 1])
         self.assertEqual(study["intervention_type"], "Gene perturbation")
         self.assertEqual(study["intervention_method"], "Knockout")
@@ -204,6 +226,7 @@ class RunContracts(unittest.TestCase):
         self.assertEqual(samples["GSM21"]["anatomical_site"], "Blood")
         self.assertEqual(samples["GSM20"]["specimen_type"], "Tissue")
         preview = state["catalog_preview"]
+        preview["annotations"]["GSE2"].pop("annotation_evidence")
         preview["annotations"]["GSE2"].pop("factor_plan")
         preview["catalog_version"] = 7
         preview.pop("replicate_version")
@@ -211,6 +234,7 @@ class RunContracts(unittest.TestCase):
             preview["annotations"]["GSE2"].pop(key)
         v7 = runs.download_bytes(search, state)
         with zipfile.ZipFile(io.BytesIO(v7)) as archive:
+            self.assertNotIn("results/annotation_evidence.json", archive.namelist())
             self.assertNotIn("results/factors.csv", archive.namelist())
             self.assertNotIn("results/replicates.csv", archive.namelist())
             self.assertNotIn(b"biological_replicates", archive.read("results/studies.csv"))
@@ -219,6 +243,7 @@ class RunContracts(unittest.TestCase):
         importer.load_catalog(self.folder / "v7/studies.csv")
         preview.pop("catalog_version")
         preview["replicate_version"] = 2
+        preview["replicate_sources"] = {"GSE2": {"excerpt": "Saved publication evidence"}}
         annotation = preview["annotations"]["GSE2"]
         annotation.pop("samples_per_group")
         annotation.pop("pooling_details")
@@ -229,6 +254,9 @@ class RunContracts(unittest.TestCase):
             self.assertIn("results/replicates.csv", archive.namelist())
             self.assertNotIn(b"samples_per_group", archive.read("results/studies.csv"))
         _, old = runs.replay(legacy, self.folder / "v6")
+        self.assertEqual(old["catalog_preview"]["replicate_sources"], preview["replicate_sources"])
+        with (self.folder / "v6/replicates.csv").open() as stream:
+            self.assertEqual(next(csv.DictReader(stream))["biological_replicates"], "Confirmed")
         self.assertEqual(old["catalog_preview"]["studies"][0]["biological_replicates"], "T")
         importer.load_catalog(self.folder / "v6/studies.csv")
         annotation.pop("n_of_factors")
