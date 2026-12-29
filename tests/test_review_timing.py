@@ -111,6 +111,18 @@ def test_output_limit_retry_is_separate_from_repairs():
     assert (result["calls"], result["output_limit_retries"], result["repairs"]) == (2, 1, 0)
 
 
+def test_parallel_reader_and_adjudication_are_separate_from_repairs():
+    calls = [
+        {"gse": "GSE1", "independent_design": True, "seconds": 4},
+        {"gse": "GSE1"},
+        {"gse": "GSE1", "factor_review": {"decision": "approve", "seconds": 1}},
+    ]
+    details = review_timing.study_times(["GSE1"], calls, {"GSE1": 6}, {})
+    attempt = review_timing.summary({"studies": details}, ["GSE1"], {}, "test", "Complete")
+    assert attempt["calls"] == 3 and attempt["repairs"] == 0
+    assert attempt["independent_designs"] == 1 and details[0]["independent_design_seconds"] == 4
+
+
 def test_interleaved_corrections_and_cache_hits_stay_with_their_studies():
     repair = {
         "outcome": "Corrected",

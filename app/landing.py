@@ -50,5 +50,5 @@ def render_intro():
 
 def results_intro(screened, total, check_counts):
     mode = "Raw count verification on" if check_counts else "Raw counts unchecked"
-    banner("Screening <em>results</em>",
+    banner("Run <em>results</em>",
            f"<span>{mode}</span><strong>{screened:,} of {total:,} studies screened</strong>")

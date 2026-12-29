@@ -300,6 +300,14 @@ def evaluate(
 
 
 @app.command()
+def evaluate_annotations(archive: Path, reference: Path, output: Path | None = None):
+    """Compare original group membership and intervention methods with independent JSON reviews."""
+    from .validation import evaluate_annotations as score
+
+    _report(score(archive, reference), output)
+
+
+@app.command()
 def benchmark(
     repeats: int = typer.Option(5, min=1, max=100),
     workers: int = typer.Option(6, min=1, max=32),

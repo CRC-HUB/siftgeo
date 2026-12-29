@@ -10,7 +10,7 @@ import re
 from http.client import HTTPException
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
-from .execution import process_study
+from .execution import STUDY_WORKERS, process_study
 from . import conditions, interventions, specimens
 from .policy import library_match, library_value
 
@@ -437,7 +437,7 @@ def finish_retrieval(search, state, *, geo, atlas, read_records, cache, cancel=N
     return search
 
 
-def completed_studies(items, process, stop, workers=6):
+def completed_studies(items, process, stop, workers=STUDY_WORKERS):
     """Refill available worker slots without queuing the whole run."""
     pending = iter(items)
     active = {}
@@ -504,6 +504,8 @@ def review_tables(preview, retained, decisions, geo, sample_fields):
             reviews.append(review)
             if status != "clarified":
                 continue
+            if study.get("claim_review_required"):
+                raise ValueError(f"{gse} requires review of the disputed annotation before use.")
             mapping = decision["conditions_by_gsm"]
             if (
                 set(mapping) != set(retained[gse]["records"])

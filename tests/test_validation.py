@@ -287,6 +287,11 @@ def test_frozen_workflow_review_replay_and_import(tmp_path):
         "conditions_by_gsm": {"GSM900000001": "Tumor", "GSM900000002": "Normal"},
         "source": "Synthetic figure 1",
     }
+    with patch.dict(draft["annotations"][included[0]], claim_review_required=True):
+        with pytest.raises(ValueError, match="disputed annotation"):
+            workflow.review_tables(
+                draft, state["metadata"], {included[0]: decision}, providers.geo, catalog.SAMPLE_FIELDS
+            )
     draft.update(
         workflow.review_tables(
             draft, state["metadata"], {included[0]: decision}, providers.geo, catalog.SAMPLE_FIELDS
@@ -296,6 +301,23 @@ def test_frozen_workflow_review_replay_and_import(tmp_path):
     state["catalog_preview"] = draft
     path = runs.save(search, state)
     _, resumed = runs.replay(path, tmp_path / "tables")
+    ref = tmp_path / "references.json"
+    ref.write_text(
+        json.dumps(
+            [
+                {
+                    "gse": included[0],
+                    "source_sha256": runs.source_id(state["metadata"][included[0]]),
+                    "reviewer": "frozen case",
+                    "reviewed_on": "2026-01-02",
+                    "evidence": "Fixture",
+                    "conditions_by_gsm": None,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert validation.evaluate_annotations(path, ref)["counts"] == {"agreed_review": 1}
     assert resumed["catalog_preview"]["unresolved"] == []
     studies, samples = import_atlas_catalog.load_catalog(tmp_path / "tables" / "studies.csv")
     assert (len(studies), len(samples)) == (5, 6)

@@ -6,7 +6,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from . import runs
 from .evidence import source_evidence_quote
@@ -31,6 +31,87 @@ class Reference(BaseModel):
     reviewer: str = Field(min_length=1)
     reviewed_on: date
     evidence: str = Field(min_length=1)
+
+
+class AnnotationReference(BaseModel):
+    """One independent annotation of a fixed GEO record. Null assignments mean hold."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    gse: str = Field(pattern=r"^GSE[0-9]+$")
+    source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reviewer: str = Field(min_length=1)
+    reviewed_on: date
+    evidence: str = Field(min_length=1)
+    conditions_by_gsm: dict[str, str] | None
+    intervention_methods: dict[str, str] = Field(default_factory=dict)
+
+
+def _partition(mapping):
+    groups = defaultdict(set)
+    for gsm, label in mapping.items():
+        groups[label].add(gsm)
+    return {frozenset(members) for members in groups.values()}
+
+
+def score_annotations(metadata, preview, references):
+    """Compare original proposals, before manual edits. Keep errors and holds in the denominator."""
+    if not references:
+        raise ValueError("Supply at least one reviewed annotation.")
+    outcomes = {}
+    methods_checked = methods_matched = 0
+    for ref in references:
+        gse = ref.gse
+        if gse in outcomes or gse not in preview["accessions"]:
+            raise ValueError(f"Duplicate or unassessed study {gse}.")
+        if ref.source_sha256 != runs.source_id(metadata[gse]):
+            raise ValueError(f"{gse} source changed. Obtain a fresh review.")
+        roster = set(metadata[gse]["records"])
+        expected = ref.conditions_by_gsm
+        if expected is not None and (not expected or set(expected) != roster or not all(expected.values())):
+            raise ValueError(f"{gse} needs a reviewed condition for every sample.")
+        if not ref.intervention_methods.keys() <= roster or not all(ref.intervention_methods.values()):
+            raise ValueError(f"{gse} has invalid intervention references.")
+        row = preview["annotations"].get(gse, {})
+        actual = row.get("conditions_by_gsm", {})
+        if not row or gse in preview.get("annotation_errors", {}):
+            outcome = "annotation_error"
+        elif row.get("condition_status") == "review":
+            outcome = "agreed_review" if expected is None else "unexpected_review"
+        elif expected is None:
+            outcome = "missed_review"
+        elif set(actual) != roster or not all(actual.values()) or _partition(actual) != _partition(expected):
+            outcome = "different_groups"
+        else:
+            outcome = "same_groups"
+        methods = row.get("interventions_by_gsm", {})
+        mismatches = sorted(
+            gsm
+            for gsm, method in ref.intervention_methods.items()
+            if methods.get(gsm, {}).get("intervention_method") != method
+        )
+        methods_checked += len(ref.intervention_methods)
+        methods_matched += len(ref.intervention_methods) - len(mismatches)
+        outcomes[gse] = {
+            "outcome": outcome,
+            "method_mismatches": mismatches,
+            "exact_labels": outcome == "same_groups" and actual == expected,
+        }
+    return {
+        "reviewed_studies": len(outcomes),
+        "counts": dict(Counter(item["outcome"] for item in outcomes.values())),
+        "methods_checked": methods_checked,
+        "methods_matched": methods_matched,
+        "studies": outcomes,
+        "reference_sha256": runs.fingerprint([r.model_dump(mode="json") for r in references]),
+    }
+
+
+def evaluate_annotations(archive, reference):
+    _, state = runs.replay(archive)
+    if not state.get("catalog_preview"):
+        raise ValueError("This checkpoint has no annotations.")
+    references = TypeAdapter(list[AnnotationReference]).validate_json(Path(reference).read_bytes())
+    return score_annotations(state["metadata"], state["catalog_preview"], references)
 
 
 def identity(search, gse):

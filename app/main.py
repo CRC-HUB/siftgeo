@@ -27,13 +27,14 @@ import metadata_cache  # noqa: E402
 from siftgeo import workflow, runs, screening, review_timing, interventions, specimens, catalog, factors  # noqa: E402
 from siftgeo.workflow import effective_screening_row  # noqa: E402
 from siftgeo.clients import AtlasRepository, OpenAIClient  # noqa: E402
-from siftgeo.execution import session_storage  # noqa: E402
+from siftgeo.execution import STUDY_WORKERS, session_storage  # noqa: E402
 from siftgeo.cache import CacheRepository, COUNT_CACHE_MAX_AGE  # noqa: E402, F401
 from siftgeo.policy import library_match  # noqa: E402
 from . import landing, jobs, review  # noqa: E402
 from .search_progress import SearchProgress  # noqa: E402
 from .screening_results import (  # noqa: E402
-    SELECTION_NAME, filter_outcome, outcome_chart, selected_outcome,
+    RUN_SELECTION, SELECTION_NAME, current_preview, filter_outcome, outcome_chart, run_chart,
+    run_outcomes, selected_outcome,
 )
 from fetch_geo_data import (  # noqa: E402
     DEFAULT_SEARCH_CONFIG,
@@ -88,7 +89,7 @@ CHECK_COUNTS_KEY = "crc_check_raw_counts"
 AUTO_REVIEW_KEY = "crc_auto_review"
 STUDY_SOURCES = {"search": "GEO search", "list": "GSE list", "atlas": "CRC Atlas cohort"}
 OTHER_SCREEN_KEY = "crc_other_screen"
-RELEVANCE_WORKERS = 6
+RELEVANCE_WORKERS = STUDY_WORKERS
 
 
 def discovery_geo_records(gse, _pace):
@@ -463,6 +464,12 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         state = screening_workspace(discovery, library_strategies, check_counts)
         if state is None:
             return
+        state["parallel_design"] = review_option.checkbox(
+            "Parallel Luna design check", value=state.get("parallel_design", False),
+            key=f"parallel_design_{check_counts}",
+            help="Experimental. During review table preparation, Luna independently groups the samples "
+                 "alongside the full annotation. Each fresh annotation costs one extra request. Disagreements "
+                 "can trigger a further paid review. Switching modes requires fresh annotations for that mode.")
         rows = state['rows']
         pending = [gse for gse in candidates if gse not in rows]
         manual = set(discovery.get("manual_accessions", ()))
@@ -743,7 +750,9 @@ def render_condition_review(preview, retained):
             if unresolved and research and research[0] == research_key:
                 st.caption("Web findings for manual review. Verify citations before applying a clarification.")
                 st.text(research[1])
-        if st.toggle('Clarify sample conditions', key=f'clarify_conditions_{gse}'):
+        if annotation.get('claim_review_required'):
+            st.info('A cited sample annotation needs verification. Editing condition labels alone cannot resolve it.')
+        elif st.toggle('Clarify sample conditions', key=f'clarify_conditions_{gse}'):
             records = retained[gse]['records']
             rows = [{'GSM': gsm, 'Sample title': geo.field_values(record, geo.EXPORT_FIELDS['title']),
                      'Condition': previous.get('conditions_by_gsm', {}).get(gsm, '')} for gsm, record in records.items()]
@@ -798,6 +807,9 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
         discovery = st.session_state[DISCOVERY_RESULT_KEY]
         audit = bool(discovery.get("audit_source"))
         preview = state.get('catalog_preview')
+        parallel = state.get("parallel_design", False)
+        if preview and preview.get("parallel_design", False) != parallel:
+            st.info("The displayed draft uses a different design check. Prepare the tables again to apply the change.")
         history = review_timing.history_for(state)
         action = st.empty()
         def prepare_button():
@@ -806,6 +818,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                                  help="Reuses validated annotations. New OpenAI requests can incur charges.")
 
         ready = (preview and preview["accessions"] == included and not state.get("changed_studies")
+                 and preview.get("parallel_design", False) == parallel
                  and not preview.get("annotation_errors") and preview.get("intervention_version") == interventions.MODEL_VERSION
                  and preview.get("specimen_version") == specimens.VERSION
                  and preview.get("catalog_version") == catalog.SCHEMA_VERSION
@@ -817,6 +830,8 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                 if pipeline is not None and pipeline.error:
                     raise ValueError(pipeline.error)
                 classifier = pipeline.classifier if pipeline is not None else geo.make_condition_classifier('review')
+                if pipeline is None and parallel:
+                    classifier.parallel_design = True
                 if st.session_state.get("search_background") is True:
                     def background(job):
                         job.update(f"Preparing review tables for {len(included):,} studies")
@@ -861,8 +876,7 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
                 checkpoint(state)
                 st.session_state[RELEVANCE_RESULT_KEY] = state
 
-        if (preview and not state.get('changed_studies') and preview['accessions'] == included and 'annotations' in preview
-                and all('conditions_by_gsm' in row for row in preview['annotations'].values())):
+        if current_preview(state, included):
             if (duration := preview.get("timings", {}).get("screen_to_tables")) is not None:
                 st.caption(f"Screening and review · {duration:.1f} s total")
             if preview.get("intervention_version") != interventions.MODEL_VERSION:
@@ -1162,6 +1176,34 @@ def run_record(result, *, show_source=False):
                                mime="application/zip", on_click="ignore")
 
 
+def render_overall_results(candidates, state):
+    rows, samples = run_outcomes(candidates, state)
+    in_tables = sum(row['outcome'] == 'In tables' for row in rows)
+    if in_tables:
+        st.markdown(f"**{in_tables:,} studies** · {samples:,} samples in review tables")
+    elif any(row['outcome'] == 'Awaiting tables' for row in rows):
+        st.caption("Accepted studies are awaiting review tables.")
+    generation = st.session_state.get("run_chart_generation", 0)
+    event = st.altair_chart(run_chart(rows), width="stretch",
+                            key=f"run_outcomes_{state['check_raw_counts']}_{generation}",
+                            on_select="rerun", selection_mode=RUN_SELECTION)
+    outcome = selected_outcome(event, RUN_SELECTION)
+    if not outcome:
+        st.caption("Each study is counted once. Select a bar to see its studies.")
+        return
+    selected = [row for row in rows if row['outcome'] == outcome]
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.markdown(f"**{outcome} ({len(selected):,})**")
+        if st.button("Clear selection", key="clear_run_outcome", type="tertiary"):
+            st.session_state["run_chart_generation"] = generation + 1
+            st.rerun()
+    if selected:
+        st.dataframe(selected, column_order=["gse", "reason"], hide_index=True, width="stretch",
+                     column_config={"gse": "Study", "reason": st.column_config.TextColumn(
+                         "Study title or interpretation note" if outcome == "In tables" else "Reason",
+                         width="large")})
+
+
 def render_results():
     result = st.session_state.get(DISCOVERY_RESULT_KEY)
     state = st.session_state.get(RELEVANCE_RESULT_KEY)
@@ -1192,11 +1234,14 @@ def render_results():
     with st.container(key="sift_workspace"):
         landing.results_intro(len(state["rows"]), len(result["candidates"]), state["check_raw_counts"])
         updates = st.container()
-        outcomes, tables, details = st.tabs(["Screening", "Review tables", "Run details"])
+        overall, outcomes, tables, details = st.tabs(["Overall run", "Screening", "Review tables", "Run details"])
         with outcomes:
             auto = render_screen_results(result, state, strategies)
         with tables:
             render_catalog_preview(result["candidates"], state, auto_prepare=auto, updates=updates)
+        # Render last so automatic preparation and manual retries appear on the same page load.
+        with overall:
+            render_overall_results(result["candidates"], state)
         with details:
             run_record(result, show_source=True)
             review.render_citation_repairs(state.get("review_attempts", []))

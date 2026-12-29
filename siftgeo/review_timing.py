@@ -18,12 +18,15 @@ def study_times(included, calls, elapsed, errors, decisions=None):
     requests = Counter()
     corrections = defaultdict(list)
     assessments = {}
+    independent = {}
     retries = Counter()
     for call in calls:
         if call.get("cache"):
             cached.add(call.get("input", {}).get("gse"))
         elif call.get("gse"):
             requests[call["gse"]] += 1
+            if call.get("independent_design"):
+                independent[call["gse"]] = call.get("seconds")
             if call.get("output_limit_retry"):
                 retries[call["gse"]] += 1
             if repair := call.get("citation_repair"):
@@ -36,6 +39,7 @@ def study_times(included, calls, elapsed, errors, decisions=None):
             elapsed=elapsed.get(g),
             cached=g in cached,
             requests=requests[g],
+            **({"independent_design_seconds": independent[g]} if g in independent else {}),
             **({"output_limit_retries": retries[g]} if g in retries else {}),
             **({"citation_repairs": corrections[g]} if g in corrections else {}),
             **({"factor_review": assessments[g]} if g in assessments else {}),
@@ -63,7 +67,14 @@ def summary(timing, included, metadata, model, status):
         repairs = sum(
             len(d["citation_repairs"])
             if "citation_repairs" in d
-            else max(0, d["requests"] - 1 - int("factor_review" in d) - d.get("output_limit_retries", 0))
+            else max(
+                0,
+                d["requests"]
+                - 1
+                - int("factor_review" in d)
+                - int("independent_design_seconds" in d)
+                - d.get("output_limit_retries", 0),
+            )
             for d in details
         )
         corrections = [
@@ -92,6 +103,9 @@ def summary(timing, included, metadata, model, status):
         "local": local,
         "fresh": fresh,
         "calls": calls,
+        "independent_designs": sum("independent_design_seconds" in d for d in details or []),
+        "workers": timing.get("workers"),
+        "model_limit": timing.get("model_limit"),
         "repairs": repairs,
         "output_limit_retries": sum(d.get("output_limit_retries", 0) for d in details or []),
         "citation_repairs": corrections,

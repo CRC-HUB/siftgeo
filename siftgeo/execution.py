@@ -52,12 +52,21 @@ ncbi_pace = Pacer(0.4)
 network_slots = BoundedSemaphore(6)
 
 
+def _limit(value, default):
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 2:
+        limit = int(value)
+        if 1 <= limit <= 12:
+            return limit
+    return default
+
+
 def model_limit(value):
-    """A deployment may lower the process-wide ceiling for a smaller API quota."""
-    return int(value) if value in ("1", "2", "3", "4", "5", "6") else 6
+    """The API ceiling is shared by every screening and annotation pool."""
+    return _limit(value, 12)
 
 
 MODEL_LIMIT = model_limit(os.getenv("SIFTGEO_MODEL_CONCURRENCY"))
+STUDY_WORKERS = _limit(os.getenv("SIFTGEO_STUDY_WORKERS"), 8)
 model_slots = BoundedSemaphore(MODEL_LIMIT)
 _model_metrics = ContextVar("screening_model_metrics", default=None)
 

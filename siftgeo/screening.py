@@ -12,7 +12,7 @@ from .catalog import SCHEMA_VERSION
 from .evidence import sample_filenames
 from . import conditions, factors, interventions, replicates, review_timing, runs, specimens, workflow
 from .progress import Journal
-from .execution import MODEL_LIMIT, check_cancelled, process_study, track_model_calls
+from .execution import MODEL_LIMIT, STUDY_WORKERS, check_cancelled, process_study, track_model_calls
 from .policy import CountEvidence, classify_candidate
 
 
@@ -393,6 +393,8 @@ def _annotate(gse, retained, classifier, geo, catalog):
         row[field] = annotation.get(field, "")
     row["replicate_details"] = annotation.get("replicate_details", {})
     row["factor_plan"] = annotation.get("factor_plan", [])
+    if annotation.get("claim_review_required"):
+        row["claim_review_required"] = True
     if annotation.get("condition_limitation"):
         row["condition_limitation"] = annotation["condition_limitation"]
     row["pooling_details"] = annotation.get("pooling_details")
@@ -402,8 +404,9 @@ def _annotate(gse, retained, classifier, geo, catalog):
 class ReviewPipeline:
     """One screening batch. Forward accepted results to the review pool as they arrive."""
 
-    def __init__(self, geo, catalog, cancel, workers, requested_at):
+    def __init__(self, geo, catalog, cancel, workers, requested_at, *, parallel_design=False):
         self.geo, self.catalog = geo, catalog
+        self.parallel_design = parallel_design
         self.cancel = cancel
         self.requested_at = requested_at
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="review")
@@ -420,6 +423,8 @@ class ReviewPipeline:
             self.started, self.utc = perf_counter(), runs.utc()
             try:
                 self.classifier = self.geo.make_condition_classifier("review")
+                if self.parallel_design:
+                    self.classifier.parallel_design = True
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 # Report setup failure in the review tab without aborting eligibility.
                 self.error = str(exc) or type(exc).__name__
@@ -453,7 +458,9 @@ def automatic_review(state, *, enabled, geo, catalog, cancel, workers, requested
     if not enabled:
         yield None
         return
-    pipeline = ReviewPipeline(geo, catalog, cancel, workers, requested_at)
+    pipeline = ReviewPipeline(
+        geo, catalog, cancel, workers, requested_at, parallel_design=state.get("parallel_design", False)
+    )
     try:
         yield pipeline.submit
         if not cancel.is_set() and not state["batches"][-1]["interrupted"]:
@@ -482,13 +489,13 @@ def prepare_catalog_preview(
     report,
     previous=None,
     cancel=None,
-    workers=6,
+    workers=STUDY_WORKERS,
     history=None,
     pipeline=None,
 ):
     """Time one real preparation, including failed and cancelled attempts."""
     started = perf_counter()
-    timings = {"started": runs.utc()}
+    timings = {"started": runs.utc(), "workers": workers, "model_limit": MODEL_LIMIT}
     calls = getattr(classifier, "provenance", None)
     offset = len(calls) if isinstance(calls, list) else 0
     if classifier is None:
@@ -616,6 +623,7 @@ def _build_catalog_preview(
         "intervention_version": interventions.MODEL_VERSION,
         "specimen_version": specimens.VERSION,
         "grouping_version": factors.VERSION,
+        "parallel_design": getattr(classifier, "parallel_design", False) is True,
         "grouping": {g: {"source": "full"} for g in by_gse},
         "condition_policy": conditions.POLICY["version"],
         "vocabulary_sha256": runs.fingerprint(conditions.POLICY),

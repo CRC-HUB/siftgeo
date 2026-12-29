@@ -152,8 +152,11 @@ def test_simultaneous_geo_requests_share_one_read_but_no_mutable_data():
 
 
 def test_separate_network_and_model_limits():
-    assert execution.model_limit(None) == execution.model_limit("100") == 6
+    assert execution.model_limit(None) == execution.model_limit("100") == 12
     assert execution.model_limit("2") == 2
+    assert [execution.model_limit(str(n)) for n in range(1, 13)] == list(range(1, 13))
+    assert all(execution._limit(v, 8) == 8 for v in (None, "", "-1", "0", "13", "4.5"))
+    assert [execution._limit(str(n), 8) for n in (4, 8, 12)] == [4, 8, 12]
     # Load the SDK before timing worker coordination on a cold Python installation.
     import openai  # noqa: F401
 
@@ -174,11 +177,11 @@ def test_separate_network_and_model_limits():
             active -= 1
         return Mock(model_dump=Mock(return_value={"id": "fixture"}))
 
-    clients = [OpenAIClient("unused") for _ in range(8)]
+    clients = [OpenAIClient("unused") for _ in range(execution.MODEL_LIMIT + 2)]
     for client in clients:
         client._client = Mock()
         client._client.with_options.return_value.responses.create.side_effect = request
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=len(clients)) as pool:
         tasks = [pool.submit(c.request, {}) for c in clients]
         try:
             assert at_limit.wait(5)
@@ -1041,6 +1044,10 @@ def test_auto_review_overlaps_screening_without_duplicate_calls(background, monk
     test.checkbox(key="search_background").set_value(background).run()
     test.button(key="load_audit").click().run()
     test.checkbox(key=ui.AUTO_REVIEW_KEY).check().run()
+    option = next(c for c in test.checkbox if c.label == "Parallel Luna design check")
+    assert not option.value
+    if background:
+        option.check().run()
     test.button(key="check_crc_relevance").click().run()
     test.switch_page("app/screening_results.py")
     while ui.jobs.JOB in test.session_state:
@@ -1051,7 +1058,10 @@ def test_auto_review_overlaps_screening_without_duplicate_calls(background, monk
     assert "_pending_review" not in state
     assert [r["gse"] for r in state["catalog_preview"]["studies"]] == ["GSE1", "GSE2"]
     assert state["review_attempts"][0]["calls"] == 2
+    assert state["review_attempts"][0]["workers"] == ui.RELEVANCE_WORKERS
+    assert state["review_attempts"][0]["model_limit"] == execution.MODEL_LIMIT
     assert state["catalog_preview"]["timings"]["early_start"] > 0
+    assert state["catalog_preview"]["parallel_design"] is background
     elapsed = state["catalog_preview"]["timings"]["screen_to_tables"]
     assert elapsed >= state["screen_timing"]["outcomes_elapsed"]
     assert elapsed >= state["catalog_preview"]["timings"]["elapsed"]

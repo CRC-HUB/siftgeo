@@ -14,6 +14,11 @@ Final evidence rules for review
   For condition_evidence only use ordinary GSM fields, title or overall_design.
 - growth_protocol and shared_growth_protocol are exclusive to specimen_groups.
   For specimens use the matching source_name ID from a member of that exact group.
+- Every intervention assignment including controls, no intervention and treatment status
+  needs its own member GSM title, characteristics, description or source_name supporting
+  that arm. Cite that passage FIRST. Organism alone cannot establish an intervention.
+  Study summaries and protocols cannot establish membership, even for one shared group.
+  Without member support use Unknown and not_reported, retaining supported cohort_only data.
 - Cite treatment_protocols only for interventions with a member citation, or a secondary
   treatment, time or dose factor. Never for study_category or primary factors.
 - Use pooling_protocols only for biological_pooling. For replication use ordinary fields,
@@ -103,6 +108,10 @@ For specimen origin favor the member source_name over an unrelated primary site 
 generic demographics. Use omit_context only for unsupported nonessential background variables. Never invent
 a label, exposure, sample, or quote.
 For a missing assignment use the named sample's metadata and the existing choices.
+If a factor is inapplicable to that sample, return null rather than forcing an assignment.
+For intervention membership cite a member GSM that identifies the arm. For a cell line
+use Cultured cells and omit the site. Primary culture requires Primary cells and a site
+or Unresolved. Never use a different group's evidence.
 Choose an index only when supported, never from ordering or group size. Return null for
 an unsupported correction. For conflicting treatments distinguish no treatment from
 unreported exposure. Resolve duplicate labels only from the group's own evidence.
@@ -219,7 +228,7 @@ def complete_partitions(index, sets):
 
 
 def expand_sets(result, sets):
-    groups = [*result["specimen_groups"], *result["intervention_groups"]]
+    groups = [*result.get("specimen_groups", []), *result.get("intervention_groups", [])]
     for axis in result["axes"]:
         groups.extend(axis["groups"])
     for group in groups:
@@ -265,6 +274,8 @@ def _choices(context, passages):
 
 def _revision(owner, fields, choice):
     """Fields writable on an unsupported claim. IDs and other claims stay locked."""
+    if callable(fields):
+        return fields({"type": "array", "items": choice, "minItems": 1})
     options = {}
     for field in fields:
         if field in owner:
@@ -420,8 +431,13 @@ class ReviewPatch:
                         {**value, "evidence": [deepcopy(self.passages[p]) for p in value["evidence"]]},
                     )
                 )
+        touched = {}
         for key, item in self.assignments.items():
             item.apply(patch[key])
+            touched[id(item.groups)] = item.groups
+        # Wait for all index-based edits. Never remove unmapped design-only arms.
+        for groups in touched.values():
+            groups[:] = [group for group in groups if group["gsms"]]
         for target, value in changes:
             target.update(value)
         omitted = {id(self.actions[k]) for k, v in patch.items() if v == "omit_context"}

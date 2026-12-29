@@ -11,6 +11,33 @@ STATUSES = {"present", "absent", "not_reported", "unclear"}
 STUDY_FIELDS = ("intervention_type", "intervention_method", "intervention_target", "treatment_status")
 SAMPLE_FIELDS = (*STUDY_FIELDS, "treatment_type")
 GENE_PERTURBATION = "Gene perturbation"
+GENE_CONTROLS = (
+    "Control siRNA",
+    "Control shRNA",
+    "Control sgRNA",
+    "Control guide RNA",
+    "Control miRNA",
+    "Control RNA",
+    "Empty vector",
+    "Control vector",
+    "Control construct",
+)
+CONTROL_GUIDE = """
+For a documented genetic negative control return an item {"control": "<canonical method>"}.
+Use Control siRNA for non-targeting or scrambled siRNA, Control shRNA for shNC or
+control hairpins, Control sgRNA for a non-targeting sgRNA, Empty vector for an
+explicit empty vector. Use Control vector when its contents are unspecified.
+Choose only the documented modality. These controls belong to Gene perturbation
+with no target. Never copy the active arm's target or call a control a knockdown.
+Use ordinary type/method/target items for active perturbations, positive controls
+with a real target, and any concurrent drug. Keep separate intervention profiles
+for treated and untreated controls. A bare Control, WT, NC or MOCK without evidence
+of the procedure does not establish a genetic control. Use Unknown for an unknown
+procedure, No intervention for documented unmanipulated samples.
+Gene perturbation and its control alone are not qualifying treatments, even in a
+GSM field called treatment. Use not_reported unless a separate treatment or its
+explicit absence is documented. A blank target is correct for a negative control.
+"""
 # Retain the original pair of labels for deterministic replay of rule-based drafts.
 GENETIC = "Genetic perturbation"
 EXPRESSION = "Gene expression perturbation"

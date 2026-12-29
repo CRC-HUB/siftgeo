@@ -10,9 +10,14 @@ import json
 import os
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from time import perf_counter
 
+from typing import Literal
+
+from siftgeo import claim_review, llm_contracts as contracts
 from dotenv import dotenv_values
 from jsonschema import Draft202012Validator
 
@@ -27,11 +32,12 @@ CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6-luna'
 DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
-PROMPT_VERSION = 'geo-study-conditions-v44'
+PROMPT_VERSION = 'geo-study-conditions-v48'
 CATEGORY_FILE = APP_ROOT / 'knowledge_base' / 'study_categories.json'
 STUDY_CATEGORIES = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
 CATEGORY_NAMES = {category['id']: category['name'] for category in STUDY_CATEGORIES}
 SAMPLE_FIELDS = ('title', 'characteristics', 'source_name', 'description', 'organism')
+INTERVENTION_SAMPLE_FIELDS = ('title', 'characteristics', 'source_name', 'description')
 SPECIMEN_SAMPLE_FIELDS = (*SAMPLE_FIELDS, 'growth_protocol')
 CONDITION_STUDY_FIELDS = ('title', 'overall_design')
 SUMMARY_STUDY_FIELDS = (*CONDITION_STUDY_FIELDS, 'series_summary')
@@ -47,9 +53,7 @@ ALL_STUDY_FIELDS = (*STUDY_FIELDS, 'pooling_protocols', *REPLICATION_SOURCES, 't
 # Reuse canonical labels for filtering and downstream assay mapping.
 SAMPLE_TYPE_LABELS = specimens.LEGACY_LABELS
 SEQ_TYPE_LABELS = GEO_REPORTED_STRATEGIES
-TREATMENT_TYPE_LABELS = (
-    'drug_treatment', 'chemotherapy', 'immunotherapy', 'molecular_treatment', 'not_reported',
-)
+TREATMENT_TYPE_LABELS = (*contracts.MODALITIES, 'not_reported')
 
 
 def object_schema(properties):
@@ -166,81 +170,36 @@ def citation_schema(node, citation):
             else citation_schema(value, citation) for key, value in node.items()}
 
 
-WIRE_FIELDS = citation_schema(REVIEW_SCHEMA, {'type': 'array', 'items': {'type': 'integer'}})['properties']
-FACTOR_ASSESSMENT = {'type': 'string', 'enum': list(factors.ASSESSMENTS)}
-WIRE_FACTOR = WIRE_FIELDS['factor_plan']['items']
-WIRE_FACTOR['properties']['assessment'] = FACTOR_ASSESSMENT
-WIRE_FACTOR['required'].append('assessment')
-# The cell-line branch has no collection site for the model to guess.
-SPECIMEN_PROPERTIES = WIRE_FIELDS['specimen_groups']['items']['properties']
-WIRE_FIELDS['specimen_groups']['items'] = {'anyOf': [
-    object_schema({
-        **{k: v for k, v in SPECIMEN_PROPERTIES.items() if k != 'anatomical_site'},
-        'specimen_type': {'type': 'string', 'enum': ['Cultured cells']},
-        'experimental_model': {'type': 'string', 'enum': ['Cell line']},
-    }),
-    object_schema({
-        **SPECIMEN_PROPERTIES,
-        'specimen_type': {'type': 'string', 'enum': ['Primary cells']},
-        'experimental_model': {'type': 'string', 'enum': ['Primary culture']},
-        'anatomical_site': {'type': 'string', 'enum': [
-            v for v in specimens.VOCABULARY['anatomical_site'] if v != specimens.NOT_APPLICABLE]},
-    }),
-    object_schema({
-        **SPECIMEN_PROPERTIES,
-        'experimental_model': {'type': 'string', 'enum': [
-            v for v in specimens.VOCABULARY['experimental_model'] if v not in ('Cell line', 'Primary culture')]},
-        'anatomical_site': {'type': 'string', 'enum': [
-            v for v in specimens.VOCABULARY['anatomical_site'] if v != specimens.NOT_APPLICABLE]},
-    }),
-]}
-# A resolved group has no free-text reason slot. Preserve uncertainty explicitly.
-UNCLEAR = object_schema({'unclear_reason': STRING})
-WIRE_MEANINGS = [{'type': 'string', 'enum': ['clear']}, UNCLEAR]
-WIRE_FIELDS.pop('unclear_condition_reason')
-# Only the validated role inventory selects axes. Never request a second selection.
-WIRE_FIELDS.pop('condition_axes')
-WIRE_FIELDS['same_condition'] = {'anyOf': [
-    {'type': 'string', 'enum': ['same', 'mixed']}, UNCLEAR,
-    object_schema({'basis': {'type': 'string', 'enum': ['replicate_suffix_increment', 'linked_file_code']},
-                   'provisional_reason': STRING,
-                   'affected_gsms': {'type': 'array', 'minItems': 1, 'items': STRING}}),
-    object_schema({'limited_reason': STRING}), object_schema({'conflict_reason': STRING}),
-    object_schema({'missing_reason': STRING}),
-]}
-WIRE_FIELDS['uniform_interpretation'] = {'anyOf': [*WIRE_MEANINGS, {'type': 'null'}]}
-WIRE_FIELDS['axes']['items']['properties']['groups']['items']['properties']['interpretation'] = {
-    'anyOf': WIRE_MEANINGS}
+ReviewResponse = contracts.Annotation[Literal[*CATEGORY_NAMES], Literal[*SEQ_TYPE_LABELS]]
+REVIEW_WIRE_SCHEMA = ReviewResponse.schema_for_request()
+WIRE_FIELDS = REVIEW_WIRE_SCHEMA['properties']
+# Keep the historical null-first representation for these optional fields.
+for _optional in (*replicates.FIELDS, 'biological_pooling'):
+    WIRE_FIELDS[_optional]['anyOf'].sort(key=lambda branch: branch.get('type') != 'null')
+FACTOR_ASSESSMENT = WIRE_FIELDS['factor_plan']['items']['properties']['assessment']
 WIRE_GROUP = WIRE_FIELDS['intervention_groups']['items']['properties']
-WIRE_GROUP['treatments'] = {'anyOf': [
-    {'type': 'string', 'enum': ['absent', 'not_reported', 'unclear', 'present_unspecified']},
-    {'type': 'array', 'minItems': 1, 'items': {'type': 'string', 'enum': list(MODALITIES)}},
-]}
-# Controls and unknowns cannot accidentally carry a method, target or second intervention.
-WIRE_GROUP['interventions'] = {'anyOf': [
-    {'type': 'string', 'enum': ['Unknown', 'No intervention']},
-    {'type': 'array', 'minItems': 1, 'items': object_schema({
-        'type': {'type': 'string', 'enum': [t for t in interventions.MODEL_TYPES
-                                          if t not in ('Unknown', 'No intervention')]},
-        'method': STRING, 'target': STRING,
-    })},
-]}
-WIRE_FIELDS['cohort_only']['anyOf'][0]['properties']['treatments'] = {
-    'type': 'array', 'minItems': 1,
-    'items': {'type': 'string', 'enum': [*MODALITIES, 'present_unspecified', 'unclear']},
-}
 CONDITION_FIELDS = ('factor_plan', 'same_condition', 'condition_evidence', 'uniform_condition',
                     'uniform_interpretation', 'axes')
-REVIEW_WIRE_SCHEMA = object_schema({**WIRE_FIELDS, 'factor_dispute': {'type': 'string', 'enum': list(factors.DISPUTES)}})
+
+
+def specimen_schema(evidence, *, members=False):
+    """Derive citation edits from the same specimen alternatives as generation."""
+    branches = WIRE_FIELDS['specimen_groups']['items']['anyOf']
+    return {'anyOf': [object_schema({
+        **{key: value for key, value in branch['properties'].items() if members or key != 'gsms'},
+        'evidence': evidence,
+    }) for branch in branches]}
+
+
 # An otherwise valid passage from a disallowed field must reach check_evidence,
 # which enforces the narrower per-claim field lists and can request a correction.
 REVIEW_CITATIONS = evidence_list((*ALL_STUDY_FIELDS, 'growth_protocol', 'shared_growth_protocol'))
 EXPANDED_REVIEW = citation_schema(REVIEW_SCHEMA, REVIEW_CITATIONS)
 # Optional on expanded records so archived annotations retain their original shape.
 EXPANDED_REVIEW['properties']['condition_limitation'] = STRING
+EXPANDED_REVIEW['properties']['interpretation_only'] = {'type': 'boolean'}
 EXPANDED_REVIEW['properties']['factor_plan']['items']['properties']['assessment'] = FACTOR_ASSESSMENT
 REVIEW_VALIDATOR = Draft202012Validator(EXPANDED_REVIEW)
-REVIEW_WIRE_VALIDATOR = Draft202012Validator(REVIEW_WIRE_SCHEMA)
 
 REVIEW_INSTRUCTIONS = """
 You make the biological decisions. The application will preserve your literal
@@ -401,7 +360,7 @@ All citations are integer passage IDs. Each nonempty GEO field is a list of [ID,
 pairs. In evidence and condition_evidence give the IDs only, never text. One strongly supporting
 passage per claim normally suffices. Use IDs from the group's own GSMs or applicable Series
 fields. For a coded intervention cite both the design defining it and the matching member
-when available. A documented control can have No intervention. Do not invent procedures for
+when available. Only an unmanipulated control can have No intervention. Do not invent procedures for
 unexplained controls. Only Unknown with no reported treatment may omit intervention evidence.
 Keep answers compact. Avoid redundant axes, optional contrasts and repeated explanations.
 """
@@ -454,6 +413,10 @@ Use literal citations, including for contrasts. Omit optional contrasts without 
 
 class LLMClassificationError(ValueError):
     """An API or validation failure; callers must not silently switch classifiers."""
+
+
+class DesignRebuildRequired(LLMClassificationError):
+    """The reviewer cannot safely place a GSM in any existing level."""
 
 
 CORRECTION_INSTRUCTIONS = """
@@ -536,9 +499,11 @@ def indexed_review_input(payload):
 
 def expand_review(raw, passages):
     """Recover literal quotes before the existing membership, source and citation checks."""
-    if not REVIEW_WIRE_VALIDATOR.is_valid(raw):
+    if not ReviewResponse.accepts(raw):
         raise LLMClassificationError('LLM response does not match the review schema.')
-    return expand_sections({k: v for k, v in raw.items() if k != 'factor_dispute'}, passages)
+    result = expand_sections({k: v for k, v in raw.items() if k != 'factor_dispute'}, passages)
+    model_review.retain_interpretation_note(result, raw['factor_dispute'])
+    return result
 
 
 def expand_sections(raw, passages):
@@ -559,7 +524,7 @@ def expand_sections(raw, passages):
         return out
 
     result = expand(raw)
-    result['condition_axes'] = factors.primary_names(result['factor_plan'])
+    model_review.normalize_design(result)
     for group in result.get('specimen_groups', []):
         if group['experimental_model'] == 'Cell line':
             group['anatomical_site'] = specimens.NOT_APPLICABLE
@@ -616,9 +581,13 @@ def expand_interventions(result):
             group['treatments'] = [group['treatments']]
         if isinstance(group['interventions'], str):
             group['interventions'] = [{'type': group['interventions'], 'method': '', 'target': ''}]
+        for i, item in enumerate(group['interventions']):
+            if 'control' in item:
+                group['interventions'][i] = {
+                    'type': interventions.GENE_PERTURBATION, 'method': item['control'], 'target': ''}
 
 
-def scoped_review_schema(passages, *, linked_samples=()):
+def scoped_review_schema(passages, *, linked_samples=(), roster=(), sets=()):
     """Constrain initial passage IDs before group membership is known."""
     # The template shares evidence nodes. Give each path its own copy.
     schema = json.loads(json.dumps(REVIEW_WIRE_SCHEMA))
@@ -629,7 +598,27 @@ def scoped_review_schema(passages, *, linked_samples=()):
         variant['basis']['enum'] = ['replicate_suffix_increment']
     # The strict response schema has a cumulative enum budget. For large
     # rosters, retain every passage and apply the same checks after decoding.
+    roster = list(roster) or sorted({p['gsm'] for p in passages.values() if p['gsm']})
     budget = 550
+
+    def identifiers(values, copies):
+        nonlocal budget
+        if not values:
+            return STRING
+        # Use a bounded exact alternative when repeating the enum would exceed
+        # the cumulative schema budget. Values are validated GSMs or local @ keys.
+        cost = copies * len(values)
+        if cost > budget:
+            return {'type': 'string', 'pattern': '^(' + '|'.join(map(re.escape, values)) + ')$'}
+        budget -= cost
+        return {'type': 'string', 'enum': values}
+
+    member = identifiers([*roster, *sets], 5)
+    variant['affected_gsms']['items'] = identifiers(roster, 1)
+    fields['axes']['items']['properties']['groups']['items']['properties']['gsms']['items'] = member
+    fields['intervention_groups']['items']['properties']['gsms'].update(items=member, minItems=1)
+    for branch in fields['specimen_groups']['items']['anyOf']:
+        branch['properties']['gsms'].update(items=member, minItems=1)
 
     def restrict(node, study_fields, sample_fields=SAMPLE_FIELDS):
         nonlocal budget
@@ -672,7 +661,7 @@ def scoped_review_schema(passages, *, linked_samples=()):
         branches.append(branch)
     fields['factor_plan']['items'] = {'anyOf': branches}
     restrict(evidence(fields['study_category']['items']), SUMMARY_STUDY_FIELDS)
-    restrict(evidence(fields['intervention_groups']['items']), TREATMENT_FIELDS)
+    restrict(evidence(fields['intervention_groups']['items']), TREATMENT_FIELDS, INTERVENTION_SAMPLE_FIELDS)
     restrict(fields['condition_evidence'], CONDITION_STUDY_FIELDS)
     restrict(evidence(fields['seq_type']['items']), STUDY_FIELDS)
     for name in replicates.FIELDS:
@@ -715,7 +704,7 @@ Identifying groups does not establish a statistical contrast. By default return 
 For a documented comparison cite overall_design, or a series_summary passage explicitly
 comparing the observed groups consistent with their GSM labels. Never map GSMs from a summary.
 In all instructions, quoting a passage means selecting its ID.
-''' + factors.INSTRUCTIONS + REVIEW_INSTRUCTIONS + review_repair.SOURCE_GUIDE + factors.DESIGN_GUIDE + factors.DISPUTE_CHECK
+''' + factors.INSTRUCTIONS + REVIEW_INSTRUCTIONS + interventions.CONTROL_GUIDE + review_repair.SOURCE_GUIDE + factors.DESIGN_GUIDE + factors.DISPUTE_CHECK
     if fields is None:
         return RESULT_SCHEMA, INSTRUCTIONS
     keys = set(fields)
@@ -850,6 +839,20 @@ def validate_result(result, payload, *, fields=None, pending=(), editable=False,
             has_design |= not gsm and field == 'overall_design'
         return has_design, has_member, len(problems) > initial
 
+    def check_member(group, members, path, claim, required, study_fields, sample_fields, error):
+        items = group['evidence']
+        _, member, invalid = check_evidence(items, path, claim=claim, required=required,
+                                            member_ids=members, study_fields=study_fields,
+                                            sample_fields=sample_fields)
+        if required and not member and not invalid:
+            if not editable or not members:
+                raise LLMClassificationError(error)
+            issues.append(dict(items=items, index=len(items),
+                reason='No citation from a sample in this group', source_field=None,
+                error=error, context={
+                    'path': f'{path}[{len(items)}]', 'claim': claim, 'study_fields': [],
+                    'sample_fields': list(sample_fields), 'allowed_gsms': sorted(members), 'source_gsm': None}))
+
     def check_labels(field, *, sentinel=('unknown',), require_sentinel_evidence=False,
                      study_fields=CONDITION_STUDY_FIELDS):
         annotations = result[field]
@@ -905,22 +908,14 @@ def validate_result(result, payload, *, fields=None, pending=(), editable=False,
                 assigned_specimens.update(members)
                 if (group['experimental_model'] == 'Cell line') != (group['anatomical_site'] == specimens.NOT_APPLICABLE):
                     raise LLMClassificationError('Collection site is not applicable only for established cell lines.')
+                required_type = {'Cell line': 'Cultured cells', 'Primary culture': 'Primary cells'}
+                if group['experimental_model'] in required_type and group['specimen_type'] != required_type[group['experimental_model']]:
+                    raise LLMClassificationError('Specimen type is incompatible with the experimental model.')
                 claim = {key: group[key] for key in specimens.SAMPLE_FIELDS}
                 resolved = any(value != specimens.UNKNOWN for value in claim.values())
-                _, has_member, pending = check_evidence(
-                    group['evidence'], f'specimen_groups[{index}].evidence', claim=claim,
-                    member_ids=members, study_fields=specimen_sources,
-                    sample_fields=SPECIMEN_SAMPLE_FIELDS, required=resolved)
-                if resolved and not (has_member or pending):
-                    if not editable or not members:
-                        raise LLMClassificationError('Resolved specimen groups need evidence from a member GSM.')
-                    items = group['evidence']
-                    issues.append(dict(items=items, index=len(items),
-                        reason='No citation from a sample in this group', source_field=None,
-                        error='Resolved specimen groups need evidence from a member GSM.', context={
-                            'path': f'specimen_groups[{index}].evidence[{len(items)}]', 'claim': claim,
-                            'study_fields': [], 'sample_fields': list(SPECIMEN_SAMPLE_FIELDS),
-                            'allowed_gsms': sorted(members), 'source_gsm': None}))
+                check_member(group, members, f'specimen_groups[{index}].evidence', claim, resolved,
+                             specimen_sources, SPECIMEN_SAMPLE_FIELDS,
+                             'Resolved specimen groups need evidence from a member GSM.')
             if assigned_specimens != roster and 'specimen_groups' not in pending_paths:
                 raise LLMClassificationError('Specimen groups must cover every supplied GSM.')
         if part in (None, 'interventions'):
@@ -959,12 +954,11 @@ def validate_result(result, payload, *, fields=None, pending=(), editable=False,
                     raise LLMClassificationError('Unknown or absent interventions cannot have other labels or details.')
                 check_treatments(group)
                 reported = bool(set(group['treatments']) - {'not_reported'})
-                has_sample_quote = any(e['gsm'] in members for e in group['evidence'])
-                check_evidence(group['evidence'], f'intervention_groups[{index}].evidence',
-                               claim={k: v for k, v in group.items() if k not in ('evidence', 'gsms')},
-                               required=kinds != {'Unknown'} or reported,
-                               member_ids=members, study_fields=TREATMENT_FIELDS if has_sample_quote or members == roster
-                               else SUMMARY_STUDY_FIELDS)
+                claim = {k: v for k, v in group.items() if k not in ('evidence', 'gsms')}
+                required = kinds != {'Unknown'} or reported
+                check_member(group, members, f'intervention_groups[{index}].evidence', claim, required,
+                             TREATMENT_FIELDS, INTERVENTION_SAMPLE_FIELDS,
+                             'Intervention assignments need evidence from a member GSM.')
             if assigned != roster and 'intervention_groups' not in pending_paths:
                 raise LLMClassificationError('Intervention groups must cover every supplied GSM.')
             if cohort and all(group['treatments'] == ['absent'] for group in result['intervention_groups']):
@@ -1336,7 +1330,7 @@ def format_study_classification(result, payload):
 
 class OpenAIConditionClassifier:
     def __init__(self, api_key, model=DEFAULT_MODEL, cache_dir=DEFAULT_CACHE, *, transport=None,
-                 max_input_chars=250000, max_output_tokens=16000):
+                 max_input_chars=250000, max_output_tokens=16000, parallel_design=False):
         if not api_key and transport is None:
             raise LLMClassificationError('OPENAI_API_KEY is not set. Add it to the project .env file or set it in the environment before using the OpenAI classifier.')
         if not model or not model.strip():
@@ -1350,6 +1344,7 @@ class OpenAIConditionClassifier:
         self.transport = transport or self.request
         self.max_input_chars = max_input_chars
         self.max_output_tokens = max_output_tokens
+        self.parallel_design = parallel_design
 
     @classmethod
     def credentials(cls):
@@ -1527,7 +1522,8 @@ line name. Ignore constant selection markers.
                 else:
                     sets = {}
             linked_samples = {s['gsm'] for s in payload['samples'] if s.get('supplementary_filenames')}
-            schema = scoped_review_schema(passages, linked_samples=linked_samples)
+            schema = scoped_review_schema(passages, linked_samples=linked_samples,
+                                          roster=[s['gsm'] for s in payload['samples']], sets=sets)
             input_hint = ''
         else:
             serialized, input_hint = serialize_study_input(payload)
@@ -1539,8 +1535,26 @@ line name. Ignore constant selection markers.
             # Reserve the full configured budget for unusual rosters or recovery.
             generation = {'reasoning': {'effort': 'low'},
                           'max_output_tokens': min(self.max_output_tokens, max(8192, 32 * len(samples)))}
+        design = None
+        cache_settings = generation
+        if fields == 'review' and self.parallel_design:
+            props = schema['properties']
+            guide = (factors.INDEPENDENT_GUIDE + factors.INSTRUCTIONS + factors.DESIGN_GUIDE
+                     + review_repair.DISCREPANCIES + factors.DISPUTE_CHECK)
+            if sets:
+                guide += review_repair.SET_GUIDE
+                if partitions:
+                    guide += review_repair.PARTITION_GUIDE
+            design = {'model': 'gpt-6-luna', 'store': False, 'instructions': guide,
+                      'reasoning': {'effort': 'low'},
+                      'max_output_tokens': min(self.max_output_tokens, max(8192, 32 * len(samples))),
+                      'text': {'format': {'type': 'json_schema', 'name': 'geo_independent_design',
+                                          'strict': True, 'schema': object_schema({
+                                              k: props[k] for k in (*CONDITION_FIELDS, 'factor_dispute')})}}}
+            cache_settings = {**generation, 'parallel_design_v1': design,
+                              'adjudication': factors.ADJUDICATION_GUIDE}
         fingerprint = payload_fingerprint(payload, self.model, schema=schema, instructions=instructions,
-                                          generation=generation)
+                                          generation=cache_settings)
         cache_path = self.cache_dir / f'{payload["gse"]}_{fingerprint}.json'
         try:
             cached = read_entry(cache_path)
@@ -1549,18 +1563,30 @@ line name. Ignore constant selection markers.
                 if saved['fingerprint'] != fingerprint or saved['model'] != self.model:
                     raise LLMClassificationError('Cached LLM classification has mismatched provenance.')
                 self.provenance.append({'cache': True, 'input':payload, 'record':saved})
-                return validate_result(saved['classification'], payload, fields=fields), payload
+                validated = validate_result(saved['classification'], payload, fields=fields)
+                return validated, self._review_context(payload, saved)
         except (ValueError, KeyError, OSError) as exc:
             raise LLMClassificationError(f'{payload["gse"]}: cached LLM classification failed validation.') from exc
         body = {'model': self.model, 'instructions': instructions + input_hint, 'input': serialized,
                 'store': False, 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'geo_study_annotations', 'strict': True,
                                     'schema': schema}}}
-        entry, response = self._initial_annotation(body, payload['gse'], generation)
+        if design:
+            # The independent reader receives only the indexed source. Inherit cancellation,
+            # session storage and request limits, never another study's mutable proposal.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(copy_context().run, self._independent_design,
+                                     {**design, 'input': serialized}, payload['gse'])
+                entry, response = self._initial_annotation(body, payload['gse'], generation)
+                independent, trace = future.result()
+        else:
+            entry, response = self._initial_annotation(body, payload['gse'], generation)
         raw = self._decode_response(response, payload['gse'])
         correction = {}
         pending = []
         failure = None
+        rebuild = ''
+        original_design = None
         try:
             if fields == 'review':
                 state = raw.get('same_condition') if isinstance(raw, dict) else None
@@ -1570,7 +1596,15 @@ line name. Ignore constant selection markers.
                 dispute = raw.get('factor_dispute') if isinstance(raw, dict) else None
                 raw = expand_review(raw, passages)
                 review_repair.expand_sets(raw, sets)
+                model_review.merge_repeated_specimens(raw['specimen_groups'])
                 pending = model_review.membership_issues(raw, payload)
+                rebuild = model_review.design_problem(raw, payload, pending)
+                if rebuild:
+                    # Quarantine a structurally broken design. The independent sections
+                    # still have to pass their ordinary integrity and citation checks.
+                    original_design = raw
+                    raw = model_review.without_design(raw)
+                    pending = model_review.membership_issues(raw, payload)
                 result = validate_result(raw, payload, fields=fields, pending=pending, editable=True)
             else:
                 result = validate_result(raw, payload, fields=fields)
@@ -1586,6 +1620,11 @@ line name. Ignore constant selection markers.
             try:
                 result, correction = self._repair_review(raw, payload, body, input_hint, failure,
                                                          fields=fields, pending=pending, attempt=entry['attempt'] + 1)
+            except DesignRebuildRequired as exc:
+                rebuild = str(exc)
+                original_design = raw
+                result = validate_result(model_review.without_design(raw), payload, fields='review')
+                correction = {'design_repair_escalated': True}
             except LLMClassificationError:
                 if fields == 'review':
                     self.partial_annotations[payload['gse']] = independent_review_fields(raw, payload)
@@ -1594,14 +1633,35 @@ line name. Ignore constant selection markers.
         if entry.get('output_limit_retry'):
             correction['output_limit_retry'] = True
         assess = False
+        alternative = None
         if fields == 'review':
-            assess = factors.needs_assessment(result, dispute, state)
+            assess = bool(rebuild) or factors.needs_assessment(result, dispute, state)
+            if design and rebuild:
+                attempts += 1
+                entry['design_comparison'] = {'status': 'invalid', 'reason': rebuild}
+                correction['design_comparison'] = entry['design_comparison']
+            elif design:
+                attempts += 1
+                alternative, comparison = self._compare_design(
+                    result, independent, trace, payload, passages, sets, linked_samples)
+                entry['design_comparison'] = comparison
+                correction['design_comparison'] = comparison
+                assess = assess or comparison['status'] != 'match' or comparison['disputed']
+            repairs = correction.get('citation_repair', {}).get('paths', ())
+            claims = list(claim_review.targets(result, dispute, assessing=assess, repaired=repairs))
+            assess = assess or bool(claims)
             entry['factor_routing'] = {'dispute': dispute, 'requested': assess}
+            if claims:
+                entry['factor_routing']['claims'] = len(claims)
+            if rebuild:
+                entry['factor_routing']['rebuild'] = rebuild
             correction['factor_routing'] = entry['factor_routing']
         if assess:
             attempts += 1
             try:
-                result, assessment = self._assess_factors(result, payload, body, passages, attempts)
+                result, assessment = self._assess_factors(result, payload, body, passages, attempts,
+                                                           alternative=alternative, rebuild=rebuild,
+                                                           original_design=original_design, claims=claims)
             except LLMClassificationError:
                 self.partial_annotations[payload['gse']] = independent_review_fields(
                     result, payload, include_conditions=False)
@@ -1615,9 +1675,69 @@ line name. Ignore constant selection markers.
                  'sample_input_format': 'passages_v1' if fields == 'review' else
                                         'field_defaults_v1' if input_hint else 'records'}
         write_entry(cache_path, json.dumps(saved, ensure_ascii=False, indent=2).encode('utf-8'))
-        return result, payload
+        return result, self._review_context(payload, saved)
 
-    def _assess_factors(self, result, payload, body, passages, attempt):
+    @staticmethod
+    def _review_context(payload, saved):
+        # A condition-only edit cannot fix a disputed intervention or specimen.
+        checks = saved.get('factor_review', {}).get('claim_checks', [])
+        if any(check['support'] != 'supported' for check in checks):
+            return {**payload, 'claim_review_required': True}
+        return payload
+
+    def _independent_design(self, body, gse):
+        trace = {'gse': gse, 'independent_design': True}
+        started = perf_counter()
+        try:
+            response = self.traced_request(body, entry=trace)
+            raw = self._decode_response(response, gse)
+            if not Draft202012Validator(body['text']['format']['schema']).is_valid(raw):
+                raise LLMClassificationError('Invalid independent design response.')
+            return raw, trace
+        except LLMClassificationError as exc:
+            trace['validation_error'] = str(exc)
+            return None, trace
+        finally:
+            trace['seconds'] = perf_counter() - started
+
+    @staticmethod
+    def _compare_design(result, raw, trace, payload, passages, sets, linked):
+        response = trace.get('response') or {}
+        comparison = {'status': 'invalid', 'disputed': False, 'seconds': trace['seconds'],
+                      'response_id': response.get('id'), 'usage': response.get('usage'),
+                      'prompt_sha256': trace['prompt_sha256']}
+        if raw is None:
+            return None, comparison
+        state = raw['same_condition']
+        try:
+            if isinstance(state, dict) and state.get('basis') == 'linked_file_code':
+                if not set(state['affected_gsms']) <= linked:
+                    raise LLMClassificationError('Independent design lacks linked file evidence.')
+            proposal = expand_sections({k: raw[k] for k in CONDITION_FIELDS}, passages)
+            model_review.retain_interpretation_note(proposal, raw['factor_dispute'])
+            review_repair.expand_sets(proposal, sets)
+            candidate = {**result, **proposal}
+            if 'interpretation_only' not in proposal:
+                candidate.pop('interpretation_only', None)
+            if 'condition_limitation' not in proposal:
+                candidate.pop('condition_limitation', None)
+            validate_result(candidate, payload, fields='review', part='conditions')
+            if model_review.membership_issues(candidate, payload):
+                raise LLMClassificationError('Incomplete independent design membership.')
+        except LLMClassificationError as exc:
+            # Never present a malformed alternative as evidence. Require the existing
+            # targeted reviewer to assess the original proposal against the source.
+            trace['validation_error'] = str(exc)
+            return None, comparison
+        changes = factors.design_differences(result, candidate)
+        if bool(model_review.model_labels(result, payload)[0]) != bool(model_review.model_labels(candidate, payload)[0]):
+            changes.append('usable')
+        comparison.update(status='disagree' if changes else 'match', differences=changes,
+                          disputed=factors.needs_assessment(candidate, raw['factor_dispute'], state))
+        return proposal, comparison
+
+    def _assess_factors(self, result, payload, body, passages, attempt, *, alternative=None,
+                        rebuild='', original_design=None, claims=()):
         """Allow one scientific review after structural repairs, before caching or export."""
         gse = payload['gse']
         properties = body['text']['format']['schema']['properties']
@@ -1630,12 +1750,14 @@ line name. Ignore constant selection markers.
             'reason': {'type': 'string', 'minLength': 1},
             'evidence': {'type': 'array', 'minItems': 1, 'maxItems': 6, 'items': citation},
             'verdict': {'anyOf': [
-                object_schema({'decision': {'type': 'string', 'enum': ['approve', 'needs_review']}}),
+                object_schema({'decision': {'type': 'string', 'enum': ['needs_review'] if rebuild
+                                            else ['approve', 'needs_review']}}),
                 object_schema({'decision': {'type': 'string', 'enum': ['correct']}, 'correction': replacement}),
             ]},
         })
         # Send the roster once. Keep the proposal separate from the indexed source.
-        source, _ = indexed_review_input(payload)
+        source = json.loads(body['input'])
+        _, sets = review_repair.roster_sets(payload['samples'], passages) if 'sample_sets' in source else ({}, {})
         def without_quotes(node):
             if isinstance(node, list):
                 return [without_quotes(i) for i in node]
@@ -1643,19 +1765,53 @@ line name. Ignore constant selection markers.
                 return {k: without_quotes(v) for k, v in node.items() if k not in ('condition_evidence', 'evidence')}
             return node
         keys = (*CONDITION_FIELDS, 'condition_limitation', 'unclear_condition_reason', 'intervention_groups')
-        proposal = without_quotes({k: result[k] for k in keys if k in result})
-        serialized = json_text({'geo': json.loads(source), 'proposal': proposal})
+        prior_design = original_design or result
+        proposal = without_quotes({k: prior_design[k] for k in keys if k in prior_design})
+        context = {'geo': source, 'proposal': proposal}
+        guide = (factors.INSTRUCTIONS + factors.DESIGN_GUIDE + review_repair.DISCREPANCIES
+                 + factors.REVIEW_GUIDE + interventions.CONTROL_GUIDE)
+        if claims:
+            for field in {claim[0] for claim in claims}:
+                proposal[field] = without_quotes(result[field])
+            context['claim_requests'] = claim_review.requests_for(claims, passages)
+            schema['properties']['claim_checks'] = claim_review.checks_schema(len(claims))
+            schema['required'].append('claim_checks')
+            guide += claim_review.GUIDE
+        if sets:
+            guide += review_repair.SET_GUIDE
+            if 'complete_partitions' in source:
+                guide += review_repair.PARTITION_GUIDE
+        if rebuild:
+            context['design_problem'] = rebuild
+            guide += factors.REBUILD_GUIDE
+        if alternative is not None:
+            context['alternative'] = without_quotes(alternative)
+            guide += factors.ADJUDICATION_GUIDE
+        serialized = json_text(context)
         if len(serialized) > self.max_input_chars:
             raise LLMClassificationError(f'{gse}: factor review exceeds the configured input limit.')
+        # A correction can replace every axis. Allow for a complete crossed design
+        # while bounding generation on small studies, including held proposals without axes.
+        axes = max(1, len(prior_design['axes']), len(prior_design['condition_axes']),
+                   len((alternative or {}).get('axes', ())))
+        budget = min(self.max_output_tokens, max(4096, 2048 + 32 * len(payload['samples']) * axes)
+                     + 128 * len(claims))
         request = {**body, 'model': 'gpt-6-luna', 'input': serialized,
-                   'instructions': factors.INSTRUCTIONS + factors.DESIGN_GUIDE + review_repair.DISCREPANCIES + factors.REVIEW_GUIDE,
+                   'reasoning': {'effort': 'low'}, 'max_output_tokens': budget,
+                   'instructions': guide,
                    'text': {'format': {'type': 'json_schema', 'name': 'geo_factor_review',
                                        'strict': True, 'schema': schema}}}
-        diagnostic = {'decision': 'failed'}
+        diagnostic = {'decision': 'failed', 'max_output_tokens': budget}
+        if rebuild:
+            diagnostic['rebuild'] = rebuild
         entry = {'gse': gse, 'attempt': attempt, 'factor_review': diagnostic}
         started = perf_counter()
         try:
             response = self.traced_request(request, entry=entry)
+            if isinstance(response, dict) and response.get('status') == 'incomplete':
+                diagnostic['incomplete_reason'] = (response.get('incomplete_details') or {}).get('reason')
+                if diagnostic['incomplete_reason'] == 'max_output_tokens':
+                    raise LLMClassificationError('Factor review reached its output token limit.')
             verdict = self._decode_response(response, gse)
             if not Draft202012Validator(schema).is_valid(verdict):
                 raise LLMClassificationError('Invalid factor review response.')
@@ -1669,9 +1825,22 @@ line name. Ignore constant selection markers.
             cited = {passages[i]['gsm'] for i in refs}
             if any(gsm not in cited for gsm in re.findall(r'\bGSM\d+\b', reason, re.I)):
                 raise LLMClassificationError('Factor review mentions an uncited sample.')
+            if claims:
+                checks = verdict['claim_checks']
+                try:
+                    concerns = claim_review.verify(checks, claims, passages)
+                except ValueError as exc:
+                    raise LLMClassificationError(str(exc)) from exc
+                diagnostic['claim_checks'] = checks
+                if concerns:
+                    diagnostic['model_decision'] = decision
+                    decision = 'needs_review'
+                    reason = ' '.join(concerns)
             if decision == 'needs_review':
                 result = {**result, 'same_condition': 'unclear', 'unclear_condition_reason': reason,
                           'uniform_condition': '', 'uniform_interpretation': None}
+                if rebuild:
+                    result['condition_evidence'] = [passages[i].copy() for i in refs]
                 result.pop('condition_limitation', None)
             elif decision == 'correct':
                 state = patch['same_condition']
@@ -1680,13 +1849,26 @@ line name. Ignore constant selection markers.
                     if not set(state['affected_gsms']) <= linked:
                         raise LLMClassificationError('Factor correction lacks linked file evidence.')
                 replacement_fields = expand_sections(patch, passages)
+                review_repair.expand_sets(replacement_fields, sets)
                 result = {**result, **replacement_fields}
+                result.pop('interpretation_only', None)
                 if 'condition_limitation' not in replacement_fields:
                     # A correction must not silently discard the original caution.
                     prior = result.get('condition_limitation')
                     result['condition_limitation'] = (
                         f'Initial limitation: {prior} Reviewer: {reason}' if prior else f'Reviewer: {reason}')
             validate_result(result, payload, fields='review')
+            if decision == 'correct' and (
+                any(f['assessment'] == 'conflict' for f in result['factor_plan'])
+                or result['same_condition'] == 'unclear'
+            ):
+                # A valid, cited correction can still explicitly withhold the comparison.
+                diagnostic['model_decision'] = decision
+                decision = 'needs_review'
+                result.update(same_condition='unclear', unclear_condition_reason=reason,
+                              uniform_condition='', uniform_interpretation=None)
+                result.pop('condition_limitation', None)
+                validate_result(result, payload, fields='review')
             if decision != 'needs_review' and not model_review.model_labels(result, payload)[0]:
                 raise LLMClassificationError('Factor review did not establish complete condition assignments.')
             diagnostic.update(decision=decision, reason=reason, evidence=[passages[i] for i in refs],
@@ -1712,13 +1894,13 @@ line name. Ignore constant selection markers.
                 'study_category': {'label': {'type':'string', 'enum':list(CATEGORY_NAMES)}},
                 'seq_type': {'label': {'type':'string', 'enum':list(SEQ_TYPE_LABELS)}},
                 'axes': {'label': STRING},
-                'specimen_groups': {k: {'type':'string','enum':list(v)} for k,v in specimens.VOCABULARY.items()},
+                'specimen_groups': specimen_schema,
                 'intervention_groups': {k: WIRE_GROUP[k] for k in ('interventions', 'treatments')},
                 **{field: {'present': {'type':'string','enum':list(replicates.FLAGS)}} for field in replicates.FIELDS},
             }
             scoped = review_repair.ReviewPatch(raw, payload, passages, targets, assignments, revisions)
             context, slots = scoped.context, scoped.slots
-            instructions = review_repair.INSTRUCTIONS
+            instructions = review_repair.INSTRUCTIONS + interventions.CONTROL_GUIDE
         else:
             context = {**json.loads(body['input']), 'citation_requests': requests}
             citation = evidence_list(ALL_STUDY_FIELDS)['items']
@@ -1753,8 +1935,15 @@ line name. Ignore constant selection markers.
                 raise LLMClassificationError('Correction must contain only the requested fields.' if pending
                                              else 'Correction must contain only the requested citations.')
             if fields == 'review':
+                if (assignments and not targets and all(p.path.startswith('axes[') for p in pending)
+                        and any(patch[key] is None for key in assignments)):
+                    diagnostic['outcome'] = 'Design reassessment requested'
+                    raise DesignRebuildRequired('The model could not assign a sample to an existing level.')
                 try:
                     scoped.apply(patch)
+                    for group in raw['specimen_groups']:
+                        if group['experimental_model'] == 'Cell line':
+                            group['anatomical_site'] = specimens.NOT_APPLICABLE
                     expand_interventions(raw)
                 except ValueError as exc:
                     raise LLMClassificationError(str(exc)) from exc
@@ -1771,6 +1960,9 @@ line name. Ignore constant selection markers.
             result = validate_result(raw, payload, fields=fields)
             if fields == 'review' and model_review.membership_issues(result, payload):
                 raise LLMClassificationError('Review assignments are still incomplete after correction.')
+        except DesignRebuildRequired as exc:
+            entry['validation_error'] = str(exc)
+            raise
         except LLMClassificationError as exc:
             entry['validation_error'] = str(exc)
             raise LLMClassificationError(f'{gse}: {exc}') from exc
@@ -1813,6 +2005,8 @@ class OpenAIReviewClassifier(OpenAIConditionClassifier):
     def classify_with_samples(self, study, samples):
         result, payload = self._classify_result(study, samples, fields='review')
         annotation, labels = format_study_and_samples(result, payload)
+        if payload.get('claim_review_required'):
+            annotation['claim_review_required'] = True
         if labels and result.get('condition_limitation'):
             annotation['condition_limitation'] = result['condition_limitation']
         annotation['factor_plan'] = factors.documented_plan(result)
