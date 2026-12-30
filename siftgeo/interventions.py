@@ -4,6 +4,8 @@ from collections import defaultdict
 import json
 import re
 
+from .conditions import VEHICLE_GUIDE
+
 VERSION = 3
 PREVIOUS_VERSIONS = (1, 2)
 NO_INTERVENTION = "No intervention"
@@ -22,7 +24,17 @@ GENE_CONTROLS = (
     "Control vector",
     "Control construct",
 )
-CONTROL_GUIDE = """
+CONTROL_GUIDE = (
+    VEHICLE_GUIDE
+    + """
+For a documented vehicle arm use intervention type Vehicle control with method
+Vehicle exposure. Leave target blank. Cite a member GSM identifying the arm,
+plus the protocol when it explains the control. This combination alone is
+neither a claim conflict nor a reason for review. Vehicle alone is not
+drug_treatment. Use absent only when all qualifying treatment is explicitly
+excluded, otherwise not_reported if no other treatment is documented.
+Keep genuine conflicts about active exposure for review.
+
 For a documented genetic negative control return an item {"control": "<canonical method>"}.
 Use Control siRNA for non-targeting or scrambled siRNA, Control shRNA for shNC or
 control hairpins, Control sgRNA for a non-targeting sgRNA, Empty vector for an
@@ -38,6 +50,7 @@ Gene perturbation and its control alone are not qualifying treatments, even in a
 GSM field called treatment. Use not_reported unless a separate treatment or its
 explicit absence is documented. A blank target is correct for a negative control.
 """
+)
 # Retain the original pair of labels for deterministic replay of rule-based drafts.
 GENETIC = "Genetic perturbation"
 EXPRESSION = "Gene expression perturbation"
@@ -48,10 +61,11 @@ REPORTER = "Reporter assay"
 DIFFERENTIATION = "Cell differentiation"
 COCULTURE = "Co-culture"
 ENVIRONMENT = "Environmental exposure"
-MODEL_VERSION = "llm-v2"
-MODEL_VERSIONS = ("llm-v1", MODEL_VERSION)
+MODEL_VERSION = "llm-v3"
+MODEL_VERSIONS = ("llm-v1", "llm-v2", MODEL_VERSION)
 MODEL_TYPES = (
     GENE_PERTURBATION,
+    "Vehicle control",
     PHARMA,
     BIOLOGICAL,
     SORTING,

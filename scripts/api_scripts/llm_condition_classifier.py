@@ -32,7 +32,7 @@ CACHE_ROOT = APP_ROOT / 'local_rebuild_inputs'
 DEFAULT_MODEL = 'gpt-6-luna'
 DEFAULT_CACHE = CACHE_ROOT / 'llm_condition_cache'
 ENDPOINT = 'https://api.openai.com/v1/responses'
-PROMPT_VERSION = 'geo-study-conditions-v49'
+PROMPT_VERSION = 'geo-study-conditions-v50'
 CATEGORY_FILE = APP_ROOT / 'knowledge_base' / 'study_categories.json'
 STUDY_CATEGORIES = json.loads(CATEGORY_FILE.read_text(encoding='utf-8'))['categories']
 CATEGORY_NAMES = {category['id']: category['name'] for category in STUDY_CATEGORIES}
@@ -1540,7 +1540,7 @@ line name. Ignore constant selection markers.
         cache_settings = generation
         if fields == 'review' and self.parallel_design:
             props = schema['properties']
-            guide = (factors.INDEPENDENT_GUIDE + factors.INSTRUCTIONS + factors.DESIGN_GUIDE
+            guide = (factors.INDEPENDENT_GUIDE + factors.INSTRUCTIONS + conditions.VEHICLE_GUIDE + factors.DESIGN_GUIDE
                      + review_repair.DISCREPANCIES + factors.DISPUTE_CHECK)
             if sets:
                 guide += review_repair.SET_GUIDE

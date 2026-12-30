@@ -151,7 +151,7 @@ The model labels each GSM with its experimental interventions, methods, targets 
 
 | Field | Meaning |
 |---|---|
-| `intervention_type` | Gene perturbation, pharmacological treatment, biological treatment, cell sorting, reporter assay, cell differentiation, co-culture, environmental exposure, microbial exposure or physical intervention. No intervention indicates a comparison without experimental manipulation. Unknown indicates insufficient evidence. |
+| `intervention_type` | Gene perturbation, vehicle control, pharmacological treatment, biological treatment, cell sorting, reporter assay, cell differentiation, co-culture, environmental exposure, microbial exposure or physical intervention. No intervention indicates a comparison without experimental manipulation. Unknown indicates insufficient evidence. |
 | `intervention_method` | Gene perturbation covers changes to DNA and gene expression. The method distinguishes knockout, knock-in, gene editing, knockdown, overexpression and transcriptional squelching. |
 | `intervention_target` | Recognized gene targets, agents, reporters and selection markers. Multiple values are summaries. Consult sample conditions to associate each target with an arm. |
 | `treatment_status` | Present, absent, not reported or unclear. CSV values use lowercase with underscores. |
@@ -162,6 +162,8 @@ A study shows **No intervention** when the model assigns that label to every sam
 Older drafts replay with their original labels. Preparing the tables again requests the current model annotation. The cache key includes the intervention vocabulary, so a change in categories requires a fresh request.
 
 A knockout or cell culture procedure can coexist with a drug treatment. A procedure alone does not establish whether the sample received treatment. MOCK, vehicle and non-targeting controls alone do not establish treatment absence. A mutation alone does not establish experimental gene editing.
+
+A **vehicle control** receives the carrier without the active drug under study. The [condition vocabulary](../knowledge_base/condition_vocabulary.json) supplies this definition to the model during annotation, correction and review. A sample labeled Control can belong to the vehicle arm when the protocol explicitly links the two. A shared protocol alone cannot identify the arm of an individual sample. Untreated controls and samples receiving active drug in the same carrier remain distinct. A discrepancy about a shared exposure duration can be recorded as a limitation when it leaves group membership clear.
 
 The model assigns treatment once per group of samples sharing the same intervention and exposure. A group can have several documented modalities or a single status such as absent, unclear, unreported or present with unspecified modality. A separate cohort-only field captures exposure reported for the profiled cohort when the affected GSMs cannot be identified. It requires Series evidence. SiftGeo collects the distinct reported modalities for the study and checks for contradictions. One documented treated sample or a confirmed study-level exposure establishes presence, subject to conflicting evidence. Absence requires a supported absence label for every sample. Missing evidence gives `not_reported`, while conflicting or ambiguous evidence gives `unclear`. A study-level exposure is never copied to every sample. Shared samples use JSON maps keyed by study, as for conditions. The legacy `contain_treatment` export is true for present, false for absent, and blank otherwise.
 

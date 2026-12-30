@@ -470,6 +470,55 @@ class ConditionCountTests(unittest.TestCase):
         self.assertEqual([e['attempt'] for e in model.provenance], [1, 2, 3])
         self.assertEqual(model.provenance[-1]['factor_review']['decision'], 'needs_review')
 
+    def test_vehicle_control_uses_member_and_protocol_without_losing_duration_conflict(self):
+        from siftgeo import conditions
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Control versus drug X for 48 h.'}
+        for i, sample in enumerate(self.samples):
+            sample.update(title='Control' if i < 2 else 'Drug X for 72 h',
+                          treatment_protocol='Drug X for 72 h. Control cells received vehicle.')
+        result = self.review_result()
+        result.update(axes=[self.axis('Treatment', {'Control': [0, 1], 'Drug X': [2, 3]})],
+                      condition_axes=['Treatment'], factor_plan=[self.factor('Treatment', 'treatment')])
+        control, active = result['intervention_groups']
+        control['interventions'] = [dict(type='Vehicle control', method='Vehicle exposure', target='')]
+        control['evidence'] = [self.title_evidence(0)]
+        active.update(interventions=[dict(type='Pharmacological treatment', method='Drug exposure', target='X')],
+                      treatments=['drug_treatment'], evidence=[self.title_evidence(2)])
+        wire = self.indexed_answer(result, study)
+        note = 'Series reports 48 h and sample records report 72 h.'
+        wire.update(same_condition={'limited_reason': note}, factor_dispute='claim_conflict')
+
+        def reply(request):
+            self.assertIn(conditions.POLICY['definitions']['Vehicle control'], request['instructions'])
+            data = json.loads(request['input'])
+            if 'geo' not in data:
+                passage, text = data['treatment_protocols'][0]
+                self.assertIn('Control cells received vehicle.', text)
+                wire['intervention_groups'][0]['evidence'].append(passage)
+                return self.response(wire)
+            return self.response({
+                'verdict': {'decision': 'approve'}, 'reason': 'Control identifies the vehicle group.',
+                'evidence': [wire['intervention_groups'][0]['evidence'][0]],
+                'claim_checks': [dict(claim_id=c['claim_id'], support='supported',
+                                      reason='Consistent with the assigned arm.', evidence=c['citations'])
+                                 for c in data['claim_requests']]})
+
+        with TemporaryDirectory() as cache:
+            transport = Mock(side_effect=reply)
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, labels = model.classify_with_samples(study, self.samples)
+        self.assertEqual(transport.call_count, 2)
+        self.assertEqual(row['condition_status'], 'resolved')
+        self.assertIn(note, row['condition_limitation'])
+        self.assertEqual(set(labels.values()), {'Control', 'Drug X'})
+        assigned = row['interventions_by_gsm']
+        self.assertEqual(assigned['GSM1']['intervention_type'], 'Vehicle control')
+        self.assertEqual(assigned['GSM1']['treatment_status'], 'not_reported')
+        self.assertEqual(assigned['GSM3']['treatment_status'], 'present')
+        self.assertEqual(row['treatment_type'], 'drug_treatment')
+        record = next(r for r in row['annotation_evidence'] if r['annotation'] == 'intervention_groups')
+        self.assertEqual([c['field'] for c in record['citations']], ['title', 'treatment_protocols'])
+
     def test_literal_labels_are_retained_without_paying_to_expand_an_abbreviation(self):
         study = {'gse': 'GSE1', 'sample_count': 4}
         wire = self.indexed_answer(self.review_result(), study)
@@ -1429,6 +1478,7 @@ class ConditionCountTests(unittest.TestCase):
         review = json.loads(transport.call_args.args[0]['input'])
         self.assertEqual(review['claim_requests'][0]['citations'], [patch['citation_0']])
         self.assertEqual(model.provenance[1]['repair_paths'], ['intervention_groups[1].evidence[0]'])
+        self.assertIn('A vehicle control receives', transport.call_args_list[1].args[0]['instructions'])
         diagnostic = model.provenance[1]['citation_repair']
         self.assertEqual(diagnostic['outcome'], 'Corrected')
         self.assertGreaterEqual(diagnostic['seconds'], 0)

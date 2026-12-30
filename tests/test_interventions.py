@@ -13,7 +13,8 @@ def sample(text="", label="", **kwargs):
 
 
 def test_model_collapses_gene_type_but_preserves_multiple_methods_and_targets():
-    assert len(set(ix.MODEL_TYPES) - {ix.NO_INTERVENTION, "Unknown"}) == 10
+    assert "Vehicle control" in ix.MODEL_TYPES
+    assert len(set(ix.MODEL_TYPES) - {ix.NO_INTERVENTION, "Unknown"}) == 11
     assert not {ix.GENETIC, ix.EXPRESSION}.intersection(ix.MODEL_TYPES)
     groups = [
         {

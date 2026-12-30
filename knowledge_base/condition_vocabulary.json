@@ -1,5 +1,8 @@
 {
-  "version": "1.1",
+  "version": "1.2",
+  "definitions": {
+    "Vehicle control": "A vehicle control receives the carrier or base without the active drug being tested. A Control label and a protocol stating that controls received vehicle are compatible. Keep vehicle controls distinct from untreated samples and active drug in vehicle. Control alone, a solvent name alone or a shared protocol listing both arms cannot assign a sample to the vehicle arm. Preserve any concurrent interventions."
+  },
   "terms": {
     "MOCK": ["mock", "mock control"],
     "Vehicle": ["vehicle", "vehicle control"],

@@ -13,6 +13,7 @@ POLICY = json.loads(
         encoding="utf-8"
     )
 )
+VEHICLE_GUIDE = "\n" + POLICY["definitions"]["Vehicle control"] + "\n"
 TERMS = {alias: name for name, aliases in POLICY["terms"].items() for alias in aliases}
 FIELDS = {alias: name for name, aliases in POLICY["fields"].items() for alias in aliases}
 TARGET_KO = re.compile(r"([A-Za-z][\w.-]*)\s+(?:ko|knock[ -]?out)(\s*#\d+)?", re.I)

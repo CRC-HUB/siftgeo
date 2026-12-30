@@ -62,6 +62,10 @@ DISCREPANCIES = """
 Decide whether a discrepancy affects arm membership before selecting conflict_reason.
 The goal is a draft of the documented comparison, not proof of what was physically
 administered. Apply these examples to any experiment:
+* When the Series and GSMs disagree on exposure duration but agree on which
+  samples received the agent, keep the supported arms and report both durations
+  as a limitation. Do not pick one or invent a time axis. If timing defines the
+  arms and the assignment is ambiguous, retain the conflict for review.
 * A protocol or design specifies compound Q18 vs vehicle. GSM titles Q18_rep1,
   Q18_rep2, Q18_rep3 have characteristics Q18, Q19, Q20. With no evidence for
   a panel, this is a provisional Q18 arm. The same holds for a stable construct
