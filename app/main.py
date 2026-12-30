@@ -244,7 +244,9 @@ def start_screen_timer(selected=None):
         st.session_state["_retry_click"] = perf_counter()
     else:
         batch = selected[:st.session_state[RELEVANCE_LIMIT_KEY]]
-        st.session_state["_launch_screen"] = (perf_counter(), batch, st.session_state[AUTO_REVIEW_KEY])
+        st.session_state["_launch_screen"] = (
+            perf_counter(), batch, st.session_state[AUTO_REVIEW_KEY], st.session_state[CHECK_COUNTS_KEY]
+        )
 
 
 def screen_relevance_candidates(selected, classifier, state, *, library_strategies=(), library_sources=(),
@@ -356,27 +358,31 @@ def render_uncertain_review(candidates, state, *, expanded=False):
             st.rerun()
 
 
-def screening_workspace(discovery, library_strategies, check_counts):
+def screening_workspace(discovery, library_strategies, check_counts, *, draft=False):
     """Share retrieved GEO data, but keep each mode's decisions, reviews and eligible set separate."""
     policy = screening.policy_versions(relevance, library_strategies, check_raw_counts=check_counts)
-    state = st.session_state.get(RELEVANCE_RESULT_KEY)
-    if state:
-        state.setdefault("check_raw_counts", True)  # Earlier checkpoints always verified counts.
-    switched = state is not None and state.get("check_raw_counts", True) != check_counts
-    if switched:
-        other, overlap = st.session_state.pop(OTHER_SCREEN_KEY, (None, {}))
-        previous = {}
-        if discovery.get("overlap_scope") == "eligible":
-            keys = ("overlap_candidates", "read_overlap", "overlap_status", "atlas_index_sha256")
-            previous = {key: discovery.pop(key) for key in keys if key in discovery}
-            discovery.update(overlap or {"overlap_status": "awaiting_screening"})
-        st.session_state[OTHER_SCREEN_KEY] = (state, previous)
-        state = other
+    active = st.session_state.get(RELEVANCE_RESULT_KEY)
+    if active:
+        active.setdefault("check_raw_counts", True)  # Earlier checkpoints always verified counts.
+    switched = active is not None and active.get("check_raw_counts", True) != check_counts
+    state, overlap = st.session_state.get(OTHER_SCREEN_KEY, (None, {})) if switched else (active, {})
     if state is None or any(state.get(key) != value for key, value in policy.items()):
         if state and discovery.get("frozen"):
             st.error("This checkpoint uses a different screening policy. Review its offline results or refresh discovery.")
             return None
         state = {**policy, 'rows': {}, 'metadata': {}, 'manual_decisions': {}}
+        overlap = {}
+    if switched:
+        if draft and active["rows"] and not state["rows"]:
+            # Keep the displayed run, its overlap check and download together until screening starts.
+            st.session_state[OTHER_SCREEN_KEY] = (state, overlap)
+            return state
+        previous = {}
+        if discovery.get("overlap_scope") == "eligible":
+            keys = ("overlap_candidates", "read_overlap", "overlap_status", "atlas_index_sha256")
+            previous = {key: discovery.pop(key) for key in keys if key in discovery}
+            discovery.update(overlap or {"overlap_status": "awaiting_screening"})
+        st.session_state[OTHER_SCREEN_KEY] = (active, previous)
     st.session_state[RELEVANCE_RESULT_KEY] = state
     discovery["check_raw_counts"] = check_counts
     if switched:
@@ -455,15 +461,17 @@ def render_relevance_screen(discovery, *, library_strategies=()):
         check_counts = counts.checkbox("Verify raw count availability", key=CHECK_COUNTS_KEY,
                                    help="Require verified integer or RSEM expected counts. Turn off to skip file "
                                         "previews and count-related model questions. Switching modes keeps separate "
-                                        "results in this session. Downloads cover the selected mode.")
+                                        "results in this session. Downloads match the displayed results.")
         st.session_state.setdefault(AUTO_REVIEW_KEY, discovery.get("auto_review", not audit))
         auto_review = review_option.checkbox("Automatically prepare review tables", key=AUTO_REVIEW_KEY,
                                              help="Start annotating each study as soon as it passes screening. Leave off to prepare "
                                                   "tables later from Results. New annotations can incur OpenAI charges.")
-        discovery["auto_review"] = auto_review
-        state = screening_workspace(discovery, library_strategies, check_counts)
+        state = screening_workspace(discovery, library_strategies, check_counts, draft=True)
         if state is None:
             return
+        displayed = st.session_state[RELEVANCE_RESULT_KEY]
+        if displayed["check_raw_counts"] == check_counts:
+            discovery["auto_review"] = auto_review
         state["parallel_design"] = review_option.checkbox(
             "Parallel Luna design check", value=state.get("parallel_design", False),
             key=f"parallel_design_{check_counts}",
@@ -481,7 +489,9 @@ def render_relevance_screen(discovery, *, library_strategies=()):
             st.caption(f"{min(limit, len(pending)):,} of {len(pending):,} remaining · {work} can incur OpenAI charges.")
         elif rows:
             st.caption("Screening complete.")
-        if OTHER_SCREEN_KEY in st.session_state and st.session_state[OTHER_SCREEN_KEY][0].get("rows"):
+        if not rows and displayed["rows"]:
+            st.caption("The Results page keeps your last screening until you run this mode.")
+        elif OTHER_SCREEN_KEY in st.session_state and st.session_state[OTHER_SCREEN_KEY][0].get("rows"):
             st.caption("Switch the checkbox back to see the other screening results from this search.")
         with st.container(horizontal=True, vertical_alignment="center"):
             label = "Screen & prepare review tables" if auto_review else "Screen studies"
@@ -491,7 +501,7 @@ def render_relevance_screen(discovery, *, library_strategies=()):
                            "one correction per study. Disputed factors can trigger one additional Luna review "
                            "during annotation. Luna can retry once if the annotation reaches its output limit. "
                            "Each extra request is billable.")
-            if rows:
+            if displayed["rows"]:
                 st.page_link(results_page(), label="View results", icon=":material/arrow_forward:")
 
 
@@ -676,7 +686,9 @@ def render_screen_results(discovery, state, library_strategies):
     render_uncertain_review(candidates, state, expanded=outcome == 'Needs review')
     accepted = [row['gse'] for row in decisions if row['decision'] == 'include']
     if accepted:
-        st.download_button("Download accepted accessions (CSV)", disabled=runs.overlap_pending(discovery),
+        pending_overlap = runs.overlap_pending(discovery)
+        st.download_button("Download accepted accessions (CSV)", disabled=pending_overlap,
+                           help="Check read overlap in Run details to enable this download." if pending_overlap else None,
                            data="gse\n" + "\n".join(accepted) + "\n",
                            file_name="geo_crc_relevant_candidates.csv" if check_counts else "geo_crc_candidates_counts_unchecked.csv",
                            mime="text/csv", on_click="ignore")
@@ -726,7 +738,8 @@ def condition_review_tables(preview, retained, decisions):
 
 def render_condition_review(preview, retained):
     with st.expander("Studies requiring condition review"):
-        st.dataframe(preview['condition_reviews'], hide_index=True, width="stretch")
+        st.dataframe([{**item, "Reason": review.study_reason(item["Reason"])}
+                      for item in preview['condition_reviews']], hide_index=True, width="stretch")
         gse = st.selectbox('Study for condition review', [row['GEO accession'] for row in preview['condition_reviews']],
                            key='condition_review_study')
         st.link_button('View study in GEO', f'https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={gse}')
@@ -880,8 +893,8 @@ def render_catalog_preview(candidates, state, *, auto_prepare, updates):
             if (duration := preview.get("timings", {}).get("screen_to_tables")) is not None:
                 st.caption(f"Screening and review · {duration:.1f} s total")
             if preview.get("intervention_version") != interventions.MODEL_VERSION:
-                st.info("This draft uses earlier intervention categories. Preparing the tables again uses "
-                        "the new categories and may incur model charges.")
+                st.info("This draft uses earlier intervention rules. Preparing the tables again applies "
+                        "the current rules and may incur model charges.")
             elif "specimen_version" not in preview:
                 st.info("This draft predates sample-level specimen labels. Preparing the tables again "
                         "adds them and may incur model charges.")
@@ -1157,28 +1170,43 @@ def render_audit(source):
             matches = False
         if not matches:
             st.info("The IDs changed. Load the new list before screening.")
-            run_record(current)
             return
     with st.expander(f"Loaded studies · {len(current['candidates']):,}"):
         st.dataframe({"gse": current["candidates"]}, hide_index=True, width="stretch", height="auto")
     render_relevance_screen(current)
-    run_record(current)
 
 
-def run_record(result, *, show_source=False):
-    if show_source and (source := result.get("audit_source")):
+def checkpoint_download(result):
+    if data := st.session_state.get("checkpoint_bytes"):
+        st.download_button("Download private checkpoint", data=data,
+                           file_name=f"siftgeo-{result['run']['run_id']}.zip",
+                           mime="application/zip", on_click="ignore")
+
+
+def run_record(result):
+    if source := result.get("audit_source"):
         st.caption(f"{STUDY_SOURCES[source]} · Read-only screening · {len(result['candidates']):,} studies")
     with st.expander("Run record and reviewer"):
         st.text_input("Reviewer ID (optional)", key="reviewer")
         st.caption("Private checkpoint with metadata, model responses and review evidence. Save before refreshing.")
-        if data := st.session_state.get("checkpoint_bytes"):
-            st.download_button("Download private checkpoint", data=data,
-                               file_name=f"siftgeo-{result['run']['run_id']}.zip",
-                               mime="application/zip", on_click="ignore")
+        checkpoint_download(result)
 
 
-def render_overall_results(candidates, state):
-    rows, samples = run_outcomes(candidates, state)
+def discovery_details(result):
+    """Keep discovery-only downloads and optional all-candidate checks off the screening form."""
+    if result and result.get("pending_stage"):
+        st.info("Discovery paused. Continue discovery on the Search page.")
+    elif not result or screening.supports_screening(result):
+        st.info("No screening results yet. Screen studies on the Search page to see them here.")
+    if result:
+        with st.expander("Discovery details"):
+            checkpoint_download(result)
+            if result["candidates"] and not result.get("audit_source") and not result.get("pending_stage"):
+                retrieval_controls(result)
+                render_read_overlap(result)
+
+
+def render_overall_results(rows, samples, state):
     in_tables = sum(row['outcome'] == 'In tables' for row in rows)
     if in_tables:
         st.markdown(f"**{in_tables:,} studies** · {samples:,} samples in review tables")
@@ -1199,7 +1227,8 @@ def render_overall_results(candidates, state):
             st.session_state["run_chart_generation"] = generation + 1
             st.rerun()
     if selected:
-        st.dataframe(selected, column_order=["gse", "reason"], hide_index=True, width="stretch",
+        st.dataframe([{**row, "reason": review.study_reason(row["reason"])} for row in selected],
+                     column_order=["gse", "reason"], hide_index=True, width="stretch",
                      column_config={"gse": "Study", "reason": st.column_config.TextColumn(
                          "Study title or interpretation note" if outcome == "In tables" else "Reason",
                          width="large")})
@@ -1210,19 +1239,23 @@ def render_results():
     state = st.session_state.get(RELEVANCE_RESULT_KEY)
     request = st.session_state.pop("_launch_screen", None)
     if not result or not state:
-        st.info("No screening results yet. Screen studies on the Search page to see them here.")
+        discovery_details(result)
         return
     strategies = result.get("library_strategies", ())
-    state = screening_workspace(result, strategies, state.get("check_raw_counts", True))
-    if not state:
-        return
+    check_counts = state.get("check_raw_counts", True)
     if request:
-        requested_at, selected, auto_review = request
+        requested_at, selected, auto_review, check_counts = request
         try:
             classifier = relevance.OpenAICRCRelevanceClassifier.from_env()
         except (OSError, ValueError) as error:
             st.error(f"Study screening could not start: {error}")
-            return
+            request = None
+            check_counts = state.get("check_raw_counts", True)
+    state = screening_workspace(result, strategies, check_counts)
+    if state is None:
+        return
+    if request:
+        result["auto_review"] = auto_review
         with st.spinner("Screening studies", show_time=True):
             screen_relevance_candidates(selected, classifier, state, library_strategies=strategies,
                                         library_sources=result.get("library_sources", ()), discovery=result,
@@ -1230,7 +1263,7 @@ def render_results():
     if not state["rows"]:
         if finish_screen_timer(state):
             checkpoint(state)
-        st.info("No screening results yet. Screen studies on the Search page to see them here.")
+        discovery_details(result)
         return
     with st.container(key="sift_workspace"):
         landing.results_intro(len(state["rows"]), len(result["candidates"]), state["check_raw_counts"])
@@ -1241,17 +1274,13 @@ def render_results():
         with tables:
             render_catalog_preview(result["candidates"], state, auto_prepare=auto, updates=updates)
         # Render last so automatic preparation and manual retries appear on the same page load.
+        outcomes_by_study, sample_count = run_outcomes(result["candidates"], state)
         with overall:
-            render_overall_results(result["candidates"], state)
+            render_overall_results(outcomes_by_study, sample_count, state)
         with details:
-            run_record(result, show_source=True)
-            review.render_citation_repairs(state.get("review_attempts", []))
-        if runs.overlap_pending(result):
+            run_record(result)
+            review.render_citation_repairs(state.get("review_attempts", []), outcomes_by_study)
             retrieval_controls(result)
-        else:
-            with details:
-                retrieval_controls(result)
-        with details:
             render_read_overlap(result)
 
 
@@ -1429,12 +1458,12 @@ def render_search_form():
     if search_error is not None:
         st.warning(search_error)
     with settings.popover("Execution options", icon=":material/tune:", width="stretch"):
-        st.caption("Results stay in this session. Download a checkpoint before refreshing.")
+        st.caption("Save a private checkpoint from Results before refreshing.")
         st.checkbox("Run in background", key="search_background",
                     help="Monitor or cancel discovery, read checks, screening and annotation while they run.")
         st.session_state.setdefault("search_defer_overlap", True)
         st.checkbox("Defer read overlap until export", key="search_defer_overlap",
-                    help="Screen and prepare review tables first. Use Check read overlap before exporting. "
+                    help="Screen and prepare review tables first. Check read overlap in Results → Run details before exporting. "
                          "Clear this option before searching to run the check automatically after screening.")
     with direct.popover("Add a study", icon=":material/add:", width="stretch"):
         st.caption("The current organism, experiment type and library filters apply.")
@@ -1515,12 +1544,12 @@ def render_search_results(query, limit, library_sources, library_strategies, pro
     if result and not result.get("audit_source"):
         if matches_search(result, *search_parameters):
             render_discovery_results(result)
-            if not result.get("pending_stage"):
+            if result.get("pending_stage"):
+                # Replace the pause notice and its button together when screening becomes available.
+                with st.container():
+                    retrieval_controls(result)
+            else:
                 render_relevance_screen(result, library_strategies=library_strategies)
-            with st.expander("Read overlap", expanded=bool(result.get("pending_stage"))):
-                retrieval_controls(result)
-                render_read_overlap(result)
-            run_record(result)
         else:
             st.info("Your search parameters have changed. Run GEO search again to refresh the results.")
 

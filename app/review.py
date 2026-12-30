@@ -45,41 +45,88 @@ def render_annotation_evidence(preview):
         st.dataframe(rows, hide_index=True, width="stretch")
 
 
-def render_citation_repairs(history):
-    """Show only actual review requests. A single request can address multiple citations."""
-    rows = []
-    count = 0
-    for attempt, item in enumerate(history, 1):
-        for repair in item.get("citation_repairs", []):
-            count += 1
-            for index, issue in enumerate(repair["issues"]):
-                path = issue["path"]
-                field = re.split(r"[.\[]", path, maxsplit=1)[0]
-                rows.append(
-                    {
-                        "Review": attempt,
-                        "Study": repair["gse"],
-                        "Annotation": "Condition groups"
-                        if field == "axes"
-                        else field.replace("_", " ").capitalize(),
-                        "Reason": issue["reason"],
-                        "Outcome": repair["outcome"],
-                        "Request (s)": repair["seconds"] if index == 0 else None,
-                        "GEO field": issue["source_field"],
-                        "Correction path": path,
-                    }
-                )
-    if rows:
-        with st.expander(f"Review corrections ({count})"):
-            st.caption(
-                "Each row identifies a citation or sample assignment. Request time appears once per call."
-            )
-            st.dataframe(
-                rows,
-                hide_index=True,
-                width="stretch",
-                column_config={"Request (s)": st.column_config.NumberColumn(format="%.2f")},
-            )
+def study_reason(reason):
+    """Translate internal claim paths for display only, retaining the model's explanation."""
+    def describe(match):
+        field, index, support = match.groups()
+        name = field.removesuffix("_groups").replace("_", " ")
+        if index is not None:
+            name += f" group {int(index) + 1}"
+        problem = "Insufficient evidence" if support == "insufficient" else "Conflicting evidence"
+        return f"{problem} for {name}. "
+
+    return re.sub(r"\b([a-z_]+)(?:\[(\d+)\])? \((insufficient|contradicted)\):\s*", describe, reason)
+
+
+def correction_summary(repair, final):
+    """Describe one request separately from the study's latest outcome."""
+    issues = repair["issues"]
+    corrected = repair["outcome"] == "Corrected"
+    kinds = {"assignment" if issue.get("source_field") == "gsm" else "citation" for issue in issues}
+    label = repair["outcome"]
+    if corrected:
+        if len(kinds) > 1:
+            label = "Citations and assignments corrected"
+        elif kinds == {"assignment"}:
+            label = "Sample assignment corrected" if len(issues) == 1 else "Sample assignments corrected"
+        else:
+            label = "Citation corrected" if len(issues) == 1 else "Citations corrected"
+
+    details = []
+    for issue in issues:
+        field = re.split(r"[.\[]", issue["path"], maxsplit=1)[0]
+        subject = "Condition groups" if field == "axes" else field.replace("_", " ").capitalize()
+        if issue["reason"] == "No citation from a sample in this group":
+            group = {
+                "intervention_groups": "the intervention group",
+                "specimen_groups": "the specimen group",
+                "axes": "the condition group",
+            }.get(field, "the group")
+            if corrected:
+                details.append(f"SiftGeo added and verified a missing GEO citation from a sample in {group}.")
+            else:
+                details.append(f"A citation from a sample in {group} was missing.")
+        else:
+            details.append(f"{subject} — {issue['reason'].rstrip('.')}.")
+    status = final["outcome"]
+    if status == "In tables":
+        if final.get("reason", "").startswith("Provisional ("):
+            details.append("Confirm the provisional conditions in Review tables.")
+        elif corrected:
+            details.append("No further action is needed for this correction.")
+    elif final.get("reason"):
+        details.append(study_reason(final["reason"]))
+    return {
+        "Study": repair["gse"],
+        "Correction": label,
+        "Final study status": status,
+        "Time (s)": round(repair["seconds"], 2),
+        "Details": " ".join(dict.fromkeys(details)),
+    }
+
+
+def render_citation_repairs(history, outcomes):
+    """Keep internal paths in the checkpoint and count each request once."""
+    final = {row["gse"]: row for row in outcomes}
+    rows = [
+        correction_summary(repair, final.get(repair["gse"], {"outcome": "Unavailable"}))
+        for item in history
+        for repair in item.get("citation_repairs", [])
+    ]
+    if not rows:
+        return
+    with st.expander(f"Review corrections ({len(rows)})"):
+        event = st.dataframe(
+            rows, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
+            column_order=["Study", "Correction", "Final study status", "Time (s)"],
+            column_config={"Time (s)": st.column_config.NumberColumn(format="%.2f")},
+        )
+        selected = event.selection.rows
+        if len(rows) > 1 and not selected:
+            st.caption("Select a correction to see what changed and why the study has its current status.")
+        else:
+            row = rows[selected[0] if selected else 0]
+            st.text(row["Details"])
 
 
 def _short_value(field, value):

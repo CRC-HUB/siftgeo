@@ -185,8 +185,64 @@ class ConditionCountTests(unittest.TestCase):
             row, _ = model.classify_with_samples(study, self.samples)
         self.assertEqual(row['condition_status'], 'resolved')
         repair = json.loads(transport.call_args.args[0]['input'])
+        self.assertEqual(repair['overall_design'], study['geo_overall_design'])
+        self.assertIn('Unreported clinical history', transport.call_args.args[0]['instructions'])
         self.assertEqual({p[1] for p in repair['passages']}, {'GSM1', 'GSM2'})
         self.assertEqual(repair['citation_requests']['citation_0']['study_fields'], [])
+
+    def test_observational_groups_and_clinical_history_are_assessed_separately(self):
+        study = {'gse': 'GSE1', 'sample_count': 4,
+                 'geo_overall_design': 'Compare resected tumors by naturally occurring KRAS genotype.'}
+        for i, sample in enumerate(self.samples):
+            sample['title'] = 'KRAS wild-type tumor' if i < 2 else 'KRAS mutant tumor'
+        result = self.review_result()
+        result.update(axes=[self.axis('KRAS', {'Wild-type': [0, 1], 'Mutant': [2, 3]})],
+                      condition_axes=['KRAS'], factor_plan=[self.factor('KRAS', 'disease')])
+        members = [sample['gsm'] for sample in self.samples]
+        result['specimen_groups'] = [dict(result['specimen_groups'][0], gsms=members)]
+        design = {'gsm': '', 'field': 'overall_design', 'quote': study['geo_overall_design']}
+        result['intervention_groups'] = [dict(result['intervention_groups'][0], gsms=members,
+                                              evidence=[self.title_evidence(0), design])]
+        for dispute, treatment, support in [('none', 'not_reported', 'supported'),
+                                            ('claim_conflict', 'not_reported', 'supported'),
+                                            ('claim_conflict', 'absent', 'insufficient')]:
+            wire = self.indexed_answer(result, study)
+            wire['factor_dispute'] = dispute
+            wire['intervention_groups'][0]['treatments'] = treatment
+
+            def answer(body):
+                self.assertIn('Unreported clinical history', body['instructions'])
+                self.assertIn('Group samples first', body['instructions'])
+                self.assertNotIn('Only an unmanipulated control', body['instructions'])
+                data = json.loads(body['input'])
+                if 'claim_requests' not in data:
+                    return self.response(wire)
+                self.assertIn('Mark No intervention with not_reported as supported', body['instructions'])
+                self.assertEqual(data['geo']['overall_design'][0][1], study['geo_overall_design'])
+                checks = []
+                for claim in data['claim_requests']:
+                    intervention = claim['field'] == 'intervention_groups'
+                    checks.append(dict(claim_id=claim['claim_id'], evidence=claim['citations'][:1],
+                                       support=support if intervention else 'supported',
+                                       reason='Patient history is unreported.' if intervention else 'Tumor tissue.'))
+                return self.response({'verdict': {'decision': 'approve'}, 'reason': 'Genotypes are mapped.',
+                                      'evidence': checks[0]['evidence'], 'claim_checks': checks})
+
+            with self.subTest(dispute=dispute, treatment=treatment), TemporaryDirectory() as cache:
+                transport = Mock(side_effect=answer)
+                model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+                row, labels = model.classify_with_samples(study, self.samples)
+                self.assertEqual(transport.call_count, 1 if dispute == 'none' else 2)
+                if support == 'insufficient':
+                    self.assertTrue(row['claim_review_required'])
+                    self.assertFalse(labels)
+                    self.assertEqual(row['condition_status'], 'review')
+                else:
+                    self.assertEqual(row['condition_status'], 'resolved')
+                    self.assertEqual(labels, dict(zip(members, ['Wild-type', 'Wild-type', 'Mutant', 'Mutant'])))
+                    for entry in row['interventions_by_gsm'].values():
+                        self.assertEqual(entry['intervention_type'], 'No intervention')
+                        self.assertEqual(entry['treatment_status'], 'not_reported')
 
     def test_rebuild_broken_design_without_unlocking_other_fields(self):
         from llm_condition_classifier import CONDITION_FIELDS
@@ -333,6 +389,8 @@ class ConditionCountTests(unittest.TestCase):
             self.assertEqual(model.classify_with_samples(study, self.samples), original)
             self.assertEqual(model.classify_with_samples(study, self.samples), original)
             self.assertEqual(len(requests), 3)
+            self.assertTrue(all('Unreported clinical history' in req['instructions'] for req in requests))
+            self.assertTrue(all('Group samples first' in req['instructions'] for req in requests))
             self.assertEqual(requests[1]['input'], requests[2]['input'])
             self.assertNotIn('proposal', json.loads(requests[2]['input']))
             self.assertEqual(model.provenance[-1]['record']['design_comparison']['status'], 'match')
@@ -891,6 +949,34 @@ class ConditionCountTests(unittest.TestCase):
         review_repair.expand_sets(raw, sets)
         with self.assertRaisesRegex(LLMClassificationError, 'repeated GSM'):
             validate_result(raw, payload, fields='review')
+
+    def test_partial_crossing_keeps_observed_groups_across_patients(self):
+        profiles = [('A', 'Primary'), ('A', 'Primary'), ('B', 'Primary'), ('B', 'Metastatic')]
+        self.samples = [
+            {'gsm': f'GSM{i}', 'title': f'{state} tumor, subtype {kind}, patient {i}',
+             'characteristics': f'tissue: {state} tumor\nsubtype: {kind}\npatient: {i}'}
+            for i, (kind, state) in enumerate(profiles, 1)
+        ]
+        study = {'gse': 'GSE1', 'sample_count': 4, 'geo_overall_design': 'Compare subtypes A and B.'}
+        result = self.review_result()
+        result.update(axes=[self.axis('Subtype', {'A': [0, 1], 'B': [2, 3]}),
+                            self.axis('Tissue', {'Primary': [0, 1, 2], 'Metastatic': [3]})],
+                      factor_plan=[self.factor('Subtype', 'disease'), self.factor('Tissue', 'tissue'),
+                                   self.factor('Patient', 'donor', 'secondary', [self.title_evidence(0)])],
+                      condition_axes=['Subtype', 'Tissue'])
+        members = [s['gsm'] for s in self.samples]
+        result['specimen_groups'] = [dict(result['specimen_groups'][0], gsms=members)]
+        result['intervention_groups'] = [dict(result['intervention_groups'][0], gsms=members)]
+        transport = Mock(return_value=self.response(self.indexed_answer(result, study)))
+        with TemporaryDirectory() as cache:
+            model = OpenAIReviewClassifier('test', cache_dir=cache, transport=transport)
+            row, labels = model.classify_with_samples(study, self.samples)
+        transport.assert_called_once()
+        self.assertIn('Group samples first', transport.call_args.args[0]['instructions'])
+        self.assertEqual((row['n_of_conditions'], row['n_of_factors']), (3, 2))
+        self.assertEqual(json.loads(row['samples_per_group']), [2, 1, 1])
+        self.assertEqual(labels['GSM1'], labels['GSM2'])
+        self.assertNotEqual(labels['GSM3'], labels['GSM4'])
 
     def test_review_counts_defining_factors_not_arms_or_secondary_comparisons(self):
         study = {'gse': 'GSE1', 'sample_count': 4}

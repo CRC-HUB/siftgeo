@@ -497,6 +497,8 @@ class SearchBuilderTests(unittest.TestCase):
             fetch.assert_not_called()
             self.count_checker.assert_not_called()
             self.assertFalse(test.button(key='check_crc_relevance').disabled)
+            self.assertFalse({'Read overlap', 'Run record and reviewer'} & {e.label for e in test.expander})
+            self.assertNotIn('reviewer', [field.key for field in test.text_input])
             test.button(key='check_crc_relevance').click().run()
             test.switch_page("app/screening_results.py")
             self.assertFalse(test.exception)
@@ -510,9 +512,17 @@ class SearchBuilderTests(unittest.TestCase):
             annotate.assert_called_once_with("review")
             test.run()
             self.assertNotIn("run_search", [b.key for b in test.button])
+            self.assertIn('Run record and reviewer', [e.label for e in test.expander])
             annotate.assert_called_once_with("review")
             test.switch_page("app.py").run()
             self.assertTrue(test.button(key='check_crc_relevance').disabled)
+            test.number_input(key="search_limit").set_value(50).run()
+            test.switch_page("app/screening_results.py").run()
+            self.assertFalse(test.exception or test.error)
+            self.assertIn("Overall run", [tab.label for tab in test.tabs])
+            self.assertEqual(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'], result['rows'])
+            self.assertEqual(classifier.classify_relevance.call_count, 2)
+            annotate.assert_called_once_with("review")
             self.assertEqual(fetch.call_count, 2)
         self.saved_studies.assert_called_once_with()
 
@@ -644,7 +654,22 @@ class SearchBuilderTests(unittest.TestCase):
             self.assertEqual(saved['catalog_preview']['studies'][0]['count_status'], 'not_checked')
             test.switch_page("app.py").run()
             test.checkbox(key=app.CHECK_COUNTS_KEY).check().run()
-            self.assertFalse(test.session_state[app.RELEVANCE_RESULT_KEY]['rows'])
+            self.assertFalse(test.button(key='check_crc_relevance').disabled)
+            test.switch_page("app/screening_results.py").run()
+            self.assertFalse(test.exception or test.error)
+            self.assertIn("Review tables", [tab.label for tab in test.tabs])
+            self.assertEqual(test.dataframe[0].value.iloc[0]['raw_counts'], 'Not checked')
+            _, retained = app.runs.replay(test.session_state['checkpoint_bytes'])
+            self.assertEqual(retained['rows'], saved['rows'])
+            self.assertEqual(retained['catalog_preview']['samples'], saved['catalog_preview']['samples'])
+            test.switch_page("app.py").run()
+            self.assertTrue(test.checkbox(key=app.CHECK_COUNTS_KEY).value)
+            with patch.object(relevance.OpenAICRCRelevanceClassifier, 'from_env', side_effect=ValueError('Offline')):
+                test.button(key='check_crc_relevance').click().run()
+                self.assertIn('Offline', test.error[0].value)
+                self.assertIn("Review tables", [tab.label for tab in test.tabs])
+                self.assertEqual(test.dataframe[0].value.iloc[0]['raw_counts'], 'Not checked')
+            test.switch_page("app.py").run()
             self.count_checker.assert_not_called()
             test.button(key='check_crc_relevance').click().run()
             test.switch_page("app/screening_results.py")
@@ -1680,19 +1705,60 @@ class SearchBuilderTests(unittest.TestCase):
             test.run()
             self.assertFalse(test.exception or test.error)
             self.assertTrue(any(e.label == "Review corrections (1)" for e in test.expander))
-            table, = [df.value for df in test.dataframe if 'Correction path' in df.value.columns]
-            self.assertEqual(table['Study'].tolist(), ['GSE11', 'GSE11'])
-            self.assertEqual(table['Annotation'].tolist(), ['Condition groups', 'Study category'])
-            self.assertEqual(table['Request (s)'].dropna().tolist(), [1.25])
-            self.assertEqual(table['Reason'].tolist(), ['Unknown passage ID', 'Missing citation'])
-            self.assertEqual(table['Outcome'].tolist(), ['Corrected', 'Corrected'])
+            table, = [df.value for df in test.dataframe if 'Final study status' in df.value.columns]
+            self.assertEqual(table['Study'].tolist(), ['GSE11'])
+            self.assertEqual(table['Time (s)'].tolist(), [1.25])
+            self.assertEqual(table['Correction'].tolist(), ['Citations corrected'])
+            self.assertEqual(table['Final study status'].tolist(), ['In tables'])
+            self.assertNotIn('Correction path', table)
+            self.assertNotIn('GEO field', table)
+            self.assertTrue(any('Condition groups' in msg.value and 'Study category' in msg.value
+                                for msg in test.text))
             _, saved = app.runs.replay(test.session_state['checkpoint_bytes'])
             attempt, = saved['review_attempts']
             self.assertEqual((attempt['calls'], attempt['repairs']), (2, 1))
             self.assertEqual(attempt['citation_repairs'][0]['gse'], 'GSE11')
+            self.assertEqual(attempt['citation_repairs'][0]['issues'][0]['path'], 'axes[0].groups[0].evidence[0]')
             self.assertFalse(app.runs.RUNS.exists())
             self.assertNotIn('citation_repairs', saved['catalog_preview']['studies'][0])
             classifier.classify_with_samples.assert_called_once()
+
+    def test_corrected_citation_is_independent_of_final_study_status(self):
+        repair = {'gse': 'GSE11', 'seconds': 2.772, 'outcome': 'Corrected', 'issues': [
+            {'path': 'intervention_groups[0].evidence[1]', 'source_field': None,
+             'reason': 'No citation from a sample in this group'}]}
+        for status in ('Condition review', 'Annotation error', 'Awaiting tables', 'Excluded', 'Screening review'):
+            with self.subTest(status=status):
+                row = app.review.correction_summary(repair, {'outcome': status, 'reason': 'Study-specific reason'})
+                self.assertEqual(row['Correction'], 'Citation corrected')
+                self.assertEqual(row['Final study status'], status)
+                self.assertEqual(row['Time (s)'], 2.77)
+                self.assertIn('sample in the intervention group', row['Details'])
+                self.assertIn('Study-specific reason', row['Details'])
+                self.assertNotIn('No further action', row['Details'])
+        reason = 'intervention_groups[0] (insufficient): No treatment history. specimen_groups[1] (contradicted): Tissue mismatch.'
+        held = app.review.correction_summary(repair, {'outcome': 'Condition review', 'reason': reason})
+        self.assertIn('Insufficient evidence for intervention group 1. No treatment history.', held['Details'])
+        self.assertIn('Conflicting evidence for specimen group 2. Tissue mismatch.', held['Details'])
+        self.assertNotIn('intervention_groups[0]', held['Details'])
+        row = app.review.correction_summary(repair, {'outcome': 'In tables', 'reason': 'Example title'})
+        self.assertIn('No further action', row['Details'])
+        limited = app.review.correction_summary(repair, {'outcome': 'In tables', 'reason': 'Provisional (codes)'})
+        self.assertIn('Confirm', limited['Details'])
+        self.assertNotIn('No further action', limited['Details'])
+        repair['outcome'] = 'Validation failed'
+        failed = app.review.correction_summary(repair, {'outcome': 'Annotation error', 'reason': 'Invalid quote'})
+        self.assertNotIn('verified', failed['Details'])
+        self.assertEqual(failed['Correction'], 'Validation failed')
+        self.assertIsNone(repair['issues'][0]['source_field'])
+
+    def test_sample_assignment_repairs_have_their_own_label(self):
+        repair = {'gse': 'GSE11', 'seconds': 1, 'outcome': 'Corrected', 'issues': [
+            {'path': 'axes[0][GSM1]', 'source_field': 'gsm', 'reason': 'Missing sample assignment'}]}
+        final = {'outcome': 'In tables'}
+        self.assertEqual(app.review.correction_summary(repair, final)['Correction'], 'Sample assignment corrected')
+        repair['issues'].append({'path': 'seq_type[0].evidence[0]', 'reason': 'Unknown passage ID'})
+        self.assertEqual(app.review.correction_summary(repair, final)['Correction'], 'Citations and assignments corrected')
 
     def test_review_always_uses_model_even_for_clear_sample_labels(self):
         records = {

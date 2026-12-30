@@ -19,8 +19,8 @@ DISCOVER = """
       Both lists use public GEO records without changing the catalog.</p>
     <p>Watch the live tracker as SiftGeo finds studies, checks selected sample libraries and retrieves
       metadata. In Execution options, choose Run in background to monitor or cancel long searches.</p>
-    <p>Read overlap can wait until you have reviewed the included studies. Check it before final export.
-      You can also compare all candidates before screening or enable automatic checks in Execution options.</p>
+    <p>After screening, open Run details in Results to check read overlap before final export.
+      For an early comparison of all candidates, open Discovery details in Results.</p>
   </div>
   <figure class="walkthrough-figure">
     <figcaption>Example search results</figcaption>
@@ -67,8 +67,9 @@ REVIEW = """
     <h2 id="review-title">See which samples belong together.</h2>
     <p>Screening opens Results. Automatic review starts annotating each accepted study while screening continues.
       With this option off, you can prepare the same tables later in the Review tables tab.
-      Studies shows the groups, factors, samples per group and specimen types. Two genotypes crossed with two treatments
-      give four groups and two factors. Each GEO sample counts once within its study. Samples shows the material, collection site
+      Studies groups samples by their recorded biological characteristics and exposures. Each observed combination
+      forms a group. Factors are the characteristics that distinguish groups, such as genotype and treatment.
+      Each GEO sample counts once within its study. Samples shows the material, collection site
       and model for each sample.</p>
     <p>The review tables show genetic changes, cell sorting, reporter assays, cell differentiation,
       co-culture and environmental exposures. “No intervention” means the comparison has no

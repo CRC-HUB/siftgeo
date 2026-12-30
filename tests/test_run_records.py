@@ -675,7 +675,14 @@ class RunContracts(unittest.TestCase):
         checked["metadata"]["GSE1"] = self.metadata["GSE1"]
         checked["manual_decisions"]["GSE1"] = "include"
         search.update(overlap_candidates=["GSE1"], read_overlap={"pairs": []}, overlap_status="ready")
+        draft = app.screening_workspace(search, (), False, draft=True)
+        self.assertEqual(draft["rows"], {})
+        self.assertIs(app.st.session_state[app.RELEVANCE_RESULT_KEY], checked)
+        self.assertEqual(checked["manual_decisions"], {"GSE1": "include"})
+        self.assertTrue(search["check_raw_counts"])
+        self.assertEqual(search["read_overlap"], {"pairs": []})
         unchecked = app.screening_workspace(search, (), False)
+        self.assertIs(unchecked, draft)
         self.assertEqual(unchecked["rows"], {})
         self.assertNotIn("read_overlap", search)
         self.assertEqual(search["overlap_status"], "awaiting_screening")

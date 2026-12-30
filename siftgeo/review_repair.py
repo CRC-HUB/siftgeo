@@ -18,7 +18,9 @@ Final evidence rules for review
   needs its own member GSM title, characteristics, description or source_name supporting
   that arm. Cite that passage FIRST. Organism alone cannot establish an intervention.
   Study summaries and protocols cannot establish membership, even for one shared group.
-  Without member support use Unknown and not_reported, retaining supported cohort_only data.
+  For observational comparisons a member identifying the specimen plus the design
+  supports No intervention. Without member support use Unknown and not_reported,
+  retaining supported cohort_only data.
 - Cite treatment_protocols only for interventions with a member citation, or a secondary
   treatment, time or dose factor. Never for study_category or primary factors.
 - Use pooling_protocols only for biological_pooling. For replication use ordinary fields,
@@ -48,7 +50,7 @@ Final evidence rules for review
   clerical discrepancies with provisional_reason. Return conflict_reason for unresolved
   biological disagreements, including reversed arms.
 - If every model received the same treatment comparison, use one experiment with the
-  same treatment factors across models. A nested specimen description is context in that comparison.
+  same treatment factors across models. Do not split arms for model identifiers alone.
   Different experiments must have disjoint rosters. Check this before returning.
 - A single treatment protocol copied across samples can describe the induction method
   for just the induced arm. An explicitly untreated control remains untreated unless a
@@ -112,7 +114,9 @@ citation. Never return null just because the same fact appears in retained_evide
 For specimen origin favor the member source_name over an unrelated primary site or
 generic demographics. Use omit_context only for unsupported nonessential background variables. Never invent
 a label, exposure, sample, or quote.
-For a missing assignment use the named sample's metadata and the existing choices.
+For a missing assignment match the named sample's characteristics to the existing
+choices. Check its title, source and description. A broad Series comparison cannot
+override a specific sample state. If no choice fits, return null for reconstruction.
 If a factor is inapplicable to that sample, return null rather than forcing an assignment.
 For intervention membership cite a member GSM that identifies the arm. For a cell line
 use Cultured cells and omit the site. Primary culture requires Primary cells and a site
@@ -134,7 +138,7 @@ experiments, conflicts, limitations and sample assignments. Use exact sample_set
 keys in gsms whenever supplied and sufficient. Never enumerate a set twice.
 
 Before returning, check the complete design:
-- A single cohort with no documented comparison is "same", with no primary
+- A single cohort with one uniform sample group and no documented comparison is "same", with no primary
   factors, no axes and one supported uniform label. A missing key requires
   a specific documented contrast. A constant disease is not a missing contrast.
 - A baseline panel and a separate perturbation experiment need TWO named
@@ -314,6 +318,10 @@ class ReviewPatch:
                 continue
             items = issue["items"]
             owner, field = self.owner(items)
+            if field == "intervention_groups":
+                # A missing member citation restricts choices to GSMs. Keep the study
+                # design as context without making it an eligible replacement.
+                self.context["overall_design"] = payload["overall_design"]
             invalid = {i["index"] for i in targets.values() if i.get("items") is items}
             valid = [e for i, e in enumerate(items) if i not in invalid]
             ctx["retained_evidence"] = valid[:2]

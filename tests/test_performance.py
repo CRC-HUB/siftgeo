@@ -1209,6 +1209,9 @@ def test_read_only_audit_modes(source, counts, auto):
         assert not test.exception and not test.error
         assert saved.call_count == int(source == "atlas")
         assert test.number_input(key=ui.RELEVANCE_LIMIT_KEY).value == 2
+        assert not {"Read overlap", "Run record and reviewer"} & {e.label for e in test.expander}
+        assert "reviewer" not in [field.key for field in test.text_input]
+        assert "Download private checkpoint" not in [b.label for b in test.get("download_button")]
         assert not test.checkbox(key=ui.CHECK_COUNTS_KEY).value
         assert not test.checkbox(key=ui.AUTO_REVIEW_KEY).value
         test.number_input(key=ui.RELEVANCE_LIMIT_KEY).set_value(1)
@@ -1222,6 +1225,9 @@ def test_read_only_audit_modes(source, counts, auto):
         test.button(key="check_crc_relevance").click().run()
         assert not test.exception and not test.error
         test.switch_page("app/screening_results.py").run()
+        assert "Run record and reviewer" in [e.label for e in test.expander]
+        assert test.text_input(key="reviewer").label == "Reviewer ID (optional)"
+        assert "Download private checkpoint" in [b.label for b in test.get("download_button")]
         assert create.call_count == int(auto)
         assert check.call_count == int(counts)
         assert metadata.call_count == 1
@@ -1240,6 +1246,12 @@ def test_read_only_audit_modes(source, counts, auto):
         assert test.checkbox(key=ui.AUTO_REVIEW_KEY).value == auto
         assert test.checkbox(key=ui.CHECK_COUNTS_KEY).value == counts
         assert not test.button(key="check_crc_relevance").disabled
+        test.switch_page("app/screening_results.py").run()
+        assert not test.exception and not test.error
+        assert "Review tables" in [tab.label for tab in test.tabs]
+        retained = test.session_state[ui.RELEVANCE_RESULT_KEY]
+        assert list(retained["rows"]) == ["GSE1"]
+        assert retained["catalog_preview"]["samples"][0]["gsm"] == "GSM1"
         classifier.classify_relevance.assert_called_once()
         annotation.classify_with_samples.assert_called_once()
 
@@ -1318,12 +1330,16 @@ def test_streamlit_background_discovery_cancel_and_continue(monkeypatch):
         test.run()
         assert not test.exception
         assert test.session_state[ui.DISCOVERY_RESULT_KEY]["pending_stage"] == "metadata"
+        assert test.button(key="finish_retrieval").label == "Continue discovery"
+        assert not {"Read overlap", "Run record and reviewer"} & {e.label for e in test.expander}
         assert test.number_input(key="search_limit").value == 2
         test.checkbox(key="search_background").uncheck().run()
         test.button(key="finish_retrieval").click().run()
         assert not test.exception
         assert test.session_state[ui.DISCOVERY_RESULT_KEY]["overlap_status"] == "pending"
         lookup.assert_not_called()
+        assert "finish_retrieval" not in [b.key for b in test.button]
+        test.switch_page("app/screening_results.py").run()
         test.button(key="finish_retrieval").click().run()
         assert not test.exception
         assert test.session_state[ui.DISCOVERY_RESULT_KEY]["overlap_status"] == "ready"

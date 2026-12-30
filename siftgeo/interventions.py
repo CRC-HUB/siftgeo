@@ -24,6 +24,32 @@ GENE_CONTROLS = (
     "Control vector",
     "Control construct",
 )
+OBSERVATIONAL_DESIGN = """
+Evaluate each experiment and sample group separately. A comparison of patient
+specimens by naturally occurring genotype, disease state or tissue origin is
+observational when the design and sample records document those groups without
+an assigned manipulation. Preserve supported groups. Unreported clinical history
+alone is not a missing factor, claim conflict or reason for review. Still flag
+conflicting exposures or missing assignments essential to a treatment comparison.
+"""
+
+INTERVENTION_GUIDE = (
+    OBSERVATIONAL_DESIGN
+    + """
+Separate study intervention from clinical treatment history:
+- For documented observational groups use No intervention for every such arm.
+  This means no experimental manipulation in that comparison. It says nothing
+  about prior care. Cite a member GSM identifying the specimen and the applicable
+  design when available. A natural mutation is not a gene perturbation.
+- If clinical treatment is unreported, pair that label with treatments=not_reported.
+  Never infer untreated or absent from silence. Preserve documented treatment,
+  timing and cohort-only evidence independently. Use absent only for explicit absence.
+- A tissue label alone or a missing protocol cannot establish the design. Use
+  Unknown for an undetermined intervention. Preserve actual assigned exposures,
+  engineered genotypes and experimental controls, including in mixed studies.
+"""
+)
+
 CONTROL_GUIDE = (
     VEHICLE_GUIDE
     + """
@@ -61,8 +87,8 @@ REPORTER = "Reporter assay"
 DIFFERENTIATION = "Cell differentiation"
 COCULTURE = "Co-culture"
 ENVIRONMENT = "Environmental exposure"
-MODEL_VERSION = "llm-v3"
-MODEL_VERSIONS = ("llm-v1", "llm-v2", MODEL_VERSION)
+MODEL_VERSION = "llm-v4"
+MODEL_VERSIONS = ("llm-v1", "llm-v2", "llm-v3", MODEL_VERSION)
 MODEL_TYPES = (
     GENE_PERTURBATION,
     "Vehicle control",

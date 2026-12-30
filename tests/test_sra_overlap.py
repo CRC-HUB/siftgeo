@@ -279,6 +279,11 @@ class MetadataCacheTests(unittest.TestCase):
             self.assertEqual(result['candidates'], ['GSE1', 'GSE2'])
             run_lookup.assert_not_called()
             self.assertNotIn('read_overlap', result)
+            self.assertNotIn('finish_retrieval', [button.key for button in test.button])
+            self.assertFalse({'Read overlap', 'Run record and reviewer'} & {e.label for e in test.expander})
+            test.switch_page('app/screening_results.py').run()
+            self.assertIn('Discovery details', [e.label for e in test.expander])
+            self.assertNotIn('reviewer', [field.key for field in test.text_input])
             test.button(key='finish_retrieval').click().run()
             result = test.session_state[app.DISCOVERY_RESULT_KEY]
             self.assertEqual(result['overlap_scope'], 'all')
@@ -287,6 +292,7 @@ class MetadataCacheTests(unittest.TestCase):
             metrics = {metric.label: metric.value for metric in test.metric}
             self.assertEqual(metrics['New studies with missing ReadHash'], '1')
             self.assertEqual(metrics['New studies overlapping CRC Atlas'], '2')
+            test.switch_page('app.py').run()
             self.assertEqual(len(test.dataframe), 1)  # Discovery table only.
             factory.assert_not_called()
             test.button(key='check_crc_relevance').click().run()

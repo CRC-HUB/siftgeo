@@ -10,6 +10,11 @@ method, sample, or experiment. Distinguish knockdown from knockout, primary cult
 from established lines and replicate numbering from documented replication.
 For either replicate type, absence requires an explicit GEO statement. Missing
 information alone does not support absence.
+For intervention checks, read the design together with the member citations.
+Mark No intervention with not_reported as supported when the design establishes
+an observational comparison and the GSM identifies a matching specimen. Do not
+require a treatment-naive statement for this pair. An explicit claim of absent
+treatment still requires evidence. Reject unsupported or contradicted claims.
 Return one claim_checks entry per claim_id, with a brief reason and decisive passage
 IDs. For a group cite at least one of its own members, never a different group's
 sample. Use supported only if the citation and record substantiate the whole claim.
